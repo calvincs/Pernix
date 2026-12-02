@@ -106,7 +106,9 @@ const _PURIFY_CONFIG = {
     // Beyond DOMPurify's defaults. <style> can exfiltrate and spoof via CSS
     // selectors, and <form> plus a formaction turns a rendered message into a
     // credential-harvesting surface. None have a legitimate use in markdown.
-    FORBID_TAGS: ['style', 'form', 'iframe', 'object', 'embed', 'base', 'meta', 'link'],
+    // Raw media tags too: players for workspace video/audio are built by
+    // enhanceChatMedia() after sanitization, from checked workspace URLs only.
+    FORBID_TAGS: ['style', 'form', 'iframe', 'object', 'embed', 'base', 'meta', 'link', 'video', 'audio', 'source', 'track'],
     // Inline styles survive markdown via raw HTML — a cosmetic spoofing vector
     // (invisible text, overlays on top of real UI) with no legitimate use in
     // model output.
@@ -136,6 +138,7 @@ export function renderMarkdown(mdText) {
         a.setAttribute('rel', 'noopener noreferrer');
     });
     enhanceChatImages(container);
+    enhanceChatMedia(container);
     return container;
 }
 
@@ -168,6 +171,13 @@ const ATTACHED_REF = /\[attached:\s*([^\]]+)\]/g;
  * is not a raster image — SVG included, because it is a scripting context.
  */
 export function workspaceImageSrc(src) {
+    return workspaceFileSrc(src, CHAT_IMAGE_EXT);
+}
+
+/** The /workspace/ URL of a workspace file whose name matches `extRe`, or null.
+ *  The same path rules as workspaceImageSrc (no scheme, no `..`, nothing outside
+ *  the workspace); only the allowed file types differ. */
+export function workspaceFileSrc(src, extRe) {
     if (typeof src !== 'string') return null;
     let path = src.trim().split(/[?#]/)[0];
     if (!path || path.startsWith('//') || /^[a-z][a-z0-9+.-]*:/i.test(path)) return null;
@@ -178,7 +188,7 @@ export function workspaceImageSrc(src) {
     } else {
         path = path.replace(/^(?:\.\/)+/, '').replace(/^(?:data\/)?workspace\//, '');
     }
-    if (!CHAT_IMAGE_EXT.test(path)) return null;
+    if (!extRe.test(path)) return null;
     const out = [];
     for (const raw of path.split('/')) {
         let seg = raw;
@@ -265,4 +275,81 @@ export function attachedImageRow(content) {
     }));
     _markImageGrid(row);
     return row;
+}
+
+// ── Video, audio and page previews in a message ─────────────────────────────
+//
+// General rich media for any workspace file, not only one skill's output. A
+// model that made or found a video, a sound or an HTML/SVG page links it the
+// usual way (`[Play](generated_media/x/video.mp4)` or `![x](clip.mp4)`). The
+// link stays as it is (it opens the Explorer); a player is added below it.
+//
+// Safety: every URL goes through workspaceFileSrc() (workspace only, no `..`,
+// no scheme), and the players are built here AFTER sanitization, never from
+// markup in the message. Media from the app's own origin is allowed by the page
+// CSP (default-src 'self'). An HTML or SVG page previews in an <iframe> with an
+// empty sandbox (no scripts, opaque origin) and the server serves it with
+// `Content-Security-Policy: sandbox` too, so it cannot reach the token or the
+// API. The frame loads only when the user asks for it.
+
+const CHAT_VIDEO_EXT = /\.(?:mp4|m4v|webm|mov|ogv)$/i;
+const CHAT_AUDIO_EXT = /\.(?:mp3|wav|ogg|oga|m4a|aac|flac|opus)$/i;
+const CHAT_PAGE_EXT = /\.(?:html?|svg)$/i;
+
+function _mediaPlayer(kind, src, label) {
+    const box = el('span', { class: `chat-media chat-${kind}`, style: { display: 'block', margin: '6px 0 10px' } });
+    if (kind === 'video') {
+        box.appendChild(el('video', {
+            src, controls: '', preload: 'metadata', playsinline: '', 'aria-label': label || 'Video',
+            style: { display: 'block', maxWidth: '100%', maxHeight: '440px', borderRadius: '8px', background: '#000' },
+        }));
+    } else {
+        box.appendChild(el('audio', { src, controls: '', preload: 'metadata', 'aria-label': label || 'Audio', style: { width: '100%', maxWidth: '520px' } }));
+    }
+    return box;
+}
+
+function _pagePreview(src, label) {
+    const box = el('span', { class: 'chat-media chat-page', style: { display: 'block', margin: '4px 0 10px' } });
+    const btn = el('button', { type: 'button', class: 'chat-page-btn', 'aria-expanded': 'false', title: `Preview ${label || 'page'} here (scripts off)`,
+        style: { font: 'inherit', fontSize: '0.85em', padding: '2px 10px', borderRadius: '6px', cursor: 'pointer' } }, [text('Preview here')]);
+    let frame = null;
+    btn.addEventListener('click', () => {
+        if (frame) { frame.remove(); frame = null; btn.textContent = 'Preview here'; btn.setAttribute('aria-expanded', 'false'); return; }
+        frame = el('iframe', { src, sandbox: '', loading: 'lazy', referrerpolicy: 'no-referrer', title: label || 'Page preview',
+            style: { display: 'block', width: '100%', height: '420px', marginTop: '6px', border: '1px solid rgba(127,127,127,.35)', borderRadius: '8px', background: '#fff' } });
+        box.appendChild(frame); btn.textContent = 'Close preview'; btn.setAttribute('aria-expanded', 'true');
+    });
+    box.appendChild(btn);
+    return box;
+}
+
+/** Add a player under every workspace video or audio link or image, and a
+ *  click-to-load preview under every workspace HTML/SVG link. */
+export function enhanceChatMedia(container) {
+    const done = new Set();
+    const kindOf = (raw) => {
+        for (const [kind, re] of [['video', CHAT_VIDEO_EXT], ['audio', CHAT_AUDIO_EXT], ['page', CHAT_PAGE_EXT]]) {
+            const src = workspaceFileSrc(raw || '', re);
+            if (src) return [kind, src];
+        }
+        return [null, null];
+    };
+    // `![x](clip.mp4)` arrives as an <img> that would never load: replace it by the player.
+    container.querySelectorAll('img').forEach(img => {
+        const [kind, src] = kindOf(img.getAttribute('src'));
+        if (!kind || kind === 'page' || done.has(src)) return;
+        done.add(src);
+        img.replaceWith(_mediaPlayer(kind, src, (img.getAttribute('alt') || '').trim()));
+    });
+    container.querySelectorAll('a[href]').forEach(a => {
+        const [kind, src] = kindOf(a.getAttribute('href'));
+        if (!kind || done.has(src)) return;
+        done.add(src);
+        const label = (a.textContent || '').trim();
+        const node = kind === 'page' ? _pagePreview(src, label) : _mediaPlayer(kind, src, label);
+        // after the link's own line: the end of its paragraph or list item, or right after the link
+        const host = a.closest('p, li');
+        if (host) host.appendChild(node); else a.after(node);
+    });
 }
