@@ -135,6 +135,39 @@ async def test_workspace_delete_file(tmp_path, monkeypatch):
     assert not f.exists()
 
 
+async def test_workspace_delete_in_an_incognito_folder_touches_only_that_folder(tmp_path, monkeypatch):
+    """The Explorer's viewer deletes a file from the folder it came from. With
+    ?session_id= of an incognito chat that is the chat's own folder; a file of
+    the same name in the shared workspace stays."""
+    from core import incognito
+
+    shared = tmp_path / "shared"
+    shared.mkdir()
+    monkeypatch.setattr("config.settings.workspace_dir", str(shared))
+    monkeypatch.setattr(incognito, "INCOGNITO_ROOT", tmp_path / "incognito")
+    monkeypatch.setattr(incognito, "root_of", lambda sid: "inc1" if sid == "inc1" else None)
+    private = incognito.workspace_dir("inc1")
+    (private / "out").mkdir(parents=True)
+    (private / "out" / "same.txt").write_text("private")
+    (shared / "out").mkdir()
+    (shared / "out" / "same.txt").write_text("shared")
+
+    app = _make_app()
+    async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
+        resp = await client.delete("/workspace/out/same.txt?session_id=inc1")
+    assert resp.status_code == 200
+    assert not (private / "out" / "same.txt").exists()
+    assert (shared / "out" / "same.txt").read_text() == "shared"
+
+    # And without the id, the shared copy is the one that goes.
+    (private / "out" / "same.txt").write_text("private")
+    async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
+        resp = await client.delete("/workspace/out/same.txt")
+    assert resp.status_code == 200
+    assert not (shared / "out" / "same.txt").exists()
+    assert (private / "out" / "same.txt").read_text() == "private"
+
+
 async def test_workspace_delete_not_found(tmp_path, monkeypatch):
     monkeypatch.setattr("config.settings.workspace_dir", str(tmp_path))
     app = _make_app()

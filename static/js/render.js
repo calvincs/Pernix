@@ -436,7 +436,8 @@ const CHAT_VIDEO_EXT = /\.(?:mp4|m4v|webm|mov|ogv)$/i;
 const CHAT_AUDIO_EXT = /\.(?:mp3|wav|ogg|oga|m4a|aac|flac|opus)$/i;
 const CHAT_PAGE_EXT = /\.(?:html?|svg)$/i;
 // Matches WORKSPACE_SANDBOX_CSP in api/routers/workspace.py. Never add allow-same-origin.
-const PAGE_SANDBOX = 'allow-scripts allow-forms allow-modals allow-pointer-lock allow-popups allow-downloads';
+// Also the frame of the full-screen viewer (components/page-viewer.js).
+export const PAGE_SANDBOX = 'allow-scripts allow-forms allow-modals allow-pointer-lock allow-popups allow-downloads';
 
 function _mediaPlayer(kind, src, label) {
     const box = el('span', { class: `chat-media chat-${kind}`, style: { display: 'block', margin: '6px 0 10px' } });
