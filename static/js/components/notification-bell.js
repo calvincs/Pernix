@@ -13,6 +13,7 @@ import { getPermission, requestPermission } from '../notifications.js';
 import { announce, openOverlay } from '../a11y.js';
 import { openFilePanel } from './file-panel.js';
 import { openSettings } from './modals/settings.js';
+import { isStandalone } from '../mobile.js';
 
 let _overlay = null;
 let _closeOverlay = null;  // teardown from a11y.js openOverlay()
@@ -416,8 +417,7 @@ function _permissionBanner() {
     // Home Screen instructions below — the only route to notifications on iOS —
     // never appeared on the device that needs them. touch-boot.js owns this.
     const isIOS = document.documentElement.hasAttribute('data-touch-ui');
-    const isStandalone = window.matchMedia('(display-mode: standalone)').matches || navigator.standalone;
-    if (isIOS && !isStandalone) {
+    if (isIOS && !isStandalone()) {
         return el('div', { class: 'bell-perm-banner' }, [
             text('To get notifications on iOS, add Pernix to your Home Screen first (Share → Add to Home Screen), then enable them here.'),
         ]);

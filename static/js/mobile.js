@@ -50,6 +50,18 @@ export function isTouch() { return touchMq.matches || FORCED_TOUCH; }
 /** Layout tier: narrower than the 900px tablet line. Gate for compact.css. */
 export function isCompact() { return compactMq.matches; }
 
+/**
+ * Running as an installed app (Home Screen / "Install app"), not in a browser
+ * tab. manifest.json is `display: standalone, scope: /`, so in that mode a
+ * link to one of our own URLs opens INSIDE the app's web view, which has no
+ * address bar and no Back button: a file opened that way is a dead end.
+ * `navigator.standalone` is the iOS spelling of the same answer.
+ */
+export function isStandalone() {
+    const mq = typeof window.matchMedia === 'function' && window.matchMedia('(display-mode: standalone)');
+    return !!((mq && mq.matches) || navigator.standalone === true);
+}
+
 export function initMobile() {
     _stamp();
     // Two independent listeners: crossing 900px must not disturb the touch
