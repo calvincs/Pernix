@@ -9,6 +9,7 @@ import { notify } from '../feedback.js';
 import { openSettings } from './modals/settings.js';
 import { confirmDanger } from './modals/confirm.js';
 import { actionSheet } from './modals/sheet.js';
+import { openPageViewer, fileSaver } from './page-viewer.js';
 
 function _authHdr() { const t = getAuthToken(); return t ? { 'Authorization': `Bearer ${t}` } : {}; }
 import {
@@ -1176,12 +1177,23 @@ function _sortedWsEntries(entries, sortBy) {
     return all;
 }
 
-/** Save a workspace file. Shared by the viewer's button and the row sheet. */
+/** Save a workspace file. Shared by the viewer's button and the row sheet.
+ *  A desktop gets the plain download; a phone, tablet or installed app the
+ *  share sheet (page-viewer.js fileSaver). */
 function downloadWorkspaceFile(path, name, sid = _scopeSid) {
-    const a = document.createElement('a');
-    a.href = _wsFileUrl(path, sid);
-    a.download = name || path.split('/').pop();
-    a.click();
+    return _saverFor(path, name, sid).save();
+}
+
+// One saver per open file, so the bytes the viewer pre-fetched for the share
+// sheet are the ones the tap uses, across the viewer's re-renders.
+let _saver = null;   // { key, saver }
+
+function _saverFor(path, name, sid = _scopeSid) {
+    const key = `${sid || ''}\n${path}`;
+    if (!_saver || _saver.key !== key) {
+        _saver = { key, saver: fileSaver(_wsFileUrl(path, sid), name || path.split('/').pop()) };
+    }
+    return _saver.saver;
 }
 
 /**
@@ -1579,11 +1591,13 @@ function renderViewer(container) {
     // memory API. Offering them here produced a 404 on click.
     const inWorkspace = file.source !== 'memory-file';
 
-    // Open in new browser tab — for browser-viewable file types
+    // Open full screen inside the app — for browser-viewable file types. Not a
+    // new tab: in an installed app that tab is the app's own web view, with no
+    // way back. (page-viewer.js)
     if (inWorkspace && canOpenInBrowser(file.name)) {
         const openBtn = el('button', { class: 'fp-btn' }, [text('open')]);
         openBtn.addEventListener('click', () => {
-            window.open(_wsFileUrl(file.path, _fileScope(file)), '_blank');
+            openPageViewer(_wsFileUrl(file.path, _fileScope(file)), { title: file.name });
         });
         actions.appendChild(openBtn);
     }
@@ -1592,6 +1606,11 @@ function renderViewer(container) {
         const dlBtn = el('button', { class: 'fp-btn' }, [text('download')]);
         dlBtn.addEventListener('click', () => downloadWorkspaceFile(file.path, file.name, _fileScope(file)));
         actions.appendChild(dlBtn);
+        // A small file already in hand is fetched for the share sheet now, so
+        // the tap can open it without waiting on the network.
+        if (file.type === 'image' || (file.type === 'text' && !file.truncated)) {
+            _saverFor(file.path, file.name, _fileScope(file)).prime();
+        }
 
         const delBtn = el('button', {
             class: 'fp-btn danger', title: `Delete ${file.name}`, 'aria-label': `Delete ${file.name}`,

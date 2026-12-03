@@ -10,6 +10,7 @@
 import { el, text } from '../render.js';
 import { icon } from '../icons.js';
 import { openOverlay } from '../a11y.js';
+import { openPageViewer, fileSaver, prefersShareSheet } from './page-viewer.js';
 
 let _closeOpen = null;   // the live viewer — one at a time
 
@@ -36,13 +37,24 @@ export function openLightbox(items, index = 0) {
     const img = el('img', { class: 'lightbox-img', alt: '' });
     const title = el('h2', { class: 'lightbox-title' });
     const count = el('span', { class: 'lightbox-count', 'aria-live': 'polite' });
-    const openLink = el('a', {
-        class: 'modal-close lightbox-action', target: '_blank', rel: 'noopener noreferrer',
-        title: 'Open in a new tab', 'aria-label': 'Open in a new tab',
+    // Open is the in-app full-screen viewer, not a new tab: in an installed
+    // app a new tab is the app's own web view with no way back.
+    const openLink = el('button', {
+        class: 'modal-close lightbox-action', type: 'button',
+        title: 'Open full screen', 'aria-label': 'Open full screen',
+        onClick: () => { const item = items[i]; openPageViewer(item.src, { title: item.alt || _fileName(item.src) }); },
     }, [icon('external', { size: 14 })]);
     const saveLink = el('a', {
         class: 'modal-close lightbox-action', title: 'Download', 'aria-label': 'Download',
     }, [icon('download', { size: 14 })]);
+    // On a phone, tablet or installed app the link hands the picture to the
+    // share sheet instead; a desktop keeps the plain download link.
+    let saver = null;
+    saveLink.addEventListener('click', (e) => {
+        if (!saver || !prefersShareSheet()) return;
+        e.preventDefault();
+        saver.save();
+    });
 
     const show = (n) => {
         i = (n + items.length) % items.length;
@@ -52,9 +64,10 @@ export function openLightbox(items, index = 0) {
         img.setAttribute('alt', item.alt || name);
         title.textContent = item.alt || name;
         count.textContent = many ? `${i + 1} / ${items.length}` : '';
-        openLink.setAttribute('href', item.src);
         saveLink.setAttribute('href', item.src);
         saveLink.setAttribute('download', name);
+        saver = fileSaver(item.src, name);
+        saver.prime();
     };
 
     const close = () => {
