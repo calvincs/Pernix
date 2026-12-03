@@ -82,6 +82,13 @@ export function initMarked() {
                 return { type: 'del', raw: m[0], text: m[1], tokens: this.lexer.inlineTokens(m[1]) };
             },
         },
+        // A `file:///app/data/workspace/...` link has to be mapped here, in
+        // the markdown, because the sanitizer drops a file: href outright.
+        walkTokens(token) {
+            if (token.type !== 'link' || !/^file:/i.test(token.href || '')) return;
+            const link = chatLinkHref(token.href);
+            if (link) token.href = link.href;
+        },
     });
 }
 
@@ -137,6 +144,7 @@ export function renderMarkdown(mdText) {
         a.setAttribute('target', '_blank');
         a.setAttribute('rel', 'noopener noreferrer');
     });
+    enhanceChatLinks(container);
     enhanceChatImages(container);
     enhanceChatMedia(container);
     return container;
@@ -288,6 +296,127 @@ export function attachedImageRow(content) {
     return row;
 }
 
+// ── Links to workspace files ────────────────────────────────────────────────
+//
+// The agent shares a file it made as a link, and spells it every way it can:
+// `frog-pond/x.html`, `/workspace/frog-pond/x.html`, the container path
+// `/app/data/workspace/frog-pond/x.html`, `file:///app/data/workspace/...`, or
+// the URL it used itself, `http://localhost:8000/workspace/...`. On the user's
+// device none of those work as written: a relative path resolves against the
+// app's root (which serves nothing there), the container path is not a URL,
+// file: is dropped by the sanitizer, and localhost is the user's OWN machine.
+// So each becomes this server's /workspace/ URL, built from the page's own
+// origin (never a host name written down anywhere), and is marked with the
+// workspace path it names (`data-ws-path`) for the "view" button.
+
+const LOOPBACK_HOSTS = new Set(['localhost', '127.0.0.1', '0.0.0.0', '[::1]']);
+const WS_PREFIX = /^\/(?:app\/data\/workspace|data\/workspace|workspace)\/(.*)$/;
+
+/** Workspace path segments (decoded) for `path`, or null if it leaves the
+ *  workspace (a `..`, a slash hidden in an escape) or names nothing. */
+function _wsSegments(path) {
+    const out = [];
+    for (const raw of path.split('/')) {
+        let seg = raw;
+        try { seg = decodeURIComponent(raw); } catch { /* a literal % in a name */ }
+        if (!seg || seg === '.') continue;
+        if (seg === '..' || seg.includes('/') || seg.includes('\\')) return null;
+        out.push(seg);
+    }
+    return out.length ? out : null;
+}
+
+/** The address bar form of a loopback URL's port: '' for a scheme default. */
+function _effectivePort(port, protocol) {
+    if (port) return port;
+    return protocol === 'https:' ? '443' : '80';
+}
+
+/**
+ * Where a chat link should really point, or null to leave it as written.
+ *
+ * Returns `{ href, wsPath }`: `wsPath` is the workspace-relative path (decoded,
+ * or null for a non-workspace path of this app), `href` the absolute URL on
+ * this page's origin, scoped to an incognito session's folder when one is
+ * open. External links, other local services and anything with `..` in it
+ * come back null.
+ */
+export function chatLinkHref(href) {
+    if (typeof href !== 'string') return null;
+    const raw = href.trim();
+    if (!raw || raw.startsWith('#') || raw.startsWith('?') || raw.startsWith('//')) return null;
+    const hashAt = raw.indexOf('#');
+    const hash = hashAt >= 0 ? raw.slice(hashAt) : '';
+    const noHash = hashAt >= 0 ? raw.slice(0, hashAt) : raw;
+    const pathPart = noHash.split('?')[0];
+    // Checked on the text as written: URL parsing would quietly resolve a
+    // `..` away and turn an escape attempt into some other workspace file.
+    if (pathPart.split(/[\\/]/).some(seg => {
+        let d = seg;
+        try { d = decodeURIComponent(seg); } catch { /* keep it */ }
+        return d === '..' || d.split(/[\\/]/).includes('..');
+    })) return null;
+
+    let wsRest = null;     // the part after a workspace prefix
+    let appPath = null;    // a same-server, non-workspace path
+
+    const scheme = /^([a-z][a-z0-9+.-]*):/i.exec(raw);
+    if (scheme) {
+        const proto = scheme[1].toLowerCase();
+        if (proto === 'file') {
+            const m = /^file:\/\/(?:localhost)?(\/[^?#]*)/i.exec(raw);
+            const ws = m && WS_PREFIX.exec(m[1]);
+            if (!ws) return null;
+            wsRest = ws[1];
+        } else if (proto === 'http' || proto === 'https') {
+            let u;
+            try { u = new URL(raw); } catch { return null; }
+            const here = typeof location !== 'undefined' ? location : null;
+            const sameOrigin = here && u.origin === here.origin;
+            if (!sameOrigin && !LOOPBACK_HOSTS.has(u.hostname.toLowerCase())) return null;
+            const ws = /^\/workspace\/(.*)$/.exec(u.pathname);
+            if (ws) {
+                wsRest = ws[1];
+            } else {
+                const ourPort = here ? _effectivePort(here.port, here.protocol) : null;
+                if (!sameOrigin && _effectivePort(u.port, u.protocol) !== ourPort) return null;
+                if (sameOrigin) return null;   // already right
+                appPath = u.pathname + u.search;
+            }
+        } else {
+            return null;   // mailto:, data:, javascript: and the rest
+        }
+    } else if (pathPart.startsWith('/')) {
+        const ws = WS_PREFIX.exec(pathPart);
+        if (!ws) return null;   // /static/..., /api/...: the app's own
+        wsRest = ws[1];
+    } else {
+        wsRest = pathPart.replace(/^(?:\.\/)+/, '').replace(/^(?:app\/)?(?:data\/)?workspace\//, '');
+    }
+
+    const origin = typeof location !== 'undefined' ? location.origin : '';
+    if (appPath !== null) return { href: origin + appPath + hash, wsPath: null };
+    const segs = _wsSegments(wsRest);
+    if (!segs) return null;
+    return {
+        href: origin + '/workspace/' + segs.map(encodeURIComponent).join('/') + _imageQuery + hash,
+        wsPath: segs.join('/'),
+    };
+}
+
+/** Point every workspace link under `container` at this server, and mark it.
+ *  A `data-ws-path` that arrived in the message's own markup is removed
+ *  first: only this function says what a link points at. */
+export function enhanceChatLinks(container) {
+    container.querySelectorAll('[data-ws-path]').forEach(n => n.removeAttribute('data-ws-path'));
+    container.querySelectorAll('a[href]').forEach(a => {
+        const link = chatLinkHref(a.getAttribute('href'));
+        if (!link) return;
+        a.setAttribute('href', link.href);
+        if (link.wsPath) a.setAttribute('data-ws-path', link.wsPath);
+    });
+}
+
 // ── Video, audio and page previews in a message ─────────────────────────────
 //
 // General rich media for any workspace file, not only one skill's output. A
@@ -348,19 +477,26 @@ export function enhanceChatMedia(container) {
         }
         return [null, null];
     };
+    // An incognito session's files live in its own folder: without the scope
+    // a player or preview would load the shared workspace's file of that name.
+    const scoped = (src) => src + _imageQuery;
     // `![x](clip.mp4)` arrives as an <img> that would never load: replace it by the player.
     container.querySelectorAll('img').forEach(img => {
         const [kind, src] = kindOf(img.getAttribute('src'));
         if (!kind || kind === 'page' || done.has(src)) return;
         done.add(src);
-        img.replaceWith(_mediaPlayer(kind, src, (img.getAttribute('alt') || '').trim()));
+        img.replaceWith(_mediaPlayer(kind, scoped(src), (img.getAttribute('alt') || '').trim()));
     });
     container.querySelectorAll('a[href]').forEach(a => {
-        const [kind, src] = kindOf(a.getAttribute('href'));
+        // A link enhanceChatLinks() rewrote is absolute now; its marked
+        // workspace path says which file it is.
+        const wsPath = a.getAttribute('data-ws-path');
+        const raw = wsPath ? '/workspace/' + wsPath.split('/').map(encodeURIComponent).join('/') : a.getAttribute('href');
+        const [kind, src] = kindOf(raw);
         if (!kind || done.has(src)) return;
         done.add(src);
         const label = (a.textContent || '').trim();
-        const node = kind === 'page' ? _pagePreview(src, label) : _mediaPlayer(kind, src, label);
+        const node = kind === 'page' ? _pagePreview(scoped(src), label) : _mediaPlayer(kind, scoped(src), label);
         // after the link's own line: the end of its paragraph or list item, or right after the link
         const host = a.closest('p, li');
         if (host) host.appendChild(node); else a.after(node);
