@@ -217,6 +217,10 @@ def _search_workspace(workspace: Path, query: str, scope: str) -> dict:
     return {"entries": results, "path": scope, "search": query}
 
 
+# Shared with the chat preview frame (static/js/render.js PAGE_SANDBOX).
+WORKSPACE_SANDBOX_CSP = "sandbox allow-scripts allow-forms allow-modals allow-pointer-lock allow-popups allow-downloads"
+
+
 @router.get("/workspace/{path:path}")
 async def serve_workspace_file(path: str, session_id: str = Query("")):
     workspace = _workspace_root(session_id)
@@ -235,15 +239,18 @@ async def serve_workspace_file(path: str, session_id: str = Query("")):
         mtime = 0.0
     # Workspace files are agent- and upload-authored, i.e. untrusted. Served
     # bare, an .html/.svg document would execute on the app origin with the
-    # auth token one `localStorage` read away. `sandbox` (no allow-* flags)
-    # gives the document an opaque origin and disables scripts, so it still
-    # previews but cannot reach the token, cookies, or the API. `nosniff`
-    # stops a browser from promoting a .txt to HTML on content sniffing.
+    # auth token one `localStorage` read away. `sandbox` WITHOUT
+    # allow-same-origin gives the document an opaque origin: its scripts run
+    # (a generated game or chart works), but it cannot read the app's
+    # localStorage, and its requests are cross-site, so the SameSite=Lax auth
+    # cookie is not sent and the API answers 401. Never add
+    # allow-same-origin or allow-top-navigation here. `nosniff` stops a
+    # browser from promoting a .txt to HTML on content sniffing.
     return FileResponse(
         file_path,
         media_type=media_type,
         headers={
-            "Content-Security-Policy": "sandbox",
+            "Content-Security-Policy": WORKSPACE_SANDBOX_CSP,
             "X-Content-Type-Options": "nosniff",
             "Referrer-Policy": "no-referrer",
             "X-File-Mtime": f"{mtime:.6f}",

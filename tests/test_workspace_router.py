@@ -147,8 +147,9 @@ async def test_workspace_serve_file_is_sandboxed(tmp_path, monkeypatch):
     """Served workspace files must not run as the app origin.
 
     An agent-saved page (or an uploaded one) that renders inline on the app
-    origin can read the auth token out of localStorage. `sandbox` gives it an
-    opaque origin with scripts disabled; `nosniff` keeps a .txt a .txt.
+    origin can read the auth token out of localStorage. `sandbox` without
+    allow-same-origin gives it an opaque origin; scripts may run (a generated
+    game must work) but never as the app. `nosniff` keeps a .txt a .txt.
     """
     monkeypatch.setattr("config.settings.workspace_dir", str(tmp_path))
     (tmp_path / "report.html").write_text("<script>localStorage.getItem('pernix_auth_token')</script>")
@@ -158,7 +159,11 @@ async def test_workspace_serve_file_is_sandboxed(tmp_path, monkeypatch):
         for name in ("report.html", "notes.txt"):
             resp = await client.get(f"/workspace/{name}")
             assert resp.status_code == 200
-            assert resp.headers["content-security-policy"] == "sandbox"
+            csp = resp.headers["content-security-policy"].split()
+            assert csp[0] == "sandbox"
+            assert "allow-scripts" in csp
+            assert "allow-same-origin" not in csp
+            assert "allow-top-navigation" not in csp
             assert resp.headers["x-content-type-options"] == "nosniff"
             assert resp.headers["referrer-policy"] == "no-referrer"
 

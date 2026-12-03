@@ -298,14 +298,16 @@ export function attachedImageRow(content) {
 // Safety: every URL goes through workspaceFileSrc() (workspace only, no `..`,
 // no scheme), and the players are built here AFTER sanitization, never from
 // markup in the message. Media from the app's own origin is allowed by the page
-// CSP (default-src 'self'). An HTML or SVG page previews in an <iframe> with an
-// empty sandbox (no scripts, opaque origin) and the server serves it with
-// `Content-Security-Policy: sandbox` too, so it cannot reach the token or the
-// API. The frame loads only when the user asks for it.
+// CSP (default-src 'self'). An HTML or SVG page previews in an <iframe>
+// sandboxed WITHOUT allow-same-origin (scripts run, origin is opaque) and the
+// server serves it with the same CSP sandbox, so it cannot reach the token or
+// the API. The frame loads only when the user asks for it.
 
 const CHAT_VIDEO_EXT = /\.(?:mp4|m4v|webm|mov|ogv)$/i;
 const CHAT_AUDIO_EXT = /\.(?:mp3|wav|ogg|oga|m4a|aac|flac|opus)$/i;
 const CHAT_PAGE_EXT = /\.(?:html?|svg)$/i;
+// Matches WORKSPACE_SANDBOX_CSP in api/routers/workspace.py. Never add allow-same-origin.
+const PAGE_SANDBOX = 'allow-scripts allow-forms allow-modals allow-pointer-lock allow-popups allow-downloads';
 
 function _mediaPlayer(kind, src, label) {
     const box = el('span', { class: `chat-media chat-${kind}`, style: { display: 'block', margin: '6px 0 10px' } });
@@ -322,12 +324,12 @@ function _mediaPlayer(kind, src, label) {
 
 function _pagePreview(src, label) {
     const box = el('span', { class: 'chat-media chat-page', style: { display: 'block', margin: '4px 0 10px' } });
-    const btn = el('button', { type: 'button', class: 'chat-page-btn', 'aria-expanded': 'false', title: `Preview ${label || 'page'} here (scripts off)`,
+    const btn = el('button', { type: 'button', class: 'chat-page-btn', 'aria-expanded': 'false', title: `Preview ${label || 'page'} here`,
         style: { font: 'inherit', fontSize: '0.85em', padding: '2px 10px', borderRadius: '6px', cursor: 'pointer' } }, [text('Preview here')]);
     let frame = null;
     btn.addEventListener('click', () => {
         if (frame) { frame.remove(); frame = null; btn.textContent = 'Preview here'; btn.setAttribute('aria-expanded', 'false'); return; }
-        frame = el('iframe', { src, sandbox: '', loading: 'lazy', referrerpolicy: 'no-referrer', title: label || 'Page preview',
+        frame = el('iframe', { src, sandbox: PAGE_SANDBOX, allowfullscreen: '', loading: 'lazy', referrerpolicy: 'no-referrer', title: label || 'Page preview',
             style: { display: 'block', width: '100%', height: '420px', marginTop: '6px', border: '1px solid rgba(127,127,127,.35)', borderRadius: '8px', background: '#fff' } });
         box.appendChild(frame); btn.textContent = 'Close preview'; btn.setAttribute('aria-expanded', 'true');
     });
