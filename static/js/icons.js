@@ -193,6 +193,36 @@ const PATHS = {
         'M9.9 9.9a3 3 0 0 0 4.2 4.2',
     ],
 
+    // --- Explorer rows: what kind of file this is, before its thumbnail
+    // arrives (and instead of one, when it cannot be made). ---
+    file: [
+        'M14 3.5H7a2 2 0 0 0-2 2v13a2 2 0 0 0 2 2h10a2 2 0 0 0 2-2V8.5z',
+        'M14 3.5v5h5',
+    ],
+    image: [
+        { t: 'rect', x: 3.5, y: 4.5, width: 17, height: 15, rx: 2 },
+        { t: 'circle', cx: 9, cy: 10, r: 1.6 },
+        'M20.5 15.5l-4.5-4.5-9 8.5',
+    ],
+    film: [
+        { t: 'rect', x: 3.5, y: 4.5, width: 17, height: 15, rx: 2 },
+        'M7.5 4.5v15', 'M16.5 4.5v15',
+        'M3.5 9.5h4', 'M3.5 14.5h4', 'M16.5 9.5h4', 'M16.5 14.5h4',
+    ],
+    music: [
+        'M9 17.5V5.5l11-2v12',
+        { t: 'circle', cx: 6.5, cy: 17.5, r: 2.5 },
+        { t: 'circle', cx: 17.5, cy: 15.5, r: 2.5 },
+    ],
+    // The Explorer's two layouts.
+    grid: [
+        { t: 'rect', x: 4, y: 4, width: 6.5, height: 6.5, rx: 1.2 },
+        { t: 'rect', x: 13.5, y: 4, width: 6.5, height: 6.5, rx: 1.2 },
+        { t: 'rect', x: 4, y: 13.5, width: 6.5, height: 6.5, rx: 1.2 },
+        { t: 'rect', x: 13.5, y: 13.5, width: 6.5, height: 6.5, rx: 1.2 },
+    ],
+    list: ['M9 6.5h11', 'M9 12h11', 'M9 17.5h11', 'M4.5 6.5h.01', 'M4.5 12h.01', 'M4.5 17.5h.01'],
+
     // --- the three the composer already had, moved here verbatim ---
     attach: [
         'M21.44 11.05l-9.19 9.19a6 6 0 0 1-8.49-8.49l9.19-9.19a4 4 0 0 1 5.66 5.66l-9.2 9.19'

@@ -291,6 +291,7 @@ let _state = {
     dirty: false,
     originalContent: '',
     wsSortBy: 'name',     // name | date | size — workspace file sort key
+    wsView: 'list',       // list | grid — how the workspace listing is laid out
 };
 
 let _activeEditor = null; // current Monaco editor instance { editor, getValue, dispose }
@@ -417,6 +418,7 @@ function saveState() {
             expandedDirs: [...(_scopeSid ? (_ordinaryWs?.expanded || []) : _state.expandedDirs)],
             wsPath: _scopeSid ? (_ordinaryWs?.path || '') : _wsCurrentPath,
             wsSortBy: _state.wsSortBy,
+            wsView: _state.wsView,
         }));
     } catch {}
 }
@@ -445,6 +447,7 @@ function loadState() {
         if (s.wsSortBy === 'name' || s.wsSortBy === 'date' || s.wsSortBy === 'size') {
             _state.wsSortBy = s.wsSortBy;
         }
+        if (s.wsView === 'list' || s.wsView === 'grid') _state.wsView = s.wsView;
     } catch {}
 }
 
@@ -895,6 +898,116 @@ async function loadTabData() {
 }
 
 // ---------------------------------------------------------------------------
+// Workspace thumbnails
+// ---------------------------------------------------------------------------
+//
+// A row (list) or tile (grid) shows its file's picture once it scrolls near
+// the screen: one IntersectionObserver for the whole listing, at most four
+// requests at a time, nothing at all when the browser asks to save data. Until
+// the picture arrives, and whenever it cannot be made (the server answers
+// 415), the row shows an icon for the kind of file. SVG is shown as itself,
+// through <img>, where its scripts cannot run; the server never rasterizes it.
+
+const THUMB_IMAGE_EXTS = new Set(['.png', '.jpg', '.jpeg', '.gif', '.webp', '.bmp', '.tif', '.tiff', '.heic', '.heif']);
+const THUMB_VIDEO_EXTS = new Set(['.mp4', '.webm', '.mov', '.m4v', '.mkv', '.avi', '.ogv']);
+const SVG_THUMB_MAX = 512 * 1024;   // a bigger SVG is a drawing to open, not to decode per row
+const THUMB_MAX_IN_FLIGHT = 4;
+let _thumbObserver = null;
+let _thumbQueue = [];
+let _thumbInFlight = 0;
+const _thumbFailed = new Set();     // srcs that failed this page load: not asked for again
+
+/** 'image' | 'film' | 'music' | 'file': the icon a file row shows. */
+function _fileKind(name) {
+    const ext = getExt(name);
+    if (IMAGE_EXTS.has(ext) || THUMB_IMAGE_EXTS.has(ext)) return 'image';
+    if (ext === '.ogg' || AUDIO_EXTS.has(ext) || ext === '.opus' || ext === '.oga') return 'music';
+    if (VIDEO_EXTS.has(ext) || THUMB_VIDEO_EXTS.has(ext)) return 'film';
+    return 'file';
+}
+
+/** Where a row's picture comes from, or null for a file that has none. */
+function _thumbSrc(entry, size, sid = _scopeSid) {
+    const ext = getExt(entry.name);
+    const scope = _scopeQuery(sid);
+    if (ext === '.svg') {
+        if ((entry.size || 0) > SVG_THUMB_MAX) return null;
+        const path = entry.path.split('/').map(encodeURIComponent).join('/');
+        return `/workspace/${path}${scope ? `?${scope}` : ''}`;
+    }
+    if (!THUMB_IMAGE_EXTS.has(ext) && !THUMB_VIDEO_EXTS.has(ext)) return null;
+    const q = [
+        `path=${encodeURIComponent(entry.path)}`,
+        `size=${size}`,
+        `v=${Math.round((entry.modified || 0) * 1000)}`,
+    ];
+    if (scope) q.push(scope);
+    return `/api/workspace/thumb?${q.join('&')}`;
+}
+
+function _thumbsEnabled() {
+    if (typeof IntersectionObserver === 'undefined') return false;
+    const conn = typeof navigator !== 'undefined' ? navigator.connection : null;
+    return !(conn && conn.saveData);
+}
+
+/** Forget the previous listing's rows: called before every render. */
+function _resetThumbs() {
+    if (_thumbObserver) _thumbObserver.disconnect();
+    _thumbQueue = [];
+}
+
+function _observeThumb(img) {
+    if (!_thumbObserver) {
+        _thumbObserver = new IntersectionObserver((seen) => {
+            for (const e of seen) {
+                if (!e.isIntersecting) continue;
+                _thumbObserver.unobserve(e.target);
+                _thumbQueue.push(e.target);
+            }
+            _pumpThumbs();
+        }, { rootMargin: '200px 0px' });
+    }
+    _thumbObserver.observe(img);
+}
+
+function _pumpThumbs() {
+    while (_thumbInFlight < THUMB_MAX_IN_FLIGHT && _thumbQueue.length) {
+        const img = _thumbQueue.shift();
+        const src = img.dataset.src;
+        if (!img.isConnected || !src) continue;
+        _thumbInFlight++;
+        let settled = false;
+        const finish = (ok) => {
+            if (settled) return;
+            settled = true;
+            _thumbInFlight = Math.max(0, _thumbInFlight - 1);
+            if (ok) img.parentNode?.classList.add('has-thumb');
+            else { _thumbFailed.add(src); img.remove(); }
+            _pumpThumbs();
+        };
+        img.onload = () => finish(true);
+        img.onerror = () => finish(false);
+        img.src = src;
+    }
+}
+
+/** The icon cell of a row or tile: a kind icon, plus a lazy picture. */
+function _entryIcon(entry, grid) {
+    const isDir = entry.type === 'dir';
+    const kind = isDir ? 'folder' : _fileKind(entry.name);
+    const cell = el('span', { class: `fp-tree-icon fp-kind-${kind}` }, [icon(kind, { size: grid ? 40 : 14 })]);
+    if (isDir || !_thumbsEnabled()) return cell;
+    const src = _thumbSrc(entry, grid ? 256 : 64);
+    if (!src || _thumbFailed.has(src)) return cell;
+    const img = el('img', { class: 'fp-thumb', alt: '', decoding: 'async', draggable: 'false' });
+    img.dataset.src = src;
+    cell.appendChild(img);
+    _observeThumb(img);
+    return cell;
+}
+
+// ---------------------------------------------------------------------------
 // Workspace tab
 // ---------------------------------------------------------------------------
 
@@ -942,6 +1055,7 @@ function renderWorkspace() {
     if (!container) return;
     disposeActiveEditor();
     clear(container);
+    _resetThumbs();
 
     if (_state.viewMode === 'viewer' && _state.currentFile) {
         renderViewer(container);
@@ -971,6 +1085,18 @@ function renderWorkspace() {
     }, [icon('arrow-up')]);
     uploadBtn.addEventListener('click', triggerUpload);
 
+    const grid = _state.wsView === 'grid';
+    const viewBtn = el('button', {
+        class: 'fp-icon-btn fp-view-toggle',
+        title: grid ? 'Show as a list' : 'Show as a grid of pictures',
+        'aria-label': grid ? 'Show the files as a list' : 'Show the files as a grid of pictures',
+    }, [icon(grid ? 'list' : 'grid')]);
+    viewBtn.addEventListener('click', () => {
+        _state.wsView = grid ? 'list' : 'grid';
+        saveState();
+        renderWorkspace();
+    });
+
     const fileCount = _wsEntries.filter(e => e.type === 'file').length;
     const dirCount = _wsEntries.filter(e => e.type === 'dir').length;
     const totalSize = _wsEntries.reduce((sum, e) => sum + (e.size || 0), 0);
@@ -989,7 +1115,7 @@ function renderWorkspace() {
             ])] : []),
             el('div', { class: 'fp-section-sub' }, [text(subtitle)]),
         ]),
-        el('div', { class: 'fp-section-actions' }, [refreshBtn, uploadBtn]),
+        el('div', { class: 'fp-section-actions' }, [viewBtn, refreshBtn, uploadBtn]),
     ]));
     container.appendChild(_scopeSid ? _buildTabDesc(
         'This incognito chat\u2019s own folder.',
@@ -1050,7 +1176,7 @@ function renderWorkspace() {
     container.appendChild(_buildColumnHeaders());
 
     // Render entries
-    const treeEl = el('div', { class: 'fp-tree' });
+    const treeEl = el('div', { class: `fp-tree${grid ? ' fp-grid' : ''}` });
     _renderEntries(treeEl, _sortedWsEntries(_wsEntries, _state.wsSortBy));
     container.appendChild(treeEl);
 
@@ -1234,6 +1360,7 @@ function _rowMenuButton(entry, type) {
 }
 
 function _renderEntries(parent, entries) {
+    const grid = _state.wsView === 'grid';
     // "Go up" entry when not at root and not searching
     if (!_wsSearchQuery && _wsParent !== null) {
         const upItem = el('div', { class: 'fp-tree-item dir' }, [
@@ -1248,7 +1375,7 @@ function _renderEntries(parent, entries) {
         if (entry.type === 'dir') {
             const childLabel = `${entry.children} item${entry.children !== 1 ? 's' : ''}`;
             const item = el('div', { class: 'fp-tree-item dir' }, [
-                el('span', { class: 'fp-tree-icon' }, [text('\u25A0')]),
+                _entryIcon(entry, grid),
                 el('span', { class: 'fp-tree-name' }, [text(entry.name)]),
                 el('span', { class: 'fp-tree-count' }, [text(childLabel)]),
                 el('span', { class: 'fp-tree-meta' }, [text(entry.size > 0 ? formatSize(entry.size) : '')]),
@@ -1270,13 +1397,13 @@ function _renderEntries(parent, entries) {
                 el('div', { class: 'fp-swipe-delete-bg' }, [text('Delete')]),
                 item,
             ]);
-            if (isTouch()) _attachSwipeDelete(item, entry.path, 'dir');
+            if (isTouch() && !grid) _attachSwipeDelete(item, entry.path, 'dir');
             parent.appendChild(dirWrap);
         } else {
             const displayName = _wsSearchQuery ? entry.path : entry.name;
             const isActive = _state.currentFile?.path === entry.path;
             const item = el('div', { class: `fp-tree-item file${isActive ? ' active' : ''}` }, [
-                el('span', { class: 'fp-tree-icon' }, [text(isImage(entry.name) ? '\u25A3' : '\u25AB')]),
+                _entryIcon(entry, grid),
                 el('span', { class: 'fp-tree-name' }, [text(displayName)]),
                 el('span', { class: 'fp-tree-count' }),
                 el('span', { class: 'fp-tree-meta' }, [text(formatSize(entry.size))]),
@@ -1297,7 +1424,7 @@ function _renderEntries(parent, entries) {
                 el('div', { class: 'fp-swipe-delete-bg' }, [text('Delete')]),
                 item,
             ]);
-            if (isTouch()) _attachSwipeDelete(item, entry.path, 'file');
+            if (isTouch() && !grid) _attachSwipeDelete(item, entry.path, 'file');
             parent.appendChild(fileWrap);
         }
     }

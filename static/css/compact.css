@@ -522,3 +522,8 @@ body[data-compact] .space-dir-mode-cell {
     --tl-lane-label-w: 84px;
     --tl-lane-elapsed-w: 46px;
 }
+
+/* Explorer grid: three tiles across a phone instead of two. */
+.fp-tree.fp-grid {
+    grid-template-columns: repeat(auto-fill, minmax(104px, 1fr));
+}
