@@ -42,6 +42,12 @@ function _nameOf(src) {
  * @param {{title?: string}} [opts]
  * @returns {function} close()
  */
+const _IMAGE_EXT = /\.(?:png|jpe?g|gif|webp|avif|bmp|ico|svg)$/i;
+
+function _pathOf(src) {
+    try { return new URL(src, location.href).pathname; } catch { return String(src || ''); }
+}
+
 export function openPageViewer(src, { title = '' } = {}) {
     if (!src) return () => {};
     if (_closeOpen) _closeOpen();
@@ -75,10 +81,15 @@ export function openPageViewer(src, { title = '' } = {}) {
     }
     bar.appendChild(closeBtn);
 
-    const frame = el('iframe', {
-        class: 'page-viewer-frame', src, sandbox: PAGE_SANDBOX, allowfullscreen: '',
-        referrerpolicy: 'no-referrer', title: label,
-    });
+    // A picture is shown as a picture, scaled to fit. An <img> runs no
+    // script, so an SVG is safe here too. Pages get the sandboxed frame.
+    const frame = _IMAGE_EXT.test(_pathOf(src))
+        ? el('div', { class: 'page-viewer-frame page-viewer-image' }, [
+            el('img', { src, alt: label, decoding: 'async', referrerpolicy: 'no-referrer' })])
+        : el('iframe', {
+            class: 'page-viewer-frame', src, sandbox: PAGE_SANDBOX, allowfullscreen: '',
+            referrerpolicy: 'no-referrer', title: label,
+        });
     const card = el('div', { class: 'page-viewer-card' }, [bar, frame]);
     const overlay = el('div', { class: 'modal-overlay page-viewer-overlay' }, [card]);
 

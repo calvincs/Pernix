@@ -78,13 +78,13 @@ function find(root, pred) {
 VIEWER_SCENARIO = (
     r"""
 import fs from 'node:fs';
-import { fns, makeContext, makeDoc, mod, run, report, settle } from './sandbox.mjs';
+import { decls, fns, makeContext, makeDoc, mod, run, report, settle } from './sandbox.mjs';
 
 const PV = mod('components/page-viewer.js');
 const RENDER_SRC = fs.readFileSync(mod('render.js'), 'utf8');
 const PAGE_SANDBOX = /^export const PAGE_SANDBOX = '([^']+)';/m.exec(RENDER_SRC)[1];
 const SHARE_MAX = /^const SHARE_MAX_BYTES = (.+);$/m.exec(fs.readFileSync(PV, 'utf8'))[1];
-const CODE = fns(['_nameOf', 'openPageViewer', 'prefersShareSheet', '_authHeaders', '_linkDownload',
+const CODE = decls(['_IMAGE_EXT'], PV) + '\n' + fns(['_nameOf', '_pathOf', 'openPageViewer', 'prefersShareSheet', '_authHeaders', '_linkDownload',
                   '_fetchFile', '_shareOrSave', 'fileSaver'], PV);
 """
     + FAKE_DOM
@@ -502,3 +502,20 @@ def test_overlay_css_clears_the_notch():
     block = block[: block.index("}")]
     assert "env(safe-area-inset-top" in block
     assert ".modal-overlay.page-viewer-overlay" in css
+
+
+def test_a_picture_is_shown_as_a_fitted_image_not_a_page():
+    """2026-12-03: a large picture opened in the viewer's frame showed at full
+    size and scrolled. A picture now gets an <img> scaled to fit; pages keep
+    the sandboxed frame. The saver's pre-fetched copy is dropped on close."""
+    from pathlib import Path
+
+    root = Path(__file__).resolve().parent.parent / "static"
+    pv = (root / "js/components/page-viewer.js").read_text()
+    assert "_IMAGE_EXT.test(_pathOf(src))" in pv
+    assert "page-viewer-image" in pv
+    css = (root / "css/modals.css").read_text()
+    assert ".page-viewer-image img { max-width: 100%; max-height: 100%; object-fit: contain; }" in css
+    fp = (root / "js/components/file-panel.js").read_text()
+    body = fp.split("function _disposePreview() {", 1)[1].split("\n}\n", 1)[0]
+    assert "_saver = null;" in body

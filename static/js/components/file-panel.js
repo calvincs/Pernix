@@ -1403,6 +1403,8 @@ function _installPreview(file, url = null) {
  * it unconditionally.
  */
 function _disposePreview() {
+    // Leaving the viewer also drops the saver's pre-fetched copy (up to 50 MB).
+    _saver = null;
     if (_previewUrl) {
         _releasePreviewUrl();
         if (_state.currentFile?.type === 'image') {

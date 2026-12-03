@@ -100,9 +100,9 @@ export function decls(names, file = APP) {
   const lines = fs.readFileSync(file, 'utf8').split('\n');
   const out = [];
   for (const n of names) {
-    const i = lines.findIndex(l => new RegExp(`^(let|const|var) ${n}\\b`).test(l));
+    const i = lines.findIndex(l => new RegExp(`^(export )?(let|const|var) ${n}\\b`).test(l));
     if (i < 0) throw new Error(`decl not found: ${n} in ${file}`);
-    const m = lines[i].match(/^(let|const|var) [A-Za-z0-9_$]+ = .*?;/);
+    const m = lines[i].replace(/^export /, '').match(/^(let|const|var) [A-Za-z0-9_$]+ = .*?;/);
     if (!m) throw new Error(`multi-line decl not supported: ${n} -> ${lines[i]}`);
     out.push(m[0].replace(/^(let|const) /, 'var '));
   }
