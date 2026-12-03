@@ -6617,22 +6617,19 @@ function processFileRefs(container) {
         }
     });
 
-    // Also detect workspace file links
-    const links = container.querySelectorAll('a[href*="/workspace/"]');
-    const linkScope = isIncognito(state.sid) ? state.sid : null;
+    // Also detect workspace file links. renderMarkdown() has already pointed
+    // each one at this server (scoped to an incognito session's folder when
+    // one is open) and marked it with the workspace path it names.
+    const links = container.querySelectorAll('a[data-ws-path]');
     links.forEach(link => {
-        const url = link.getAttribute('href');
-        if (!url) return;
-        // An incognito chat's files live in its own folder; the plain link
-        // would open the shared workspace's file of the same name.
-        if (linkScope && url.startsWith('/workspace/') && !url.includes('session_id=')) {
-            link.setAttribute('href', `${url}${url.includes('?') ? '&' : '?'}session_id=${encodeURIComponent(linkScope)}`);
-        }
+        const path = link.getAttribute('data-ws-path');
+        if (!path) return;
+        const after = link.nextSibling;
+        if (after && after.nodeType === 1 && after.classList.contains('file-view-btn')) return;
         const btn = el('button', { class: 'file-view-btn inline' }, [text('view')]);
         btn.addEventListener('click', (e) => {
             e.preventDefault();
             e.stopPropagation();
-            const path = url.startsWith('/workspace/') ? url.slice('/workspace/'.length) : url;
             openWorkspaceFile(path);
         });
         link.parentNode.insertBefore(btn, link.nextSibling);
