@@ -641,7 +641,12 @@ async def workspace_thumb(
                     _remember_thumb_failure(key, reason or type(e).__name__)
                     logger.info("thumbnail failed for %s: %s", file_path.name, _thumb_failed[key])
                     raise HTTPException(415, detail=_thumb_failed[key]) from None
-    cache = "private, max-age=31536000, immutable" if v else "private, max-age=60"
+    if workspace != Path(settings.workspace_dir).resolve():
+        cache = "no-store"  # an incognito session's pictures stay out of the browser's disk cache
+    elif v:
+        cache = "private, max-age=31536000, immutable"
+    else:
+        cache = "private, max-age=60"
     return FileResponse(
         target,
         media_type="image/webp",

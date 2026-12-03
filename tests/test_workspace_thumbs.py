@@ -173,9 +173,10 @@ async def test_an_incognito_sessions_thumbnails_stay_in_its_folder(tmp_path, mon
     _png(private / "secret.png")
     async with _client(app) as c:
         shared = await c.get(URL, params={"path": "secret.png"})
-        mine = await c.get(URL, params={"path": "secret.png", "session_id": sid})
+        mine = await c.get(URL, params={"path": "secret.png", "session_id": sid, "v": "1"})
     assert shared.status_code == 404
     assert mine.status_code == 200
+    assert mine.headers["cache-control"] == "no-store", "nothing of it is kept in the browser's cache"
     assert list((incognito.root_dir(sid) / "preview" / "thumbs").glob("*.webp"))
     shared_thumbs = workspace._preview_dir() / "thumbs"
     assert not shared_thumbs.exists() or not list(shared_thumbs.iterdir())
