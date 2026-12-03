@@ -28,7 +28,7 @@ import { decls, fns, makeContext, mod, run, report } from './sandbox.mjs';
 const RENDER = mod('render.js');
 const CODE = [
   decls(['CHAT_IMAGE_EXT', 'ATTACHED_REF'], RENDER),
-  fns(['workspaceImageSrc', 'attachedImageSrcs'], RENDER),
+  fns(['workspaceFileSrc', 'workspaceImageSrc', 'attachedImageSrcs'], RENDER),
 ].join('\n\n');
 
 const { ctx } = makeContext({ console });
