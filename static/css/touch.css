@@ -807,6 +807,27 @@ body[data-touch] .space-group-header .space-menu-btn {
     min-height: 44px;
     padding: 8px var(--sp-3) 8px var(--sp-2);
 }
+/* A long press selects a row: no callout, no text selection on the way. */
+.fp-tree-item {
+    -webkit-touch-callout: none;
+    -webkit-user-select: none;
+    user-select: none;
+}
+.fp-check {
+    width: 22px;
+    height: 22px;
+}
+.fp-selbar-btn {
+    min-height: 40px;
+    min-width: 40px;
+    justify-content: center;
+}
+/* A finger-sized row has room for a picture you can actually recognise. */
+.fp-tree:not(.fp-grid) .fp-tree-icon {
+    width: 28px;
+    height: 28px;
+}
+.fp-col-h.col-h-icon { width: 28px; }
 .fp-tree-action {
     min-width: 40px;
     min-height: 40px;

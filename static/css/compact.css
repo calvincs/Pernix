@@ -522,3 +522,11 @@ body[data-compact] .space-dir-mode-cell {
     --tl-lane-label-w: 84px;
     --tl-lane-elapsed-w: 46px;
 }
+
+/* Explorer grid: three tiles across a phone instead of two. */
+.fp-tree.fp-grid {
+    grid-template-columns: repeat(auto-fill, minmax(104px, 1fr));
+}
+
+/* The selection bar on a phone: icons only, so all six fit on one line. */
+.fp-selbar-label { display: none; }

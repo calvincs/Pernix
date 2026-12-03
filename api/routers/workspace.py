@@ -8,6 +8,7 @@ import hashlib
 import hmac
 import logging
 import os
+import secrets
 import shutil
 import time
 import unicodedata
@@ -16,6 +17,7 @@ from urllib.parse import quote
 
 from fastapi import APIRouter, File, Form, HTTPException, Query, UploadFile
 from fastapi.responses import FileResponse, JSONResponse, RedirectResponse
+from starlette.background import BackgroundTask
 
 from config import settings
 from core.pools import run_background
@@ -471,6 +473,187 @@ async def video_preview(path: str = Query(...), probe: bool = Query(False), sess
     return JSONResponse({"status": "converting"}, status_code=200 if probe else 202)
 
 
+# --- Thumbnails ---------------------------------------------------------------
+# The Explorer's list and grid show a small picture of an image or a video. A
+# thumbnail is made once per (file, mtime, size) and cached beside the video
+# copies, so an incognito session's thumbnails stay in its own folder and are
+# deleted with it. Anything that cannot be made (a broken file, a format
+# Pillow does not read, a decompression bomb) answers 415 and the row keeps
+# its icon. SVG is never rasterized here: the client shows it with <img>, in
+# which its scripts cannot run.
+
+_THUMB_SIZES = (64, 128, 256)
+_THUMB_IMAGE_EXTS = {".png", ".jpg", ".jpeg", ".gif", ".webp", ".bmp", ".tif", ".tiff"}
+_THUMB_VIDEO_EXTS = _VIDEO_EXTS | {".ogv"}
+_THUMB_TIMEOUT_S = 15
+# Far above any photo a phone takes (a 200 MP sensor is the outlier) and far
+# below what would exhaust memory decoding it.
+_THUMB_MAX_PIXELS = 120_000_000
+_THUMB_KEEP_DAYS = 30
+_THUMB_FAILED_MAX = 2000
+_thumb_failed: dict[str, str] = {}
+_thumb_slot: asyncio.Semaphore | None = None
+_thumb_pruned_at = 0.0
+
+try:  # HEIC/HEIF from a phone, only where the optional plugin is installed
+    import pillow_heif  # type: ignore[import-not-found]
+
+    pillow_heif.register_heif_opener()
+    _THUMB_IMAGE_EXTS |= {".heic", ".heif"}
+except Exception:  # noqa: BLE001 — absent plugin: those files keep their icon
+    pass
+
+
+def _thumb_size(size: int) -> int:
+    """The smallest supported edge that is at least ``size``."""
+    for s in _THUMB_SIZES:
+        if size <= s:
+            return s
+    return _THUMB_SIZES[-1]
+
+
+def _thumb_target(file_path: Path, size: int) -> Path:
+    st = file_path.stat()
+    key = hashlib.sha256(f"{file_path}|{st.st_mtime_ns}|{st.st_size}".encode()).hexdigest()[:32]
+    return _preview_dir_for(file_path) / "thumbs" / f"{key}-{size}.webp"
+
+
+def _thumb_from_image(im, size: int, dst: Path) -> None:
+    from PIL import ImageOps
+
+    w, h = im.size
+    if w * h > _THUMB_MAX_PIXELS:
+        raise ValueError(f"image too large to preview ({w}x{h})")
+    # JPEG decodes at 1/2, 1/4 or 1/8 scale when asked first: a 48 MP photo
+    # costs a fraction of the memory and time.
+    im.draft("RGB", (size * 2, size * 2))
+    im = ImageOps.exif_transpose(im)
+    im.thumbnail((size, size))
+    if im.mode not in ("RGB", "RGBA"):
+        im = im.convert("RGBA" if "A" in im.getbands() or im.mode == "P" else "RGB")
+    tmp = dst.with_suffix(".part")
+    try:
+        im.save(tmp, "WEBP", quality=80, method=4)
+        tmp.replace(dst)
+    finally:
+        tmp.unlink(missing_ok=True)
+
+
+def _make_image_thumb(src: Path, size: int, dst: Path) -> None:
+    from PIL import Image
+
+    with Image.open(src) as im:
+        _thumb_from_image(im, size, dst)
+
+
+def _video_poster_png(src: Path) -> bytes:
+    """One frame as PNG: a second in, or the first frame of a shorter clip."""
+    import subprocess
+
+    for at in ("1", "0"):
+        cmd = [
+            "ffmpeg", "-nostdin", "-loglevel", "error", "-ss", at, "-i", str(src),
+            "-frames:v", "1", "-vf", "scale='min(512,iw)':-2", "-f", "image2pipe", "-vcodec", "png", "-",
+        ]  # fmt: skip
+        out = subprocess.run(cmd, capture_output=True, timeout=_THUMB_TIMEOUT_S, check=False).stdout
+        if out:
+            return out
+    raise ValueError("no frame could be read from the video")
+
+
+def _make_video_thumb(src: Path, size: int, dst: Path) -> None:
+    import io
+
+    from PIL import Image
+
+    with Image.open(io.BytesIO(_video_poster_png(src))) as im:
+        _thumb_from_image(im, size, dst)
+
+
+def _prune_thumbs(folder: Path) -> None:
+    global _thumb_pruned_at
+    now = time.time()
+    if now - _thumb_pruned_at < 3600:
+        return
+    _thumb_pruned_at = now
+    cutoff = now - _THUMB_KEEP_DAYS * 86400
+    try:
+        for old in folder.iterdir():
+            try:
+                if old.stat().st_mtime < cutoff:
+                    old.unlink()
+            except OSError:
+                pass
+    except OSError:
+        pass
+
+
+def _build_thumb(src: Path, size: int, dst: Path, video: bool) -> None:
+    dst.parent.mkdir(parents=True, exist_ok=True)
+    _prune_thumbs(dst.parent)
+    (_make_video_thumb if video else _make_image_thumb)(src, size, dst)
+
+
+def _remember_thumb_failure(key: str, reason: str) -> None:
+    if len(_thumb_failed) >= _THUMB_FAILED_MAX:
+        _thumb_failed.pop(next(iter(_thumb_failed)))
+    _thumb_failed[key] = reason
+
+
+@router.get("/api/workspace/thumb")
+async def workspace_thumb(
+    path: str = Query(...),
+    size: int = Query(128),
+    session_id: str = Query(""),
+    v: str = Query("", description="The file's mtime; makes the URL safe to cache forever"),
+):
+    """A small WebP of a workspace image or video, for the Explorer."""
+    workspace = _workspace_root(session_id)
+    file_path = (workspace / path).resolve()
+    if not file_path.is_relative_to(workspace):
+        raise HTTPException(403, detail="Path traversal blocked")
+    if not file_path.is_file():
+        raise HTTPException(404, detail="File not found")
+    ext = file_path.suffix.lower()
+    video = ext in _THUMB_VIDEO_EXTS
+    if not video and ext not in _THUMB_IMAGE_EXTS:
+        raise HTTPException(415, detail="No thumbnail for this kind of file")
+    if video and shutil.which("ffmpeg") is None:
+        raise HTTPException(415, detail="ffmpeg is not installed on the server")
+    edge = _thumb_size(size)
+    target = _thumb_target(file_path, edge)
+    key = target.name
+    if key in _thumb_failed:
+        raise HTTPException(415, detail=_thumb_failed[key])
+    if not target.is_file():
+        global _thumb_slot
+        if _thumb_slot is None:
+            # Its own slots: the video-preview one can be busy for half an hour.
+            _thumb_slot = asyncio.Semaphore(3)
+        async with _thumb_slot:
+            if not target.is_file():
+                try:
+                    await asyncio.wait_for(
+                        run_background(_build_thumb, file_path, edge, target, video), timeout=_THUMB_TIMEOUT_S + 5
+                    )
+                except Exception as e:  # noqa: BLE001 — any failure means "show the icon"
+                    reason = "the thumbnail took too long" if isinstance(e, TimeoutError) else str(e)[:200]
+                    _remember_thumb_failure(key, reason or type(e).__name__)
+                    logger.info("thumbnail failed for %s: %s", file_path.name, _thumb_failed[key])
+                    raise HTTPException(415, detail=_thumb_failed[key]) from None
+    if workspace != Path(settings.workspace_dir).resolve():
+        cache = "no-store"  # an incognito session's pictures stay out of the browser's disk cache
+    elif v:
+        cache = "private, max-age=31536000, immutable"
+    else:
+        cache = "private, max-age=60"
+    return FileResponse(
+        target,
+        media_type="image/webp",
+        headers={"Content-Security-Policy": "sandbox", "X-Content-Type-Options": "nosniff", "Cache-Control": cache},
+    )
+
+
 def _stale(file_path: Path, base_mtime) -> float | None:
     """Current mtime when ``base_mtime`` is stale, else None.
 
@@ -551,6 +734,324 @@ def _delete_entry(workspace: Path, target: Path) -> None:
         shutil.rmtree(target)
     else:
         raise HTTPException(400, detail="Not a file or directory")
+
+
+# --- Several entries at once: zip download, archive, move ---------------------
+# The Explorer can select many rows. These routes take the selection as a list
+# of workspace-relative paths, each checked like any single path. A zip for
+# download is built in the cache (an incognito session's own folder for its
+# files), and handed back as a short-lived, single-use link under /api/, so it
+# still needs the login: the browser navigates to it and the server streams
+# the file and deletes it. Nothing is held in the page's memory.
+
+_BULK_MAX_PATHS = 2000
+_BULK_MAX_FILES = 20_000
+_BULK_MAX_BYTES = 2 * 1024**3
+_ZIP_TTL_S = 300
+# Already compressed: deflating them again costs CPU and saves nothing.
+_ZIP_STORED_EXTS = {
+    ".jpg", ".jpeg", ".png", ".gif", ".webp", ".heic", ".heif", ".avif",
+    ".mp4", ".m4v", ".mov", ".mkv", ".webm", ".avi", ".ogv",
+    ".mp3", ".m4a", ".aac", ".ogg", ".oga", ".opus", ".flac",
+    ".zip", ".gz", ".tgz", ".bz2", ".xz", ".7z", ".rar", ".zst",
+    ".pdf", ".docx", ".xlsx", ".pptx", ".woff", ".woff2",
+}  # fmt: skip
+
+
+def _bulk_paths(body: dict) -> list[str]:
+    paths = body.get("paths")
+    if not isinstance(paths, list) or not paths or not all(isinstance(p, str) and p.strip() for p in paths):
+        raise HTTPException(400, detail="paths must be a non-empty list of workspace paths")
+    if len(paths) > _BULK_MAX_PATHS:
+        raise HTTPException(413, detail=f"Too many entries selected ({len(paths)}, max {_BULK_MAX_PATHS})")
+    return paths
+
+
+def _selected_entry(workspace: Path, rel: str) -> Path:
+    """One selected path, checked. The last part is kept as it is, not
+    resolved, so a selected link is the link and not what it points to."""
+    name = Path(rel).name
+    if name in ("", ".", ".."):
+        raise HTTPException(400, detail=f"Not a file or folder: {rel}")
+    parent = (workspace / rel).parent.resolve()
+    target = parent / name
+    if not parent.is_relative_to(workspace) or target == workspace:
+        raise HTTPException(403, detail="Path traversal blocked")
+    if not target.exists() and not target.is_symlink():
+        raise HTTPException(404, detail=f"Not found: {rel}")
+    return target
+
+
+def _selection(workspace: Path, paths: list[str]) -> list[Path]:
+    """The selected entries, de-duplicated, with any entry that sits inside
+    another selected folder dropped: the folder already carries it."""
+    out: dict[Path, None] = {}
+    for rel in paths:
+        out.setdefault(_selected_entry(workspace, rel), None)
+    return [t for t in out if not any(p in out for p in t.parents)]
+
+
+def _inside(workspace: Path, entry: Path) -> bool:
+    """Does ``entry`` (a link is followed) stay inside the workspace?"""
+    try:
+        return entry.resolve(strict=True).is_relative_to(workspace)
+    except (OSError, RuntimeError):
+        return False
+
+
+def _zip_plan(workspace: Path, targets: list[Path]) -> list[tuple[Path | None, str]]:
+    """(source file, name in the zip) for every file, and (None, "dir/") for
+    an empty folder. Names are relative to the selection's common parent, so
+    a selected folder keeps its own name at the top. Links that leave the
+    workspace are left out; a selected one is refused."""
+    common = Path(os.path.commonpath([str(t.parent) for t in targets]))
+    plan: list[tuple[Path | None, str]] = []
+    total = 0
+
+    def add(src: Path) -> None:
+        nonlocal total
+        size = src.stat().st_size
+        total += size
+        plan.append((src, src.relative_to(common).as_posix()))
+        if len(plan) > _BULK_MAX_FILES:
+            raise HTTPException(413, detail=f"Too many files (more than {_BULK_MAX_FILES})")
+        if total > _BULK_MAX_BYTES:
+            raise HTTPException(413, detail="The selection is larger than 2 GB")
+
+    for target in targets:
+        if not _inside(workspace, target):
+            raise HTTPException(403, detail=f"{target.name} points outside the workspace")
+        if target.is_file():
+            add(target)
+            continue
+        if not target.is_dir():
+            continue
+        for dirpath, dirnames, filenames in os.walk(target, followlinks=False):
+            here = Path(dirpath)
+            # A linked folder is not walked into; one that stays inside is
+            # reached through its real place if that is selected too.
+            dirnames[:] = [d for d in dirnames if not (here / d).is_symlink()]
+            if not dirnames and not filenames:
+                plan.append((None, here.relative_to(common).as_posix() + "/"))
+            for name in filenames:
+                f = here / name
+                if f.is_symlink() and not _inside(workspace, f):
+                    continue
+                if f.is_file():
+                    add(f)
+    return plan
+
+
+def _write_zip(plan: list[tuple[Path | None, str]], dst: Path) -> None:
+    import zipfile
+
+    tmp = dst.with_name(dst.name + ".part")
+    try:
+        with zipfile.ZipFile(tmp, "w", compression=zipfile.ZIP_DEFLATED, compresslevel=6, allowZip64=True) as zf:
+            for src, arc in plan:
+                if src is None:
+                    zf.writestr(arc, b"")
+                    continue
+                stored = src.suffix.lower() in _ZIP_STORED_EXTS
+                zf.write(src, arc, compress_type=zipfile.ZIP_STORED if stored else zipfile.ZIP_DEFLATED)
+        tmp.replace(dst)
+    finally:
+        tmp.unlink(missing_ok=True)
+
+
+def _zip_dir_for(workspace: Path) -> Path:
+    """Download zips: the shared cache, or an incognito session's own folder."""
+    from core import incognito
+
+    try:
+        rel = workspace.relative_to(Path(incognito.INCOGNITO_ROOT).resolve())
+    except ValueError:
+        return Path(settings.workspace_dir).resolve().parent / "cache" / "zips"
+    return incognito.root_dir(rel.parts[0]) / "zips"
+
+
+def _prune_zips(folder: Path) -> None:
+    cutoff = time.time() - _ZIP_TTL_S - 60
+    try:
+        for old in folder.iterdir():
+            try:
+                if old.stat().st_mtime < cutoff:
+                    old.unlink()
+            except OSError:
+                pass
+    except OSError:
+        pass
+
+
+def _zip_name(workspace: Path, targets: list[Path]) -> str:
+    if len(targets) == 1:
+        base = targets[0].stem if targets[0].is_file() else targets[0].name
+    else:
+        parent = Path(os.path.commonpath([str(t.parent) for t in targets]))
+        base = "workspace" if parent == workspace else parent.name
+    base = "".join(c for c in base if c.isalnum() or c in " ._-()").strip(" .") or "files"
+    return f"{base[:80]}.zip"
+
+
+def _zip_sig(exp: int, sid: str, token: str, name: str) -> str:
+    msg = f"zip|{exp}|{sid}|{token}|{name}".encode()
+    return _b64(hmac.new(_view_key(), msg, hashlib.sha256).digest()[:18])
+
+
+def make_zip_ticket(token: str, name: str, session_id: str = "", now: float | None = None) -> str:
+    exp = int((time.time() if now is None else now) + _ZIP_TTL_S)
+    sid = session_id or "-"
+    return f"{exp}.{sid}.{token}.{_b64(name.encode())}.{_zip_sig(exp, sid, token, name)}"
+
+
+@router.post("/api/workspace/zip")
+async def zip_selection(body: dict):
+    """Build a zip of the selected entries; answer with a link to fetch it once."""
+    session_id = body.get("session_id") or ""
+    session_id = session_id if isinstance(session_id, str) else ""
+    workspace = _workspace_root(session_id)
+    targets = _selection(workspace, _bulk_paths(body))
+    plan = await run_background(_zip_plan, workspace, targets)
+    folder = _zip_dir_for(workspace)
+    folder.mkdir(parents=True, exist_ok=True)
+    _prune_zips(folder)
+    token = secrets.token_hex(16)
+    await run_background(_write_zip, plan, folder / f"{token}.zip")
+    name = _zip_name(workspace, targets)
+    ticket = make_zip_ticket(token, name, session_id)
+    return {
+        "url": f"/api/workspace/zip/{ticket}",
+        "name": name,
+        "files": sum(1 for src, _ in plan if src is not None),
+        "expires_in": _ZIP_TTL_S,
+    }
+
+
+@router.get("/api/workspace/zip/{ticket}")
+async def download_zip(ticket: str):
+    """Stream a zip built by POST /api/workspace/zip, once, then delete it."""
+    try:
+        exp_s, sid, token, name_b, sig = ticket.split(".")
+        exp = int(exp_s)
+        name = _unb64(name_b).decode()
+    except (ValueError, UnicodeDecodeError):
+        raise HTTPException(404, detail="No such download") from None
+    if not token.isalnum() or not hmac.compare_digest(sig, _zip_sig(exp, sid, token, name)):
+        raise HTTPException(404, detail="No such download")
+    if exp < time.time():
+        raise HTTPException(410, detail="This download link has expired; make the zip again")
+    folder = _zip_dir_for(_workspace_root("" if sid == "-" else sid))
+    claimed = folder / f"{token}.sending"
+    try:
+        # A rename is atomic: of two requests for one link, one gets the file.
+        os.rename(folder / f"{token}.zip", claimed)
+    except OSError:
+        raise HTTPException(410, detail="This download link was already used") from None
+    return FileResponse(
+        claimed,
+        media_type="application/zip",
+        filename=name,
+        headers={"Cache-Control": "no-store", "X-Content-Type-Options": "nosniff"},
+        background=BackgroundTask(claimed.unlink, missing_ok=True),
+    )
+
+
+def _dest_dir(workspace: Path, dest: object) -> Path:
+    if not isinstance(dest, str):
+        raise HTTPException(400, detail="dest_dir must be a workspace folder")
+    target = (workspace / dest).resolve() if dest.strip("/") else workspace
+    if not target.is_relative_to(workspace):
+        raise HTTPException(403, detail="Path traversal blocked")
+    if not target.is_dir():
+        raise HTTPException(404, detail=f"Folder not found: {dest}")
+    return target
+
+
+def _archive_name(raw: object) -> str:
+    name = unicodedata.normalize("NFKC", raw if isinstance(raw, str) else "").strip()
+    name = "".join(c for c in name if unicodedata.category(c) not in ("Cc", "Cf"))
+    if not name or "/" in name or "\\" in name or name.startswith(".") or name in ("..",):
+        raise HTTPException(400, detail="Give the archive a plain file name, like photos.zip")
+    if not name.lower().endswith(".zip"):
+        name += ".zip"
+    return name[:200]
+
+
+def _place_archive(tmp: Path, dest: Path, name: str, unique: bool) -> Path:
+    """Give the finished zip its name without ever replacing a file: a hard
+    link fails when the name is taken, where a rename would overwrite."""
+    stem, suffix = name[: -len(".zip")], ".zip"
+    candidates = [name] + ([f"{stem}_{i}{suffix}" for i in range(1, 101)] if unique else [])
+    try:
+        for cand in candidates:
+            final = dest / cand
+            try:
+                os.link(tmp, final)
+                return final
+            except FileExistsError:
+                continue
+        raise HTTPException(409, detail=f"{name} already exists in this folder")
+    finally:
+        tmp.unlink(missing_ok=True)
+
+
+@router.post("/api/workspace/archive")
+async def archive_selection(body: dict):
+    """Pack the selected entries into a .zip saved in a workspace folder."""
+    session_id = body.get("session_id") or ""
+    session_id = session_id if isinstance(session_id, str) else ""
+    workspace = _workspace_root(session_id)
+    targets = _selection(workspace, _bulk_paths(body))
+    dest = _dest_dir(workspace, body.get("dest_dir", ""))
+    name = _archive_name(body.get("name"))
+    unique = bool(body.get("unique", False))
+    if not unique and (dest / name).exists():
+        raise HTTPException(409, detail=f"{name} already exists in this folder")
+    plan = await run_background(_zip_plan, workspace, targets)
+    tmp = dest / f".{secrets.token_hex(8)}.zip.part"
+    await run_background(_write_zip, plan, tmp)
+    final = _place_archive(tmp, dest, name, unique)
+    return {
+        "path": final.relative_to(workspace).as_posix(),
+        "name": final.name,
+        "files": sum(1 for src, _ in plan if src is not None),
+        "bytes": final.stat().st_size,
+    }
+
+
+def _move_entries(workspace: Path, targets: list[Path], dest: Path) -> dict:
+    moved, conflicts = [], []
+    for target in targets:
+        rel = target.relative_to(workspace).as_posix()
+        if target == dest or dest.is_relative_to(target):
+            conflicts.append({"path": rel, "reason": "a folder cannot be moved into itself"})
+            continue
+        if target.parent == dest:
+            conflicts.append({"path": rel, "reason": "already in that folder"})
+            continue
+        new = dest / target.name
+        if new.exists() or new.is_symlink():
+            conflicts.append({"path": rel, "reason": f"{target.name} already exists there"})
+            continue
+        try:
+            shutil.move(str(target), str(new))
+        except OSError as e:
+            conflicts.append({"path": rel, "reason": e.strerror or str(e)})
+            continue
+        moved.append({"from": rel, "to": new.relative_to(workspace).as_posix()})
+    return {"moved": moved, "conflicts": conflicts}
+
+
+@router.post("/api/workspace/move")
+async def move_selection(body: dict):
+    """Move the selected entries into a folder. Nothing is ever overwritten:
+    an entry whose name is taken there is reported and left where it is."""
+    session_id = body.get("session_id") or ""
+    session_id = session_id if isinstance(session_id, str) else ""
+    workspace = _workspace_root(session_id)
+    targets = _selection(workspace, _bulk_paths(body))
+    dest = _dest_dir(workspace, body.get("dest_dir", ""))
+    return await run_background(_move_entries, workspace, targets, dest)
 
 
 _SENSITIVE_FILES = {"settings.json", ".env", "secrets.json", "credentials.json"}

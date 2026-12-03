@@ -241,7 +241,98 @@ body.fp-resizing #main { pointer-events: none; }
     flex: 1;
     overflow-y: auto;
     padding: var(--sp-1) 0;
+    position: relative;     /* the marquee box is placed inside it */
 }
+
+/* ======================================================================
+   Multi-select: row checkboxes, the selected state, the drag box, the bar
+   ====================================================================== */
+.fp-check {
+    display: none;
+    flex-shrink: 0;
+    width: 14px;
+    height: 14px;
+    border: 1px solid var(--line-faint, var(--border));
+    border-radius: 3px;
+    align-items: center;
+    justify-content: center;
+    color: transparent;
+    background: var(--bg);
+}
+.fp-tree.selecting .fp-check { display: inline-flex; }
+.fp-tree-item.selected .fp-check {
+    background: var(--accent);
+    border-color: var(--accent);
+    color: var(--bg);
+}
+.fp-tree-item.selected,
+.fp-tree-item.selected:hover {
+    background: var(--accent-subtle);
+    color: var(--text-bright);
+}
+.fp-tree-item[role="option"]:focus-visible {
+    outline: 2px solid var(--accent);
+    outline-offset: -2px;
+    border-radius: var(--radius-sm);
+}
+/* While selecting, a row's own delete and menu step aside: the bar acts. */
+.fp-tree.select-mode .fp-tree-actions,
+.fp-tree.select-mode .fp-row-menu { display: none; }
+.fp-marquee {
+    position: absolute;
+    z-index: 3;
+    border: 1px solid var(--accent);
+    background: var(--accent-subtle);
+    pointer-events: none;
+}
+.fp-grid .fp-check {
+    position: absolute;
+    top: var(--sp-2);
+    left: var(--sp-2);
+    z-index: 2;
+}
+
+.fp-selbar {
+    display: flex;
+    align-items: center;
+    flex-wrap: wrap;
+    gap: var(--sp-1) var(--sp-2);
+    margin: 0 var(--sp-2) var(--sp-1);
+    padding: var(--sp-1) var(--sp-2);
+    border: 1px solid var(--accent-dim, var(--border));
+    border-radius: var(--radius);
+    background: var(--bg-surface, var(--bg-raised));
+    font-size: var(--text-xs);
+}
+.fp-selbar[hidden] { display: none; }
+.fp-selbar-count {
+    color: var(--text-bright);
+    font-weight: 500;
+    margin-right: auto;
+    white-space: nowrap;
+}
+.fp-selbar-actions {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 2px;
+}
+.fp-selbar-btn {
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+    padding: 2px 6px;
+    background: none;
+    border: 1px solid transparent;
+    border-radius: var(--radius-sm, 2px);
+    color: var(--text-dim);
+    font: inherit;
+    cursor: pointer;
+}
+.fp-selbar-btn:hover:not(:disabled) { color: var(--accent); border-color: var(--border); }
+.fp-selbar-btn.danger:hover:not(:disabled) { color: var(--error); }
+.fp-selbar-btn:disabled { opacity: 0.4; cursor: default; }
+.fp-selbar-btn:focus-visible { outline: 2px solid var(--accent); outline-offset: -1px; }
+.fp-select-toggle[aria-pressed="true"] { color: var(--accent); }
 
 .fp-tree-item-wrap {
     position: relative;
@@ -305,11 +396,91 @@ body.fp-resizing #main { pointer-events: none; }
 .fp-tree-icon {
     flex-shrink: 0;
     font-size: 10px;
-    width: 14px;
+    width: 18px;
+    height: 18px;
+    position: relative;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
     text-align: center;
     color: var(--text-faint);
 }
 .fp-tree-item.dir .fp-tree-icon { color: var(--accent-dim); }
+
+/* A row's picture sits over its kind icon and only shows once it has loaded,
+   so a slow or failed thumbnail never leaves an empty square. */
+.fp-thumb {
+    position: absolute;
+    inset: 0;
+    width: 100%;
+    height: 100%;
+    object-fit: cover;
+    border-radius: 2px;
+    opacity: 0;
+    transition: opacity var(--transition-fast);
+    pointer-events: none;
+}
+.fp-tree-icon.has-thumb > .fp-thumb { opacity: 1; }
+.fp-tree-icon.has-thumb > svg { visibility: hidden; }
+
+/* ======================================================================
+   Grid view: tiles of about 128px with the picture on top
+   ====================================================================== */
+.fp-tree.fp-grid {
+    display: grid;
+    grid-template-columns: repeat(auto-fill, minmax(128px, 1fr));
+    /* A tile clips its overflow, so its minimum height is 0: without this a
+       full panel squeezes every row and the names fall off the bottom. */
+    grid-auto-rows: max-content;
+    gap: var(--sp-2);
+    padding: var(--sp-2);
+    align-content: start;
+}
+.fp-grid .fp-tree-item-wrap { border-radius: var(--radius); }
+.fp-grid .fp-tree-item {
+    flex-direction: column;
+    align-items: stretch;
+    gap: 2px;
+    height: 100%;
+    padding: var(--sp-1);
+    border-radius: var(--radius);
+    white-space: normal;
+}
+.fp-grid .fp-tree-icon {
+    width: 100%;
+    height: auto;
+    aspect-ratio: 1;
+    background: var(--bg);
+    border-radius: var(--radius-sm, 2px);
+    overflow: hidden;
+}
+.fp-grid .fp-thumb { border-radius: 0; }
+.fp-grid .fp-tree-name {
+    flex: none;
+    direction: ltr;
+    text-align: center;
+    white-space: nowrap;
+}
+.fp-grid .fp-tree-meta {
+    width: auto;
+    padding-left: 0;
+    text-align: center;
+}
+.fp-grid .fp-tree-count,
+.fp-grid .fp-tree-date,
+.fp-grid .fp-swipe-delete-bg { display: none; }
+.fp-grid .fp-tree-actions {
+    top: var(--sp-2);
+    right: var(--sp-2);
+    transform: none;
+}
+.fp-grid .fp-row-menu {
+    position: absolute;
+    top: 0;
+    right: 0;
+    margin: 0;
+    background: var(--bg-raised);
+}
 
 /* The row's overflow control — touch only, and rendered only there (E6).
    The negative block margin cancels the row's own 8px touch padding so a
@@ -734,7 +905,7 @@ body.fp-resizing #main { pointer-events: none; }
 .fp-col-h.sortable { cursor: pointer; transition: color var(--transition-fast); }
 .fp-col-h.sortable:hover { color: var(--text-dim); }
 .fp-col-h.active { color: var(--text); }
-.fp-col-h.col-h-icon  { width: 14px; }
+.fp-col-h.col-h-icon  { width: 18px; }
 .fp-col-h.col-h-name  { flex: 1; min-width: 0; }
 .fp-col-h.col-h-count { width: 56px; text-align: right; }
 .fp-col-h.col-h-meta  { width: 44px; text-align: right; padding-left: var(--sp-2); }
