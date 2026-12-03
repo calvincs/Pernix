@@ -3,16 +3,19 @@
 from __future__ import annotations
 
 import asyncio
+import base64
 import hashlib
+import hmac
 import logging
 import os
 import shutil
 import time
 import unicodedata
 from pathlib import Path
+from urllib.parse import quote
 
 from fastapi import APIRouter, File, Form, HTTPException, Query, UploadFile
-from fastapi.responses import FileResponse, JSONResponse
+from fastapi.responses import FileResponse, JSONResponse, RedirectResponse
 
 from config import settings
 from core.pools import run_background
@@ -221,14 +224,60 @@ def _search_workspace(workspace: Path, query: str, scope: str) -> dict:
 WORKSPACE_SANDBOX_CSP = "sandbox allow-scripts allow-forms allow-modals allow-pointer-lock allow-popups allow-downloads"
 
 
-@router.get("/workspace/{path:path}")
-async def serve_workspace_file(path: str, session_id: str = Query("")):
-    workspace = _workspace_root(session_id)
-    file_path = (workspace / path).resolve()
-    if not file_path.is_relative_to(workspace):
-        raise HTTPException(403, detail="Path traversal blocked")
-    if not file_path.exists() or not file_path.is_file():
+# --- Page view links ------------------------------------------------------------
+# A sandboxed page has an opaque origin, so the browser does not send the
+# SameSite=Lax auth cookie with its own requests: a page's sibling script,
+# stylesheet or picture got 401. So an HTML page is redirected to a view link
+# whose path carries a signed, expiring grant to read the page's OWN folder
+# (and below). Relative URLs in the page resolve under the same grant. A
+# leaked link reads only that folder, only until it expires, and never the API.
+
+_VIEW_PREFIX = "/wsview/"
+_VIEW_TTL_S = 12 * 3600
+_VIEW_PAGE_EXTS = {".html", ".htm"}
+_view_fallback_key = os.urandom(32)
+
+
+def _view_key() -> bytes:
+    return (settings.auth_token or "").encode() or _view_fallback_key
+
+
+def _b64(raw: bytes) -> str:
+    return base64.urlsafe_b64encode(raw).decode().rstrip("=")
+
+
+def _unb64(text: str) -> bytes:
+    return base64.urlsafe_b64decode(text + "=" * (-len(text) % 4))
+
+
+def _view_sig(exp: int, sid: str, folder: str) -> str:
+    msg = f"{exp}|{sid}|{folder}".encode()
+    return _b64(hmac.new(_view_key(), msg, hashlib.sha256).digest()[:18])
+
+
+def make_view_grant(folder: str, session_id: str = "", now: float | None = None) -> str:
+    """A signed grant to read ``folder`` (workspace-relative, '' = root)."""
+    exp = int((time.time() if now is None else now) + _VIEW_TTL_S)
+    sid = session_id or "-"
+    return f"{exp}.{sid}.{_b64(folder.encode()) or '-'}.{_view_sig(exp, sid, folder)}"
+
+
+def _check_view_grant(grant: str) -> tuple[str, str]:
+    """(session_id, folder) of a valid grant; HTTPException otherwise."""
+    try:
+        exp_s, sid, folder_b, sig = grant.split(".")
+        exp = int(exp_s)
+        folder = "" if folder_b == "-" else _unb64(folder_b).decode()
+    except (ValueError, UnicodeDecodeError):
+        raise HTTPException(404, detail="File not found") from None
+    if not hmac.compare_digest(sig, _view_sig(exp, sid, folder)):
         raise HTTPException(404, detail="File not found")
+    if exp < time.time():
+        raise HTTPException(410, detail="This view link has expired; open the file again from Pernix")
+    return ("" if sid == "-" else sid), folder
+
+
+def _serve_sandboxed(file_path: Path) -> FileResponse:
     media_type = _CONTENT_TYPES.get(file_path.suffix.lower())
     # The editor keeps this value and hands it back as base_mtime on save,
     # which is how a PUT can tell "nobody touched it" from "the agent
@@ -257,6 +306,40 @@ async def serve_workspace_file(path: str, session_id: str = Query("")):
             "Access-Control-Expose-Headers": "X-File-Mtime",
         },
     )
+
+
+@router.get("/workspace/{path:path}")
+async def serve_workspace_file(path: str, session_id: str = Query("")):
+    workspace = _workspace_root(session_id)
+    file_path = (workspace / path).resolve()
+    if not file_path.is_relative_to(workspace):
+        raise HTTPException(403, detail="Path traversal blocked")
+    if not file_path.exists() or not file_path.is_file():
+        raise HTTPException(404, detail="File not found")
+    if file_path.suffix.lower() in _VIEW_PAGE_EXTS:
+        rel = file_path.relative_to(workspace)
+        folder = rel.parent.as_posix()
+        folder = "" if folder == "." else folder
+        grant = make_view_grant(folder, session_id)
+        target = _VIEW_PREFIX + grant + "/" + "/".join(quote(part) for part in rel.parts)
+        return RedirectResponse(
+            target, status_code=302, headers={"Cache-Control": "no-store", "Referrer-Policy": "no-referrer"}
+        )
+    return _serve_sandboxed(file_path)
+
+
+@router.get(_VIEW_PREFIX + "{grant}/{path:path}")
+async def serve_view_file(grant: str, path: str):
+    """A file under a page view grant. Public route: the grant is the auth."""
+    session_id, folder = _check_view_grant(grant)
+    workspace = _workspace_root(session_id)
+    scope = (workspace / folder).resolve()
+    file_path = (workspace / path).resolve()
+    if not scope.is_relative_to(workspace) or not file_path.is_relative_to(scope):
+        raise HTTPException(403, detail="Outside this page's folder")
+    if not file_path.is_file():
+        raise HTTPException(404, detail="File not found")
+    return _serve_sandboxed(file_path)
 
 
 # --- Video preview ------------------------------------------------------------

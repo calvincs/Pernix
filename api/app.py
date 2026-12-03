@@ -507,7 +507,8 @@ from urllib.parse import parse_qs as _parse_qs
 
 from starlette.types import ASGIApp, Receive, Scope, Send
 
-_PUBLIC_PREFIXES = ("/static/", "/favicon.ico")
+# /wsview/ carries its own signed grant (api/routers/workspace.py).
+_PUBLIC_PREFIXES = ("/static/", "/favicon.ico", "/wsview/")
 _PUBLIC_EXACT = {"/", "/api/health", "/sw.js"}
 
 
