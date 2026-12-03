@@ -47,7 +47,7 @@ _MAPPED_TABLES = (
 _DATA_LAYOUT = """\
 data/sessions.db          all tables below (SQLite; WAL)
 data/memories/*.md        long-term memory (markdown = source of truth; _index.db is rebuildable)
-data/workspace/           your working directory (served at {base}/workspace/...)
+data/workspace/           your working directory (you view it at {base}/workspace/...; share with the user as a relative link like [x](dir/x.html), never localhost)
 data/workspace/.jobs/     background-job logs + exit sidecars
 data/workspace/tmp/       scratch ($TMPDIR for bash/jobs/gates; use it, not /tmp); old entries swept by age
 data/workspace/rlm/       RLM run residue (trace.jsonl, payloads.jsonl, draft.txt)
@@ -158,6 +158,8 @@ def build_system_map(app=None) -> str:
         ),
         "Call it from bash (curl) or repl. http_get, browse_web and browser reach only "
         "/workspace/ paths on this address; every other path is refused to them.",
+        "These localhost addresses are for you. A file link shared with the user is a relative "
+        "workspace path, e.g. [Frog pond](frog-pond/frog-pond.html).",
         "",
         "## Data layout",
         "```",
