@@ -1592,6 +1592,15 @@ function renderViewer(container) {
         const dlBtn = el('button', { class: 'fp-btn' }, [text('download')]);
         dlBtn.addEventListener('click', () => downloadWorkspaceFile(file.path, file.name, _fileScope(file)));
         actions.appendChild(dlBtn);
+
+        const delBtn = el('button', {
+            class: 'fp-btn danger', title: `Delete ${file.name}`, 'aria-label': `Delete ${file.name}`,
+        }, [text('delete')]);
+        delBtn.addEventListener('click', () => {
+            if (!guardDirty()) return;
+            deleteEntry(file.path, 'file', _fileScope(file));
+        });
+        actions.appendChild(delBtn);
     }
 
     const toolbar = el('div', { class: 'fp-toolbar' }, [
@@ -1911,7 +1920,7 @@ async function saveFile(container, { force = false } = {}) {
 // File operations
 // ---------------------------------------------------------------------------
 
-async function deleteEntry(path, type = 'file') {
+async function deleteEntry(path, type = 'file', sid = _scopeSid) {
     const name = path.split('/').pop() || path;
     const go = await confirmDanger({
         title: type === 'dir' ? `Delete the folder "${name}"?` : `Delete "${name}"?`,
@@ -1925,10 +1934,13 @@ async function deleteEntry(path, type = 'file') {
     });
     if (!go) return;
     try {
-        const scope = _scopeQuery();
+        const scope = _scopeQuery(sid);
         await del(`/workspace/${path.split('/').map(encodeURIComponent).join('/')}${scope ? `?${scope}` : ''}`);
         _closeViewerFor(path);
-        await loadWorkspace({ path: _wsCurrentPath });
+        // A file open from another folder (the session changed under it) is
+        // not in the listing on screen; only the viewer has to go.
+        if (sid === _scopeSid) await loadWorkspace({ path: _wsCurrentPath });
+        else renderCurrentTab();
     } catch (e) {
         notify('error', `Could not delete ${path}: ${e.message || e}`);
     }
