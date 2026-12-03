@@ -471,6 +471,182 @@ async def video_preview(path: str = Query(...), probe: bool = Query(False), sess
     return JSONResponse({"status": "converting"}, status_code=200 if probe else 202)
 
 
+# --- Thumbnails ---------------------------------------------------------------
+# The Explorer's list and grid show a small picture of an image or a video. A
+# thumbnail is made once per (file, mtime, size) and cached beside the video
+# copies, so an incognito session's thumbnails stay in its own folder and are
+# deleted with it. Anything that cannot be made (a broken file, a format
+# Pillow does not read, a decompression bomb) answers 415 and the row keeps
+# its icon. SVG is never rasterized here: the client shows it with <img>, in
+# which its scripts cannot run.
+
+_THUMB_SIZES = (64, 128, 256)
+_THUMB_IMAGE_EXTS = {".png", ".jpg", ".jpeg", ".gif", ".webp", ".bmp", ".tif", ".tiff"}
+_THUMB_VIDEO_EXTS = _VIDEO_EXTS | {".ogv"}
+_THUMB_TIMEOUT_S = 15
+# Far above any photo a phone takes (a 200 MP sensor is the outlier) and far
+# below what would exhaust memory decoding it.
+_THUMB_MAX_PIXELS = 120_000_000
+_THUMB_KEEP_DAYS = 30
+_THUMB_FAILED_MAX = 2000
+_thumb_failed: dict[str, str] = {}
+_thumb_slot: asyncio.Semaphore | None = None
+_thumb_pruned_at = 0.0
+
+try:  # HEIC/HEIF from a phone, only where the optional plugin is installed
+    import pillow_heif  # type: ignore[import-not-found]
+
+    pillow_heif.register_heif_opener()
+    _THUMB_IMAGE_EXTS |= {".heic", ".heif"}
+except Exception:  # noqa: BLE001 — absent plugin: those files keep their icon
+    pass
+
+
+def _thumb_size(size: int) -> int:
+    """The smallest supported edge that is at least ``size``."""
+    for s in _THUMB_SIZES:
+        if size <= s:
+            return s
+    return _THUMB_SIZES[-1]
+
+
+def _thumb_target(file_path: Path, size: int) -> Path:
+    st = file_path.stat()
+    key = hashlib.sha256(f"{file_path}|{st.st_mtime_ns}|{st.st_size}".encode()).hexdigest()[:32]
+    return _preview_dir_for(file_path) / "thumbs" / f"{key}-{size}.webp"
+
+
+def _thumb_from_image(im, size: int, dst: Path) -> None:
+    from PIL import ImageOps
+
+    w, h = im.size
+    if w * h > _THUMB_MAX_PIXELS:
+        raise ValueError(f"image too large to preview ({w}x{h})")
+    # JPEG decodes at 1/2, 1/4 or 1/8 scale when asked first: a 48 MP photo
+    # costs a fraction of the memory and time.
+    im.draft("RGB", (size * 2, size * 2))
+    im = ImageOps.exif_transpose(im)
+    im.thumbnail((size, size))
+    if im.mode not in ("RGB", "RGBA"):
+        im = im.convert("RGBA" if "A" in im.getbands() or im.mode == "P" else "RGB")
+    tmp = dst.with_suffix(".part")
+    try:
+        im.save(tmp, "WEBP", quality=80, method=4)
+        tmp.replace(dst)
+    finally:
+        tmp.unlink(missing_ok=True)
+
+
+def _make_image_thumb(src: Path, size: int, dst: Path) -> None:
+    from PIL import Image
+
+    with Image.open(src) as im:
+        _thumb_from_image(im, size, dst)
+
+
+def _video_poster_png(src: Path) -> bytes:
+    """One frame as PNG: a second in, or the first frame of a shorter clip."""
+    import subprocess
+
+    for at in ("1", "0"):
+        cmd = [
+            "ffmpeg", "-nostdin", "-loglevel", "error", "-ss", at, "-i", str(src),
+            "-frames:v", "1", "-vf", "scale='min(512,iw)':-2", "-f", "image2pipe", "-vcodec", "png", "-",
+        ]  # fmt: skip
+        out = subprocess.run(cmd, capture_output=True, timeout=_THUMB_TIMEOUT_S, check=False).stdout
+        if out:
+            return out
+    raise ValueError("no frame could be read from the video")
+
+
+def _make_video_thumb(src: Path, size: int, dst: Path) -> None:
+    import io
+
+    from PIL import Image
+
+    with Image.open(io.BytesIO(_video_poster_png(src))) as im:
+        _thumb_from_image(im, size, dst)
+
+
+def _prune_thumbs(folder: Path) -> None:
+    global _thumb_pruned_at
+    now = time.time()
+    if now - _thumb_pruned_at < 3600:
+        return
+    _thumb_pruned_at = now
+    cutoff = now - _THUMB_KEEP_DAYS * 86400
+    try:
+        for old in folder.iterdir():
+            try:
+                if old.stat().st_mtime < cutoff:
+                    old.unlink()
+            except OSError:
+                pass
+    except OSError:
+        pass
+
+
+def _build_thumb(src: Path, size: int, dst: Path, video: bool) -> None:
+    dst.parent.mkdir(parents=True, exist_ok=True)
+    _prune_thumbs(dst.parent)
+    (_make_video_thumb if video else _make_image_thumb)(src, size, dst)
+
+
+def _remember_thumb_failure(key: str, reason: str) -> None:
+    if len(_thumb_failed) >= _THUMB_FAILED_MAX:
+        _thumb_failed.pop(next(iter(_thumb_failed)))
+    _thumb_failed[key] = reason
+
+
+@router.get("/api/workspace/thumb")
+async def workspace_thumb(
+    path: str = Query(...),
+    size: int = Query(128),
+    session_id: str = Query(""),
+    v: str = Query("", description="The file's mtime; makes the URL safe to cache forever"),
+):
+    """A small WebP of a workspace image or video, for the Explorer."""
+    workspace = _workspace_root(session_id)
+    file_path = (workspace / path).resolve()
+    if not file_path.is_relative_to(workspace):
+        raise HTTPException(403, detail="Path traversal blocked")
+    if not file_path.is_file():
+        raise HTTPException(404, detail="File not found")
+    ext = file_path.suffix.lower()
+    video = ext in _THUMB_VIDEO_EXTS
+    if not video and ext not in _THUMB_IMAGE_EXTS:
+        raise HTTPException(415, detail="No thumbnail for this kind of file")
+    if video and shutil.which("ffmpeg") is None:
+        raise HTTPException(415, detail="ffmpeg is not installed on the server")
+    edge = _thumb_size(size)
+    target = _thumb_target(file_path, edge)
+    key = target.name
+    if key in _thumb_failed:
+        raise HTTPException(415, detail=_thumb_failed[key])
+    if not target.is_file():
+        global _thumb_slot
+        if _thumb_slot is None:
+            # Its own slots: the video-preview one can be busy for half an hour.
+            _thumb_slot = asyncio.Semaphore(3)
+        async with _thumb_slot:
+            if not target.is_file():
+                try:
+                    await asyncio.wait_for(
+                        run_background(_build_thumb, file_path, edge, target, video), timeout=_THUMB_TIMEOUT_S + 5
+                    )
+                except Exception as e:  # noqa: BLE001 — any failure means "show the icon"
+                    reason = "the thumbnail took too long" if isinstance(e, TimeoutError) else str(e)[:200]
+                    _remember_thumb_failure(key, reason or type(e).__name__)
+                    logger.info("thumbnail failed for %s: %s", file_path.name, _thumb_failed[key])
+                    raise HTTPException(415, detail=_thumb_failed[key]) from None
+    cache = "private, max-age=31536000, immutable" if v else "private, max-age=60"
+    return FileResponse(
+        target,
+        media_type="image/webp",
+        headers={"Content-Security-Policy": "sandbox", "X-Content-Type-Options": "nosniff", "Cache-Control": cache},
+    )
+
+
 def _stale(file_path: Path, base_mtime) -> float | None:
     """Current mtime when ``base_mtime`` is stale, else None.
 
