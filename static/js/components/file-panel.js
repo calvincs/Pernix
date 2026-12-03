@@ -1339,7 +1339,6 @@ function downloadWorkspaceFile(path, name, sid = _scopeSid) {
 
 // One saver per open file, so the bytes the viewer pre-fetched for the share
 // sheet are the ones the tap uses, across the viewer's re-renders.
-let _saver = null;   // { key, saver }
 
 function _saverFor(path, name, sid = _scopeSid) {
     const key = `${sid || ''}\n${path}`;
@@ -1899,6 +1898,7 @@ function _renderEntries(parent, entries) {
 // listings, which is where the shape is borrowed from.
 let _previewUrl = null;   // the one object URL this panel owns, or null
 let _previewSeq = 0;      // ownership generation for preview loads
+let _saver = null;        // { key, saver }: the open file's pre-fetched copy for Download
 
 // Which folder previews are read from: an incognito session's own (its id),
 // or the shared workspace (null). Set by setWorkspaceScope.
