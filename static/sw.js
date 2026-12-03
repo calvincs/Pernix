@@ -53,6 +53,7 @@ const SHELL_ASSETS = [
     '/static/js/notifications.js',
     '/static/js/a11y.js',
     '/static/js/feedback.js',
+    '/static/js/incognito.js',
     // An entry script in its own right: index.html loads it directly, so an
     // offline shell without it has an #expand-btn that opens nothing.
     '/static/js/components/compose-editor.js',

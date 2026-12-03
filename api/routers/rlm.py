@@ -78,13 +78,21 @@ async def get_rlm_run_trace(run_id: str, after: int = 0, limit: int = 500):
     }
 
 
+def _is_private_run_dir(run_dir: Path) -> bool:
+    """A run made by an incognito session lives in that session's folder,
+    outside the workspace. Its row stores the absolute path."""
+    from core import incognito
+
+    return incognito.is_inside_any_root(run_dir)
+
+
 def _run_dir(run: dict) -> Path:
     # run_dir is workspace-relative and comes from our own DB row (never from
     # the caller), so joining it under the workspace is safe; the containment
     # check is belt-and-braces against a corrupted row.
     workspace = Path(settings.workspace_dir).resolve()
     run_dir = (workspace / run["run_dir"]).resolve()
-    if not run_dir.is_relative_to(workspace):
+    if not run_dir.is_relative_to(workspace) and not _is_private_run_dir(run_dir):
         raise HTTPException(status_code=400, detail="run_dir escapes the workspace")
     return run_dir
 

@@ -162,6 +162,7 @@ def _pick_session() -> dict | None:
                WHERE s.snooze_reviewed_at IS NOT NULL
                  AND {db.SQL_SESSION_IS_IDLE}
                  AND s.updated_at < ?
+                 AND s.incognito_root IS NULL
                  AND s.session_type NOT IN ('worker', 'canary')
                  AND (
                      SELECT COUNT(*) FROM messages m

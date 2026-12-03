@@ -17,6 +17,7 @@ import {
 } from './modals/jobs.js';
 import { renderCanaryTab } from './modals/canary.js';
 import { renderTrustTab } from './modals/trust.js';
+import { isIncognito } from '../incognito.js';
 
 // ---------------------------------------------------------------------------
 // Monaco Editor (vendored) with lightweight textarea fallback
@@ -332,6 +333,14 @@ let _lastSnoozeActivity = null; // latest snooze.activity payload while a cycle 
 let _pendingProposals = [];
 let _searchTimer = null;
 
+// An incognito session has its own folder. While one is open, the Workspace
+// tab lists that folder, every file URL carries its id, and nothing about it
+// reaches localStorage. The ordinary place you were is kept here and put back
+// when you return to an ordinary session. Every other session's requests stay
+// exactly as they were. The scope itself and the URL helpers sit in the
+// preview ownership block below, because every preview is read through them.
+let _ordinaryWs = null;    // { path, expanded } saved while _scopeSid is set
+
 // ---------------------------------------------------------------------------
 // Extension maps
 // ---------------------------------------------------------------------------
@@ -404,8 +413,9 @@ function saveState() {
             // rather than starting over at Skills. (S7)
             group: _state.group,
             groupTabs: _state.groupTabs,
-            expandedDirs: [..._state.expandedDirs],
-            wsPath: _wsCurrentPath,
+            // Never an incognito folder's paths: those stay in memory.
+            expandedDirs: [...(_scopeSid ? (_ordinaryWs?.expanded || []) : _state.expandedDirs)],
+            wsPath: _scopeSid ? (_ordinaryWs?.path || '') : _wsCurrentPath,
             wsSortBy: _state.wsSortBy,
         }));
     } catch {}
@@ -436,6 +446,48 @@ function loadState() {
             _state.wsSortBy = s.wsSortBy;
         }
     } catch {}
+}
+
+// ---------------------------------------------------------------------------
+// Incognito scope
+// ---------------------------------------------------------------------------
+
+/**
+ * Point the Workspace tab at the open session's folder when it is incognito,
+ * or back at the shared workspace. Called by app.js on every session switch.
+ *
+ * @param {string|null} sid  the open session, or null
+ */
+export function setWorkspaceScope(sid) {
+    const next = sid && isIncognito(sid) ? sid : null;
+    if (next === _scopeSid) return;
+    const prev = _scopeSid;
+    if (!prev) _ordinaryWs = { path: _wsCurrentPath, expanded: _state.expandedDirs };
+    _scopeSid = next;
+    if (next) {
+        _wsCurrentPath = '';
+        _state.expandedDirs = new Set();
+    } else if (_ordinaryWs) {
+        _wsCurrentPath = _ordinaryWs.path;
+        _state.expandedDirs = _ordinaryWs.expanded;
+        _ordinaryWs = null;
+    }
+    _wsSearchQuery = '';
+    _wsEntries = [];
+    _wsParent = null;
+    // A file open from the other folder belongs to it. Unsaved edits stay on
+    // screen and still save to where they came from; anything else closes.
+    const file = _state.currentFile;
+    if (file && file.source === 'workspace') {
+        if (_state.dirty) {
+            if (!('scope' in file)) file.scope = prev;
+        } else {
+            _disposePreview();
+            _state.currentFile = null;
+            _state.viewMode = 'tree';
+        }
+    }
+    if (_panel && _state.open && _state.tab === 'workspace') loadWorkspace({ path: _wsCurrentPath });
 }
 
 // ---------------------------------------------------------------------------
@@ -856,6 +908,7 @@ async function loadWorkspace(opts = {}) {
         const params = [];
         if (query) params.push(`q=${encodeURIComponent(query)}`);
         if (navPath) params.push(`path=${encodeURIComponent(navPath)}`);
+        if (_scopeSid) params.push(_scopeQuery());
         if (params.length) url += '?' + params.join('&');
 
         const data = await get(url);
@@ -908,12 +961,13 @@ function renderWorkspace() {
         loadWorkspace({ path: _wsCurrentPath });
     });
 
+    const rootName = _scopeSid ? 'this chat\u2019s folder' : 'the workspace root';
     const uploadBtn = el('button', {
         class: 'fp-icon-btn',
-        title: _wsCurrentPath ? `Upload into ${_wsCurrentPath}/` : 'Upload into the workspace root',
+        title: _wsCurrentPath ? `Upload into ${_wsCurrentPath}/` : `Upload into ${rootName}`,
         'aria-label': _wsCurrentPath
             ? `Upload a file into ${_wsCurrentPath}`
-            : 'Upload a file into the workspace root',
+            : `Upload a file into ${rootName}`,
     }, [icon('arrow-up')]);
     uploadBtn.addEventListener('click', triggerUpload);
 
@@ -929,11 +983,18 @@ function renderWorkspace() {
     container.appendChild(el('div', { class: 'fp-section-header' }, [
         el('div', {}, [
             el('span', { class: 'fp-section-label' }, [text('Workspace')]),
+            ...(_scopeSid ? [el('span', { class: 'fp-scope-label' }, [
+                icon('incognito', { size: 12 }),
+                text('This chat\u2019s folder'),
+            ])] : []),
             el('div', { class: 'fp-section-sub' }, [text(subtitle)]),
         ]),
         el('div', { class: 'fp-section-actions' }, [refreshBtn, uploadBtn]),
     ]));
-    container.appendChild(_buildTabDesc(
+    container.appendChild(_scopeSid ? _buildTabDesc(
+        'This incognito chat\u2019s own folder.',
+        'Files here belong to this chat only. Deleting the chat deletes them. Uploads land in the folder you are currently looking at.',
+    ) : _buildTabDesc(
         'Your agent\'s working directory — browse, upload, and edit files.',
         'Files live at data/workspace/ and are accessible to agent tools. Navigate directories with the tree, view file contents inline, or open the editor to modify them directly. Uploads land in the folder you are currently looking at.',
     ));
@@ -1116,9 +1177,9 @@ function _sortedWsEntries(entries, sortBy) {
 }
 
 /** Save a workspace file. Shared by the viewer's button and the row sheet. */
-function downloadWorkspaceFile(path, name) {
+function downloadWorkspaceFile(path, name, sid = _scopeSid) {
     const a = document.createElement('a');
-    a.href = `/workspace/${path}`;
+    a.href = _wsFileUrl(path, sid);
     a.download = name || path.split('/').pop();
     a.click();
 }
@@ -1273,6 +1334,28 @@ function _renderEntries(parent, entries) {
 let _previewUrl = null;   // the one object URL this panel owns, or null
 let _previewSeq = 0;      // ownership generation for preview loads
 
+// Which folder previews are read from: an incognito session's own (its id),
+// or the shared workspace (null). Set by setWorkspaceScope.
+let _scopeSid = null;
+
+/** `session_id=<id>` for an incognito folder, or '' for the shared workspace. */
+function _scopeQuery(sid = _scopeSid) {
+    return sid ? `session_id=${encodeURIComponent(sid)}` : '';
+}
+
+/** The URL a workspace file is served from, in the given folder. */
+function _wsFileUrl(path, sid = _scopeSid) {
+    const q = _scopeQuery(sid);
+    return `/workspace/${path}${q ? `?${q}` : ''}`;
+}
+
+/** The folder an open file came from. A file with unsaved edits keeps its
+ *  own folder when the session changes under it. */
+function _fileScope(file) {
+    return file && 'scope' in file ? file.scope : _scopeSid;
+}
+
+
 function _releasePreviewUrl() {
     if (!_previewUrl) return;
     URL.revokeObjectURL(_previewUrl);
@@ -1350,7 +1433,8 @@ function _closeViewerFor(path) {
 function _watchVideoFormat(video, file, viewer) {
     const gen = _previewSeq;
     let started = false;
-    const q = `/api/workspace/video-preview?path=${encodeURIComponent(file.path)}`;
+    const scope = _scopeQuery(_fileScope(file));
+    const q = `/api/workspace/video-preview?path=${encodeURIComponent(file.path)}${scope ? `&${scope}` : ''}`;
     const gone = () => _previewSuperseded(gen) || !video.isConnected;
     const fallback = () => {
         if (started || gone()) return;
@@ -1386,7 +1470,7 @@ function _watchVideoFormat(video, file, viewer) {
 // ── end preview ownership ──────────────────────────────────────────────────
 
 async function viewFile(path, source = 'workspace') {
-    const url = `/workspace/${path}`;
+    const url = _wsFileUrl(path);
     // Claiming the generation here is what makes the SECOND click authoritative:
     // from this line on, whatever this call loads is the only thing allowed to
     // reach the viewer, and any earlier load is already obsolete.
@@ -1499,14 +1583,14 @@ function renderViewer(container) {
     if (inWorkspace && canOpenInBrowser(file.name)) {
         const openBtn = el('button', { class: 'fp-btn' }, [text('open')]);
         openBtn.addEventListener('click', () => {
-            window.open(`/workspace/${file.path}`, '_blank');
+            window.open(_wsFileUrl(file.path, _fileScope(file)), '_blank');
         });
         actions.appendChild(openBtn);
     }
 
     if (inWorkspace) {
         const dlBtn = el('button', { class: 'fp-btn' }, [text('download')]);
-        dlBtn.addEventListener('click', () => downloadWorkspaceFile(file.path, file.name));
+        dlBtn.addEventListener('click', () => downloadWorkspaceFile(file.path, file.name, _fileScope(file)));
         actions.appendChild(dlBtn);
     }
 
@@ -1735,7 +1819,7 @@ async function _reloadWorkspaceFile(container) {
     if (!file) return;
     const statusEl = container.querySelector('.fp-editor-status');
     try {
-        const resp = await fetch(`/workspace/${file.path}`, { headers: _authHdr() });
+        const resp = await fetch(_wsFileUrl(file.path, _fileScope(file)), { headers: _authHdr() });
         if (!resp.ok) throw new Error(`${resp.status} ${resp.statusText}`);
         file.content = await resp.text();
         file.mtime = _mtimeOf(resp);
@@ -1759,7 +1843,7 @@ async function saveFile(container, { force = false } = {}) {
     const saveBtn = container.querySelector('.save-btn');
     const pathLabel = container.querySelector('.fp-toolbar-path');
     const content = _activeEditor.getValue();
-    const url = `/workspace/${file.path}`;
+    const url = _wsFileUrl(file.path, _fileScope(file));
 
     // Indicate saving in progress
     if (saveBtn) { saveBtn.disabled = true; saveBtn.textContent = 'saving\u2026'; }
@@ -1841,7 +1925,8 @@ async function deleteEntry(path, type = 'file') {
     });
     if (!go) return;
     try {
-        await del(`/workspace/${path.split('/').map(encodeURIComponent).join('/')}`);
+        const scope = _scopeQuery();
+        await del(`/workspace/${path.split('/').map(encodeURIComponent).join('/')}${scope ? `?${scope}` : ''}`);
         _closeViewerFor(path);
         await loadWorkspace({ path: _wsCurrentPath });
     } catch (e) {
@@ -1929,6 +2014,7 @@ function triggerUpload() {
                 // were standing — so a file dropped into a folder simply was
                 // not there afterwards. (S12)
                 if (_wsCurrentPath) formData.append('path', _wsCurrentPath);
+                if (_scopeSid) formData.append('session_id', _scopeSid);
                 const resp = await fetch('/api/upload', {
                     method: 'POST', body: formData, headers: _authHdr(),
                 });

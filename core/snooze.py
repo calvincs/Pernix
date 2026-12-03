@@ -510,6 +510,13 @@ class SnoozeRunner:
 
     async def _do_cycle(self) -> None:
         """Execute activities in priority order."""
+        # A cycle is nobody's turn. If it was started from inside a session's
+        # context, it must not carry that session's incognito mark: the mark
+        # makes the memory store refuse writes.
+        from core import incognito as _incognito
+
+        _incognito.set_turn(None)
+
         from core.events import get_event_bus
 
         bus = get_event_bus()
@@ -827,6 +834,7 @@ Output valid JSON only. No markdown fences. /no_think"""
                      AND {db.SQL_SESSION_IS_IDLE}
                      AND s.updated_at < ?
                      AND s.archived_at IS NULL
+                     AND s.incognito_root IS NULL
                      AND COALESCE(s.session_type, 'normal') = 'normal'  -- only the person's own sessions
                      AND (
                          SELECT COUNT(*) FROM messages m

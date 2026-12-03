@@ -208,6 +208,8 @@ async def _save_debrief_lessons(session_id: str, lessons: list[dict]) -> int:
         session = db.get_session(session_id) or {}
         if session.get("session_type") == "canary":
             return 0  # canaries never write memory (same rule as distill)
+        if session.get("incognito_root"):
+            return 0  # an incognito session teaches nothing that outlives it
         from core.memory.store import get_memory_store
 
         store = get_memory_store()
@@ -2009,7 +2011,20 @@ def _write_post_mortem(
     value, "user", is written later by core/feedback.py when a thumb lands on
     the turn. next_msg_correction is the deterministic reading of that reply,
     recorded whatever the grader concluded.
+
+    Not written for an incognito session. The row holds a digest of the
+    transcript, and scout, synthesis and dream all read these rows; with no
+    row, none of them ever reaches the session. The in-turn check still ran
+    and still decided the retry.
     """
+    try:
+        from core import incognito
+
+        if incognito.is_active() or incognito.is_incognito(session_id):
+            return
+    except Exception as e:
+        logger.warning("Post-mortem skipped, incognito state unknown: %s", type(e).__name__)
+        return
     try:
         payload = {
             "verdict": result.verdict,
@@ -2196,6 +2211,8 @@ async def _save_user_observations(session_id: str, result: ReflectResult) -> Non
 
         if (session.get("session_type") or "normal") not in PROFILE_SESSION_TYPES:
             return
+        if session.get("incognito_root"):
+            return  # what the user says in an incognito session is not kept
         from core.memory.store import get_memory_store
 
         store = get_memory_store()

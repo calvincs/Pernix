@@ -96,6 +96,21 @@ def background_work():
         _BACKGROUND_WORK.reset(token)
 
 
+# The effort the user picked for the session whose turn is running, or None.
+# Set at the start of every agent turn. A task or thread started inside the
+# turn inherits it, as with the background mark.
+_SESSION_EFFORT: contextvars.ContextVar[str | None] = contextvars.ContextVar("pernix_session_effort", default=None)
+
+
+def set_session_effort(value: str | None) -> None:
+    """Record the running session's own reasoning effort (None = no choice).
+
+    Called once per agent turn, always, so a worker turn started from inside
+    a parent's turn does not keep the parent's value.
+    """
+    _SESSION_EFFORT.set(_valid(value or "", "session reasoning_effort") or None)
+
+
 def effort_for(model: str) -> str:
     """The reasoning_effort to send for `model`, or "" to omit the field.
 
@@ -113,6 +128,12 @@ def effort_for(model: str) -> str:
     primary = (settings.llm_model or "").strip()
     if _BACKGROUND_WORK.get() or (model and model == background and model != primary):
         return _valid(getattr(settings, "reasoning_effort_background", ""), "reasoning_effort_background")
+    # The session's own choice comes before the Primary setting, and after
+    # the background rule: a title or a memory merge made during the turn
+    # must stay cheap whatever the user picked for the chat.
+    session_effort = _SESSION_EFFORT.get()
+    if session_effort:
+        return session_effort
     return _valid(getattr(settings, "reasoning_effort", ""), "reasoning_effort")
 
 

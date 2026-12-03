@@ -64,10 +64,14 @@ def test_migration_v46_adds_the_column_to_an_existing_database(tmp_path, monkeyp
     monkeypatch.setattr("config.settings.db_path", str(tmp_path / "v45.db"))
     monkeypatch.setattr(database, "MIGRATIONS", [m for m in database.MIGRATIONS if m[0] <= 45])
     database.init_sessions_db()
-    from db import models as db
-
-    sid = db.create_session()
+    # A row as a v45 server wrote it. db.create_session writes the newest
+    # schema's columns, which a v45 database does not have.
+    sid = "0123456789ab"
     with database.connect_sessions() as conn:
+        conn.execute(
+            "INSERT INTO sessions (id, title, created_at, updated_at) VALUES (?, 'old', ?, ?)",
+            (sid, "2026-01-01T00:00:00+00:00", "2026-01-01T00:00:00+00:00"),
+        )
         assert "reasoning" not in {r[1] for r in conn.execute("PRAGMA table_info(messages)")}
         conn.execute("INSERT INTO messages (session_id, role, content) VALUES (?, 'assistant', 'old row')", (sid,))
 

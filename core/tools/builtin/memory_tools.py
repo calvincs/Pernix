@@ -98,6 +98,14 @@ _FED_PER_SOURCE = 3
 _FED_SNIPPET_CHARS = 160
 
 
+def _incognito_viewer() -> str:
+    """The incognito root of the caller, or "" — the only root whose
+    transcripts a transcript search may return."""
+    from core import incognito
+
+    return incognito.active_root() or ""
+
+
 def _federated_sections(query: str) -> str:
     q = " ".join(query.split()).lower()
     if not q:
@@ -129,9 +137,11 @@ def _federated_sections(query: str) -> str:
         fts_q = '"' + q.replace('"', " ") + '"'
         with connect_sessions() as conn:
             rows = conn.execute(
-                "SELECT session_id, snippet(messages_fts, 2, '', '', '…', 14) sn "
-                f"FROM messages_fts WHERE messages_fts MATCH ? LIMIT {_FED_PER_SOURCE}",
-                (fts_q,),
+                "SELECT f.session_id, snippet(messages_fts, 2, '', '', '…', 14) sn "
+                "FROM messages_fts f LEFT JOIN sessions s ON s.id = f.session_id "
+                "WHERE messages_fts MATCH ? AND (s.incognito_root IS NULL OR s.incognito_root = ?) "
+                f"LIMIT {_FED_PER_SOURCE}",
+                (fts_q, _incognito_viewer()),
             ).fetchall()
         for r in rows:
             sections.append(f"[session {str(r['session_id'])[:12]}] …{' '.join(str(r['sn']).split())}…")

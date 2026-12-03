@@ -226,6 +226,13 @@ def root_mismatch_hint(path: str) -> str:
     )
 
 
+def _incognito_root() -> str | None:
+    """The incognito root of the running tool call, or None."""
+    from core import incognito
+
+    return incognito.active_root()
+
+
 def kernel_state_root() -> Path | None:
     """Root of the session kernels' state trees (data/kernels), or None when
     the kernel is off. Read-only by intent: bound tool results are spilled to
@@ -234,6 +241,14 @@ def kernel_state_root() -> Path | None:
     dead on arrival. Never a write root."""
     if not getattr(settings, "session_kernel_enabled", False):
         return None
+    # An incognito session keeps kernel state in its own folder, and reads
+    # only that: the shared tree holds other sessions' payloads, and its own
+    # must not sit where they can read it.
+    _root = _incognito_root()
+    if _root:
+        from core import incognito
+
+        return incognito.kernels_dir(_root)
     try:
         from core.kernel import KERNEL_STATE_ROOT  # module attr: tests repoint it
 
@@ -252,9 +267,9 @@ def tool_output_root() -> Path:
     resolves to a path that never exists — every drill-in from bash, grep and
     rlm_process dies with "File not found". Never a write root.
     """
-    from core.tools.truncation import TOOL_OUTPUT_DIR  # module attr: tests repoint it
+    from core.tools.truncation import output_dir
 
-    return Path(TOOL_OUTPUT_DIR).resolve()
+    return output_dir().resolve()
 
 
 def allowed_read_roots() -> list[Path]:
@@ -507,6 +522,25 @@ def safe_write_path(path: str) -> Path:
     return _resolve_within(path, allowed_write_roots(), create_roots=True)
 
 
+def _share_packages_with(venv_dir: Path) -> None:
+    """Let an incognito session's own venv import what the shared one has.
+
+    The session gets a venv in its folder, so a `pip install` it runs is
+    removed with the session. An empty venv would lose every package the
+    user already installed; a .pth file adds the shared site-packages to the
+    end of the path, read-only in effect.
+    """
+    if _incognito_root() is None:
+        return
+    try:
+        shared = sorted((Path(settings.workspace_dir).resolve() / ".venv" / "lib").glob("python*/site-packages"))
+        own = sorted((venv_dir / "lib").glob("python*/site-packages"))
+        if shared and own:
+            (own[0] / "_shared_workspace.pth").write_text(str(shared[0]) + "\n", encoding="utf-8")
+    except OSError as e:
+        logger.debug("shared packages link failed for %s: %s", venv_dir, e)
+
+
 def build_shell_env(workspace_root: Path | None = None, run_dir: Path | None = None) -> dict[str, str]:
     """Environment for a shell the agent launches — the bash tool and the
     background-job runner alike.
@@ -529,6 +563,7 @@ def build_shell_env(workspace_root: Path | None = None, run_dir: Path | None = N
     venv_dir = ws / ".venv"
     if not (venv_dir / "bin" / "python").exists():
         subprocess.run([sys.executable, "-m", "venv", str(venv_dir)], capture_output=True, timeout=60)
+        _share_packages_with(venv_dir)
 
     # Build environment based on configured mode
     if settings.shell_env_mode == "passthrough":

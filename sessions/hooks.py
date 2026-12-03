@@ -56,6 +56,13 @@ async def run_post_task_hooks(session_id: str, emit=None, session_obj=None) -> N
         emit: Optional callback(event_dict) to emit SSE events.
         session_obj: Optional AgentSession for Reflect state tracking.
     """
+    # The work below is for this one session: carry its incognito mark (or
+    # the lack of one) into every task started from here. Set, not assumed:
+    # the caller's context may hold another session's value.
+    from core import incognito as _incognito
+
+    _incognito.set_turn(_incognito.root_of(session_id))
+
     session = await asyncio.to_thread(db.get_session, session_id)
     if not session:
         return
@@ -349,6 +356,11 @@ async def _maybe_distill(session_id: str, session: dict) -> None:
     # Canary isolation (plan §5): memory writes are disabled for synthetic
     # runs — reads stay (recall quality is part of what canaries measure).
     if session.get("session_type") == "canary":
+        return
+    # Incognito: nothing from the session becomes memory.
+    from core import incognito
+
+    if session.get("incognito_root") or incognito.is_incognito(session_id):
         return
 
     # Full read: distill_session summarizes the whole session. Off-loop.

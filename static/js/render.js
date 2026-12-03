@@ -212,7 +212,18 @@ export function attachedImageSrcs(content) {
     return out;
 }
 
+// An incognito session's files live in its own folder, so its pictures are
+// asked for with the session id. Empty for every other session, which keeps
+// their URLs exactly as they were. app.js sets it when a session opens.
+let _imageQuery = '';
+
+/** Scope chat pictures to one incognito session's folder, or clear it (null). */
+export function setChatImageScope(sid) {
+    _imageQuery = sid ? `?session_id=${encodeURIComponent(sid)}` : '';
+}
+
 function _chatImageButton(src, alt) {
+    src += _imageQuery;
     const img = el('img', { class: 'chat-image', src, alt: alt || '', loading: 'lazy', decoding: 'async' });
     return el('button', {
         class: 'chat-image-btn',

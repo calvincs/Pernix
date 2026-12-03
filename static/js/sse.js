@@ -95,6 +95,8 @@ const EVENT_TYPES = [
     'snooze.start', 'snooze.activity', 'snooze.done',
     // Model switches (mid-turn override + scout-routed pill)
     'model.divider', 'model.override',
+    // Incognito session: something left, or may have left, this machine
+    'incognito.egress',
     // Turn boundary (safety-net for button reset)
     'turn.complete',
     // Forced follow-up (harness kept an idling agent working in-turn)

@@ -101,7 +101,28 @@ def _connect(db_path: str | None = None) -> sqlite3.Connection:
 
 def connect_sessions() -> sqlite3.Connection:
     """Connect to the sessions database."""
-    return _connect(settings.db_path)
+    conn = _connect(settings.db_path)
+    _match_secure_delete(conn)
+    return conn
+
+
+def _match_secure_delete(conn: sqlite3.Connection) -> None:
+    """Overwrite what a delete or an update frees, so a removed row is not
+    still readable in the file.
+
+    FAST for everyone: freed space inside a page that is being written anyway
+    is zeroed, at no extra I/O. ON while the running work belongs to an
+    incognito session: whole freed pages are zeroed too (a long message that
+    was edited leaves such pages), which costs extra writes and is paid only
+    there. Without this the leak test found a deleted session's title and
+    text in the file after every row was gone.
+    """
+    from core import incognito
+
+    want = "ON" if incognito.is_active() else "FAST"
+    if getattr(conn, "_secure_delete", None) != want:
+        conn.execute(f"PRAGMA secure_delete={want}")
+        conn._secure_delete = want
 
 
 def connect_memory() -> sqlite3.Connection:
@@ -1338,6 +1359,30 @@ MIGRATIONS: list[tuple[int, str, list[str]]] = [
             # thought on every row. NULL on every older row and on every row
             # whose model returned no reasoning. Not FTS-indexed.
             "ALTER TABLE messages ADD COLUMN reasoning TEXT",
+        ],
+    ),
+    (
+        47,
+        "per-session reasoning effort",
+        [
+            # The user's choice for one session, beside model_override. NULL
+            # (every older row) means "use the Reasoning Effort — Primary
+            # setting".
+            "ALTER TABLE sessions ADD COLUMN reasoning_effort TEXT",
+        ],
+    ),
+    (
+        48,
+        "incognito sessions",
+        [
+            # The id of the incognito session a row belongs to: its own id for
+            # the session the user started, the same id for every worker and
+            # child under it. NULL (every older row) is an ordinary session.
+            # Set at creation, never changed.
+            "ALTER TABLE sessions ADD COLUMN incognito_root TEXT",
+            # Stamped on the root before its files and rows are removed, so a
+            # delete a crash interrupted is finished at the next start.
+            "ALTER TABLE sessions ADD COLUMN purging_at TEXT",
         ],
     ),
 ]

@@ -65,6 +65,28 @@ def _notice_push_rejected(host: str, status: int | None, reason: str) -> None:
     )
 
 
+def _from_incognito_session(event: dict) -> bool:
+    """True when the event comes from an incognito session.
+
+    Nothing about such a session leaves the box: a webhook or a push carries
+    its title and its question text. A lookup that fails counts as incognito,
+    because "could not tell" must not send.
+    """
+    from core import incognito
+
+    for key in ("source_session_id", "session_id"):
+        sid = event.get(key)
+        if not sid or not isinstance(sid, str):
+            continue
+        try:
+            if incognito.is_incognito(sid):
+                return True
+        except Exception as e:
+            logger.warning("Could not tell if a session is incognito (%s); not sending", type(e).__name__)
+            return True
+    return False
+
+
 class NotificationDispatcher:
     """Watches the global event bus and dispatches to notification handlers."""
 
@@ -139,6 +161,8 @@ class NotificationDispatcher:
         url = settings.notify_webhook_url
         if not url:
             return
+        if _from_incognito_session(event):
+            return
         # Defense-in-depth: validate even admin-configured URLs
         try:
             from core.extensions.web import _validate_url
@@ -165,6 +189,8 @@ class NotificationDispatcher:
         from core.push import PushResult, endpoint_host, send_push
         from db import models as db
 
+        if _from_incognito_session(event):
+            return
         subscriptions = db.get_push_subscriptions()
         if not subscriptions:
             return

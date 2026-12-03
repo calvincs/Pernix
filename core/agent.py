@@ -22,6 +22,7 @@ from core.context.compaction import NOTHING_TO_SUMMARIZE, CompactionOutcome, com
 from core.context.compiler import attach_cache_breakpoints, compile_context, normalize_for_openrouter
 from core.context.local_times import local_time_note
 from core.context.tokens import get_estimator
+from core.llm import reasoning as reasoning_mod
 from core.llm.budget import derive_max_output, derive_model_budget, ensure_model_known
 from core.llm.client import get_llm_client
 from core.llm.providers.salvage import salvage_tool_calls
@@ -1627,6 +1628,24 @@ async def run_agent(
     registry = get_registry()
     client = get_llm_client()
     estimator = get_estimator()
+
+    # The session's reasoning effort is fixed for the whole turn. The model's
+    # chat template writes the effort at the start of the prompt, so a change
+    # makes the server read the full conversation again; once per turn at most.
+    reasoning_mod.set_session_effort(getattr(session, "reasoning_effort", None))
+
+    # The incognito mark, for the whole turn and every task it starts. The
+    # sinks that hold long-term data read it and refuse to write.
+    from core import incognito as _incognito
+
+    _incognito.set_turn(getattr(session, "incognito_root", None))
+    # The file root too, for the reads a turn makes outside a tool call
+    # (attachments in the context). Set on EVERY turn, not only incognito
+    # ones: a turn can be started from another session's tool thread and
+    # inherit that session's values, and the turn must carry its own.
+    from core.tools import paths as _turn_paths
+
+    _turn_paths.WORKSPACE_OVERRIDE.set(getattr(session, "workspace_override", None))
 
     _sched_priority, _sched_created_at = await _scheduling_identity(session, session_id)
     await _resolve_active_goal(session, session_id)

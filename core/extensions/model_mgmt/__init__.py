@@ -134,7 +134,11 @@ def call_model(
         from pathlib import Path
 
         # Resolve from workspace first, then try absolute
-        img = Path(settings.workspace_dir) / image_path
+        # The session's own root: the shared workspace, or an incognito
+        # session's folder.
+        from core.tools import paths as _paths
+
+        img = _paths.workspace() / image_path
         if not img.exists():
             img = Path(image_path)
         if not img.exists():

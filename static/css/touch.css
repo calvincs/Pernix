@@ -618,6 +618,21 @@ body[data-touch] .message .content .code-block-wrap > pre {
 #new-session-btn {
     padding: var(--sp-2) var(--sp-3);
 }
+/* The incognito twin of "+ new": the same 36px row, a square target. */
+#sidebar header #new-incognito-btn {
+    height: 36px;
+    width: 36px;
+}
+/* Incognito: the composer bar's Details meets the composer's 44px floor, and
+   the header chip is a real target rather than a 20px label. */
+#composer-incognito-btn {
+    min-height: 44px;
+    min-width: 44px;
+}
+.incognito-chip {
+    min-height: 32px;
+    padding: 0 var(--sp-2);
+}
 /* Search field: 16px is the threshold below which iOS zooms the page
    on focus and never zooms back out. */
 #session-search {

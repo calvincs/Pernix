@@ -101,7 +101,7 @@ def begin_run(worker_id: str, *, workspace_home: str | None, reason: str = "") -
     """
     prior = load_run(worker_id) or {}
     seq = int(prior.get("seq") or 0) + 1
-    root = Path(workspace_home or settings.workspace_dir)
+    root = _incognito_workspace(worker_id) or Path(workspace_home or settings.workspace_dir)
     name = report_name(worker_id)
 
     retired = list(prior.get("retired") or [])
@@ -313,6 +313,15 @@ class ReportRef:
         return self.path.read_text()
 
 
+def _incognito_workspace(worker_id: str) -> Path | None:
+    """An incognito worker's folder. Its report is written and looked for
+    there and nowhere else; the lookup error is raised, because a report in
+    the shared workspace would outlive the session."""
+    from core import incognito
+
+    return incognito.session_workspace(worker_id)
+
+
 def _space_home(worker_id: str) -> Path | None:
     try:
         row = db.get_session(worker_id) or {}
@@ -331,6 +340,9 @@ def _space_home(worker_id: str) -> Path | None:
 def search_roots(worker_id: str) -> list[Path]:
     """Where a report for this worker could legitimately be: its space home
     first (where its own relative writes land), then the shared workspace."""
+    private = _incognito_workspace(worker_id)
+    if private is not None:
+        return [private]
     roots: list[Path] = []
     home = _space_home(worker_id)
     if home is not None:
@@ -374,7 +386,7 @@ def resolve_report(worker_id: str) -> ReportRef | None:
 
     # Pre-convention compatibility. A worker WITH a run record is post-fix and
     # never owned the shared file, so it is not offered one.
-    if run is None:
+    if run is None and _incognito_workspace(worker_id) is None:
         legacy = Path(settings.workspace_dir) / LEGACY_NAME
         if legacy.exists():
             claim = legacy_claim(worker_id, legacy)

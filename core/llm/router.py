@@ -311,6 +311,23 @@ class ProviderRouter:
         """Re-populate the model registry (e.g. after model switch)."""
         await self.registry.refresh(self._ollama, *self._remote_providers())
 
+    @staticmethod
+    def _note_egress(session_id: str, model: str, provider, *, failover: bool = False) -> None:
+        """Incognito egress notice for one model call.
+
+        Every model call passes chat() or chat_stream(), so scout, titles,
+        compaction and grading are covered here with no change to them. A
+        background caller passes no session id; the notice then finds the
+        session through the running-turn scope. A notice only: it never
+        blocks the call and never picks another model.
+        """
+        try:
+            from core import egress
+
+            egress.note_model_call(session_id, model, getattr(provider, "name", ""), failover=failover)
+        except Exception as e:
+            logger.debug("egress notice skipped: %s", type(e).__name__)
+
     def _pop_session_kwargs(self, kwargs: dict) -> tuple[str, float, int]:
         """Extract and remove scheduling kwargs; returns (session_id, created_at, priority)."""
         from core.llm.semaphore import PRIORITY_BACKGROUND
@@ -326,6 +343,7 @@ class ProviderRouter:
         model = kwargs.get("model", "") or settings.llm_model
         provider = self.get_provider(model)
         sem = self.get_semaphore(provider)
+        self._note_egress(sid, model, provider)
 
         await sem.acquire(session_id=sid, session_created_at=s_at, priority=s_pri)
         released = False
@@ -372,6 +390,7 @@ class ProviderRouter:
         model = kwargs.get("model", "") or settings.llm_model
         provider = self.get_provider(model)
         sem = self.get_semaphore(provider)
+        self._note_egress(sid, model, provider)
 
         await sem.acquire(session_id=sid, session_created_at=s_at, priority=s_pri)
         # Restarting is only safe before the first token reaches the caller,
@@ -448,6 +467,7 @@ class ProviderRouter:
             supports_tools=supports_tools is not False,
             supports_vision=supports_vision,
         )
+        self._note_egress(session_id, fallback_model, provider, failover=True)
         kwargs["model"] = fallback_model
         kwargs["max_tokens"] = self._backup_max_output(fallback_model, kwargs.get("max_tokens"))
         if supports_tools is False:

@@ -462,6 +462,19 @@ body[data-compact] .worker-strip-summary:focus-visible > svg {
 .empty-state-kicker em {
     font-size: 13px;
 }
+/* An incognito chat's first screen: the card needs the width more than
+   the hero needs the padding. */
+.empty-state--incognito {
+    padding: var(--sp-4) var(--sp-3);
+}
+.incognito-card {
+    padding: var(--sp-3);
+}
+/* The incognito bar keeps to one or two lines on a phone; Details holds the
+   rest. */
+.composer-incognito-more {
+    display: none;
+}
 
 /* ------------------------------------------------------------------
    Spaces modal — the desktop card is a fixed, user-resizable box

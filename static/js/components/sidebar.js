@@ -8,6 +8,7 @@ import { openSpaceModal, openSpaceDeleteDialog, openSuggestionSheet } from './mo
 import { confirmDanger } from './modals/confirm.js';
 import { actionSheet } from './modals/sheet.js';
 import { notify } from '../feedback.js';
+import { isIncognito } from '../incognito.js';
 
 // ---------------------------------------------------------------------------
 // Session type definitions
@@ -1593,6 +1594,21 @@ function _sessionActions(session, titleText) {
         move(anchor) { _openMoveMenu(session, anchor); },
         copyId(btn) { return _copySessionId(btn, session.id); },
         async remove() {
+            // An incognito chat is gone the moment you confirm. Holding it for
+            // an undo window would keep a "deleted" chat on the server.
+            if (isIncognito(session.id)) {
+                const ok = await confirmDanger({
+                    title: 'Delete this incognito chat?',
+                    body: [
+                        `“${titleText}”`,
+                        'Deletes the transcript and every file this chat made. This cannot be undone.',
+                    ],
+                    verb: 'Delete',
+                    cancelLabel: 'Keep',
+                });
+                if (ok) _deleteNow(session.id, titleText);
+                return;
+            }
             const n = session.message_count;
             const what = n == null ? '' : ` and its ${n} message${n === 1 ? '' : 's'}`;
             const ok = await confirmDanger({
@@ -1705,16 +1721,21 @@ async function _openSessionSheet(session, { anchor = null } = {}) {
     const act = _sessionActions(session, titleText);
 
     const archived = !!session.archived_at;
+    // The server refuses pin, archive and spaces for an incognito chat: it
+    // is meant to be deleted, not kept. Rename and delete stay.
+    const incognito = isIncognito(session.id);
     const items = [];
     if (!isChild) {
-        items.push({ id: 'pin', label: session.pinned ? 'Unpin' : 'Pin to top', icon: 'pin' });
+        if (!incognito) items.push({ id: 'pin', label: session.pinned ? 'Unpin' : 'Pin to top', icon: 'pin' });
         items.push({ id: 'rename', label: 'Rename', icon: 'edit' });
-        if (_spaces.length) items.push({ id: 'move', label: 'Move to space…', icon: 'move' });
+        if (_spaces.length && !incognito) items.push({ id: 'move', label: 'Move to space…', icon: 'move' });
         // Above Delete on purpose: it is the answer to the question Delete
         // was being asked, and the safe one.
-        items.push(archived
-            ? { id: 'restore', label: 'Restore', icon: 'unarchive' }
-            : { id: 'archive', label: 'Archive', icon: 'archive' });
+        if (!incognito) {
+            items.push(archived
+                ? { id: 'restore', label: 'Restore', icon: 'unarchive' }
+                : { id: 'archive', label: 'Archive', icon: 'archive' });
+        }
     }
     items.push({ id: 'copy', label: 'Copy session id', icon: 'copy' });
     items.push({ id: 'delete', label: 'Delete', icon: 'trash', danger: true });
@@ -1736,6 +1757,7 @@ function _renderSessionItem(session, container, activeSid, isWorker, depth = 1) 
     const typeDef = SESSION_TYPES[typeKey];
     const titleText = _displayTitle(session, typeKey);
     const act = _sessionActions(session, titleText);
+    const incognito = isIncognito(session.id);
 
     const meta = [];
 
@@ -1787,7 +1809,7 @@ function _renderSessionItem(session, container, activeSid, isWorker, depth = 1) 
         // archive, copy id and delete are all in it, reachable by mouse and
         // by keyboard — and Delete is no longer something a mis-aimed click
         // can reach at all. (L02)
-        if (!isWorker) {
+        if (!isWorker && !incognito) {
             // Pin toggle — pinned sessions live in their own group at the top.
             actions.push(el('button', {
                 class: `session-pin${session.pinned ? ' pinned' : ''}`,
@@ -1838,6 +1860,7 @@ function _renderSessionItem(session, container, activeSid, isWorker, depth = 1) 
     if (typeKey === 'cron') classes.push('cron-session');
     if (typeKey === 'snooze') classes.push('snooze-session');
     if (typeKey === 'rlm') classes.push('rlm-session');
+    if (incognito) classes.push('incognito-session');
 
     // Title with colored dot prefix
     const titleChildren = [];
@@ -1847,6 +1870,13 @@ function _renderSessionItem(session, container, activeSid, isWorker, depth = 1) 
     const isActive = _isBusy(session);
     const dotCls = `session-dot ${typeDef.cls}${isActive ? ' active-pulse' : ''}`;
     titleChildren.push(el('span', { class: dotCls, 'aria-hidden': 'true' }));
+    if (incognito) {
+        titleChildren.push(el('span', {
+            class: 'session-incognito-mark',
+            'aria-hidden': 'true',
+            title: 'Incognito — nothing is kept after you delete it',
+        }, [icon('incognito', { size: 12 })]));
+    }
     titleChildren.push(el('span', { class: 'session-title-text' }, [text(titleText)]));
 
     const attn = _attentionBadge(session);
@@ -1871,6 +1901,7 @@ function _renderSessionItem(session, container, activeSid, isWorker, depth = 1) 
     // the dot, the ticker text and those buttons out of what gets read.
     const nameParts = [titleText];
     if (typeKey !== 'chat') nameParts.push(typeDef.label);
+    if (incognito) nameParts.push('incognito');
     const attentionKind = _attentionOf(session);
     if (attentionKind === 'input') nameParts.push('waiting for your input');
     else if (attentionKind === 'done') nameParts.push('finished while you were away');
@@ -1974,6 +2005,26 @@ function _deleteWithUndo(sessionId, titleText) {
                 _repaint();
             });
     }, UNDO_MS);
+}
+
+/** Delete at once, with no undo window. Used for incognito chats. */
+function _deleteNow(sessionId, titleText) {
+    _deferredDeletes.add(sessionId);
+    _repaint();
+    Promise.resolve(_onDelete ? _onDelete(sessionId) : null)
+        .then(() => {
+            _deletedForGood.add(sessionId);
+            _archived = _archived.filter(x => x.id !== sessionId);
+            announce(`Deleted ${titleText}`);
+            notify('info', `Deleted “${titleText}” and its files`);
+        })
+        .catch((err) => {
+            notify('error', `Could not delete “${titleText}” — ${_reason(err)}.`);
+        })
+        .finally(() => {
+            _deferredDeletes.delete(sessionId);
+            _repaint();
+        });
 }
 
 function _repaint() {
@@ -2499,8 +2550,13 @@ function _flushVisited() {
             .slice(0, ids.length - VISITED_MAX)
             .forEach(id => delete seen[id]);
     }
+    // An incognito chat's stamp stays in memory for this page view only.
+    const out = {};
+    for (const [id, t] of Object.entries(seen)) {
+        if (!isIncognito(id)) out[id] = t;
+    }
     const state = _loadState();
-    state.lastVisited = seen;
+    state.lastVisited = out;
     _writeState(state);
     _visitedDirty = false;
     _visitedFlushAt = Date.now();
@@ -2564,6 +2620,24 @@ function _saveCollapsed(label, isCollapsed) {
 
 function _saveParentCollapsed(orchId, isCollapsed) {
     _view.parentCollapsed[orchId] = isCollapsed;
+}
+
+/**
+ * Drop what this browser remembers about a deleted session: its visit stamp
+ * and its worker fold. app.js calls this after every delete.
+ */
+export function forgetSession(sid) {
+    if (!sid) return;
+    delete _view.parentCollapsed[sid];
+    const seen = _visitedMap();
+    if (sid in seen) {
+        delete seen[sid];
+        _visitedDirty = true;
+    }
+    // Also clear a stamp written before this page loaded.
+    const stored = _loadState();
+    if (stored.lastVisited && sid in stored.lastVisited) _visitedDirty = true;
+    _flushVisited();
 }
 
 /** "Show all N" for one space — the same shape as parentCollapsed. */

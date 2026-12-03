@@ -41,6 +41,22 @@ logger = logging.getLogger("pernix.kernel")
 KERNEL_STATE_ROOT = Path("data/kernels")
 
 
+def kernel_state_dir(session_id: str) -> Path:
+    """Where one kernel keeps its state. An incognito session's kernel lives
+    in the session's own folder, so it is removed with the folder and no
+    other session's file tools can reach it."""
+    try:
+        from core import incognito
+
+        root = incognito.root_of(session_id)
+    except Exception as e:
+        # "Could not tell" must not put an incognito kernel in the shared tree.
+        raise KernelError(f"kernel state location unknown for {session_id[:12]}: {e}") from e
+    if root:
+        return (incognito.kernels_dir(root) / session_id).resolve()
+    return (KERNEL_STATE_ROOT / session_id).resolve()
+
+
 class KernelError(Exception):
     """The kernel could not run the cell (died, unresponsive, unstartable)."""
 
@@ -58,7 +74,7 @@ class SessionKernel:
     def __init__(self, session_id: str, cwd: str | None = None):
         self.session_id = session_id
         self.cwd = cwd
-        self.state_dir = (KERNEL_STATE_ROOT / session_id).resolve()
+        self.state_dir = kernel_state_dir(session_id)
         self._repl: ChildREPL | None = None
         self._lock = threading.RLock()
         self.last_used = time.monotonic()
@@ -440,7 +456,7 @@ class KernelRegistry:
             kernel = self._kernels.pop(session_id, None)
         if kernel is None:
             if purge_state:
-                shutil.rmtree((KERNEL_STATE_ROOT / session_id).resolve(), ignore_errors=True)
+                shutil.rmtree(kernel_state_dir(session_id), ignore_errors=True)
             return
         kernel.shutdown(snapshot=snapshot and not purge_state)
         if purge_state:

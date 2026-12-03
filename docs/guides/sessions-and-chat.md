@@ -223,3 +223,14 @@ If the queue fills, further submissions get rejected immediately with a `session
 Some tools require human input. The most common is `ask_user`: the agent describes a question or a proposed dangerous action; the session enters `AWAITING_USER` and stops consuming LLM time. As soon as you answer (in the UI or via `POST /api/questions/{id}/answer`), a new turn begins from Scout.
 
 The `ask_user` flow is what gates dangerous tools — see [../faq.md](../faq.md#why-does-the-agent-ask-me-to-confirm-things-like-web-searches).
+
+## Incognito sessions
+
+Use an incognito session for a chat that must leave nothing behind.
+
+- **Start:** the eye-off button beside "+ new", `/incognito`, or the command palette.
+- **While it is open:** the agent reads memory but cannot write it. Files go to the chat's own folder, which is what the Explorer shows. Background learning does not read the chat.
+- **Notices:** a line appears in the chat when text leaves this machine, and when a tool leaves something that stays after delete. The header chip counts them. "Details" lists where each model runs.
+- **End:** delete the chat. The transcript, the files and every record of it are removed at once. There is no undo.
+
+It is only as private as the place your model runs. Read [the limits](../security.md#incognito-sessions) before you rely on it.

@@ -131,6 +131,17 @@ def _native_base() -> str:
     return settings.llm_base_url.rstrip("/").replace("/v1", "")
 
 
+def _note_egress() -> None:
+    """Incognito: a search query is text from the session. Say so when the
+    embedding server is not on this machine. Never raises into the search."""
+    try:
+        from core import egress
+
+        egress.note_embeddings(_native_base(), settings.embedding_model)
+    except Exception as e:
+        logger.debug("egress notice skipped: %s", type(e).__name__)
+
+
 def _describe(err: Exception) -> str:
     """Error text with the response body when there is one. An HTTP 500's
     str() is just its status line; the body carried the actual cause
@@ -330,6 +341,7 @@ def _embed_one_sync(text: str) -> list[float] | None:
         return None
     import httpx
 
+    _note_egress()
     try:
         resp = httpx.post(
             f"{_native_base()}/api/embed",
@@ -378,6 +390,7 @@ async def embed_texts(texts: list[str]) -> list[list[float]] | None:
     # session_id="_embeddings" the clock started at the first post-restart
     # embed and never reset, so every embed failed with LLMSessionTimeoutError
     # from 30 minutes of uptime until the next restart.
+    _note_egress()
     await sem.acquire(session_id="", session_created_at=float("inf"), priority=PRIORITY_BACKGROUND)
     try:
         vectors = await provider.embed(settings.embedding_model, texts)

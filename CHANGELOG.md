@@ -4,6 +4,23 @@
 
 Schema v46 (one column, forward-only). New settings: `reasoning_effort`,
 `reasoning_effort_background`. New SSE event: `stream.reasoning`.
+Schema v48 (two columns on `sessions`, forward-only). New SSE event:
+`incognito.egress`. New route: `GET /api/sessions/{id}/privacy`.
+
+- Incognito sessions. Start one with the eye-off button beside "+ new" or
+  `/incognito`. Memory is read-only for it, and no background pass reads it.
+  Its files, uploads, tool output and worker reports stay in
+  `data/incognito/<id>/`. Delete removes that folder and every database row
+  of the session and its workers, and overwrites the freed space. It is not
+  in transcript search, in backups or in the server log. It cannot be
+  pinned, archived or put in a space.
+- An incognito chat says where its text goes. A bar above the composer says
+  it is only as private as the place the model runs. The chat shows a
+  notice the first time text leaves this machine (model, search, web host,
+  tool server), on every model failover, and when a tool leaves something
+  that stays after delete (a scheduled job, a gate, a tool server, a
+  package). Only the memory-write tools are refused; everything else runs.
+  See [docs/security.md](docs/security.md#incognito-sessions) for the limits.
 
 - Reasoning models on a self-hosted OpenAI-compatible server (Inkling 2 Mini
   on vLLM). The reasoning is read apart from the answer (`reasoning`, or

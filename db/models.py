@@ -38,18 +38,48 @@ def create_session(
     session_type: str = "normal",
     parent_session_id: str | None = None,
     space_id: str | None = None,
+    incognito: bool = False,
 ) -> str:
-    """Create a new session. Returns session ID."""
+    """Create a new session. Returns session ID.
+
+    `incognito` starts an incognito session. A session created under an
+    incognito parent is incognito whatever the caller passed: the mark is
+    read from the parent row here, in the one place every session is made,
+    so no spawn path can forget it.
+    """
     sid = _new_id()
     now = _now()
     with connect_sessions() as conn:
+        incognito_root = None
+        if parent_session_id:
+            parent = conn.execute("SELECT incognito_root FROM sessions WHERE id = ?", (parent_session_id,)).fetchone()
+            incognito_root = (parent["incognito_root"] if parent else None) or None
+        if incognito and not incognito_root:
+            incognito_root = sid
         conn.execute(
             """INSERT INTO sessions (id, title, system_prompt, session_type,
-               parent_session_id, space_id, state, created_at, updated_at)
-               VALUES (?, ?, ?, ?, ?, ?, 'idle', ?, ?)""",
-            (sid, title, system_prompt, session_type, parent_session_id, space_id, now, now),
+               parent_session_id, space_id, incognito_root, state, created_at, updated_at)
+               VALUES (?, ?, ?, ?, ?, ?, ?, 'idle', ?, ?)""",
+            (sid, title, system_prompt, session_type, parent_session_id, space_id, incognito_root, now, now),
         )
     return sid
+
+
+# A session that is not incognito, as a WHERE condition. Every query that
+# picks sessions or messages for anything other than the session's own page
+# carries it: background work, search and other sessions' tools must not see
+# an incognito session. `{p}` is the sessions table alias with its dot.
+def sql_not_incognito(prefix: str = "") -> str:
+    return f"{prefix}incognito_root IS NULL"
+
+
+def incognito_root_of(session_id: str) -> str | None:
+    """The incognito root this session belongs to, or None."""
+    if not session_id:
+        return None
+    with connect_sessions() as conn:
+        row = conn.execute("SELECT incognito_root FROM sessions WHERE id = ?", (session_id,)).fetchone()
+        return (row["incognito_root"] if row else None) or None
 
 
 def get_session(session_id: str) -> dict | None:
@@ -59,9 +89,11 @@ def get_session(session_id: str) -> dict | None:
 
 
 def list_sessions(limit: int = 50, offset: int = 0) -> list[dict]:
+    """Recent sessions, for tools and background work. Never an incognito
+    session: only the sidebar lists those (list_sessions_enriched)."""
     with connect_sessions() as conn:
         rows = conn.execute(
-            "SELECT * FROM sessions ORDER BY updated_at DESC LIMIT ? OFFSET ?",
+            "SELECT * FROM sessions WHERE incognito_root IS NULL ORDER BY updated_at DESC LIMIT ? OFFSET ?",
             (limit, offset),
         ).fetchall()
         return [dict(r) for r in rows]
@@ -193,8 +225,13 @@ def list_sessions_enriched(
     *,
     archived: bool = False,
     exclude_types: Iterable[str] | None = None,
+    include_incognito: bool = False,
 ) -> list[dict]:
     """List sessions with message_count, total_tokens, and first_message.
+
+    ``include_incognito`` is False unless the caller is the user's own
+    sidebar. Every other caller (an agent tool, background work) gets a list
+    in which incognito sessions do not exist.
 
     Candidate ids first, enrichment second. The page is chosen by one
     indexed query over `sessions` alone — no aggregate touches a message
@@ -228,6 +265,8 @@ def list_sessions_enriched(
     or an excluded type would walk straight back in through it.
     """
     conds = ["s.archived_at IS NOT NULL" if archived else "s.archived_at IS NULL"]
+    if not include_incognito:
+        conds.append(sql_not_incognito("s."))
     ex_sql, ex_params = _exclude_types_sql(exclude_types, "s.")
     if ex_sql:
         conds.append(ex_sql)
@@ -409,6 +448,7 @@ def list_idle_sessions_to_archive(cutoff_iso: str, space_id: str | None = None) 
              FROM sessions s
              WHERE COALESCE(s.session_type, 'normal') = 'normal'
                AND s.archived_at IS NULL
+               AND s.incognito_root IS NULL
                AND COALESCE(s.pinned, 0) = 0
                AND s.updated_at < ?"""
     params: list = [cutoff_iso]
@@ -813,7 +853,8 @@ def count_sessions_created_after(created_after_iso: str) -> int:
     new to look at" test the scheduled scan short-circuits on."""
     with connect_sessions() as conn:
         row = conn.execute(
-            "SELECT COUNT(*) AS n FROM sessions WHERE session_type = 'normal' AND created_at > ?",
+            "SELECT COUNT(*) AS n FROM sessions "
+            "WHERE session_type = 'normal' AND incognito_root IS NULL AND created_at > ?",
             (created_after_iso or "",),
         ).fetchone()
         return int(row["n"]) if row else 0
@@ -856,6 +897,7 @@ def list_space_suggest_candidates(cutoff_iso: str) -> list[dict]:
                FROM sessions s
                LEFT JOIN spaces sp ON sp.id = s.space_id
                WHERE s.session_type = 'normal'
+                 AND s.incognito_root IS NULL
                  AND s.created_at >= ?
                  AND NOT (s.title = 'New session' AND COALESCE(s.subtitle, '') = '')
                  AND (SELECT COUNT(*) FROM messages m
@@ -989,8 +1031,150 @@ def get_sessions_in_legacy_processing_only() -> list[dict]:
         return [dict(r) for r in rows]
 
 
+# Columns that hold a session id, in any table. purge_session_rows deletes by
+# these in EVERY table it finds them in, so a table added later is covered
+# without a change here. `sessions` itself is handled last, by id.
+_SESSION_KEY_COLUMNS = (
+    "session_id",
+    "ui_session_id",
+    "source_session_id",
+    "parent_session_id",
+    "worker_id",
+    "sender_id",
+    "recipient_id",
+)
+
+
+def descendant_ids(session_id: str) -> list[str]:
+    """Every session below this one in the parent tree."""
+    out: list[str] = []
+    frontier = [session_id]
+    with connect_sessions() as conn:
+        while frontier:
+            marks = ",".join("?" * len(frontier))
+            rows = conn.execute(f"SELECT id FROM sessions WHERE parent_session_id IN ({marks})", frontier).fetchall()
+            frontier = [r["id"] for r in rows if r["id"] not in out]
+            out.extend(frontier)
+    return out
+
+
+def incognito_family(root_id: str) -> list[str]:
+    """Every session under an incognito root, the root included."""
+    with connect_sessions() as conn:
+        return [r["id"] for r in conn.execute("SELECT id FROM sessions WHERE incognito_root = ?", (root_id,))]
+
+
+def mark_purging(root_id: str) -> None:
+    """Stamp an incognito root before its files and rows are removed. A
+    delete a crash interrupts is finished at the next start from this."""
+    with connect_sessions() as conn:
+        conn.execute("UPDATE sessions SET purging_at = ? WHERE id = ?", (_now(), root_id))
+
+
+def list_purging_roots() -> list[str]:
+    with connect_sessions() as conn:
+        return [
+            r["id"]
+            for r in conn.execute("SELECT id FROM sessions WHERE purging_at IS NOT NULL AND incognito_root = id")
+        ]
+
+
+def list_incognito_roots() -> list[str]:
+    with connect_sessions() as conn:
+        return [r["id"] for r in conn.execute("SELECT id FROM sessions WHERE incognito_root = id")]
+
+
+def purge_session_rows(session_ids: list[str]) -> dict[str, int]:
+    """Remove every row, in every table, that names one of these sessions.
+
+    For incognito sessions: an ordinary delete leaves token counts, job rows,
+    goals and more behind, on purpose or by oversight. Tables are found by
+    inspection (any column in _SESSION_KEY_COLUMNS), not from a list, so the
+    promise does not depend on someone remembering to extend one.
+
+    One transaction, with deleted content overwritten in the file. Returns
+    rows removed per table, for the caller to log as counts.
+    """
+    with connect_sessions() as conn:
+        return purge_session_rows_on(conn, session_ids)
+
+
+def purge_session_rows_on(conn: sqlite3.Connection, session_ids: list[str]) -> dict[str, int]:
+    """purge_session_rows against a given connection (row_factory must be
+    sqlite3.Row). The backup uses it on the snapshot file."""
+    ids = [s for s in dict.fromkeys(session_ids) if s]
+    if not ids:
+        return {}
+    marks = ",".join("?" * len(ids))
+    removed: dict[str, int] = {}
+    conn.execute("PRAGMA secure_delete=ON")
+    try:
+        tables = [
+            r["name"]
+            for r in conn.execute("SELECT name FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%'")
+        ]
+        virtual = {
+            r["name"] for r in conn.execute("SELECT name FROM sqlite_master WHERE sql LIKE 'CREATE VIRTUAL TABLE%'")
+        }
+        # The search index first, while the messages that name its rows
+        # still exist. (Incognito messages are never indexed; this covers
+        # any row that got in another way.)
+        try:
+            conn.execute(
+                f"DELETE FROM messages_fts WHERE rowid IN (SELECT id FROM messages WHERE session_id IN ({marks}))",
+                ids,
+            )
+        except sqlite3.OperationalError:
+            pass
+        for table in tables:
+            if table == "sessions" or table in virtual or any(table.startswith(v + "_") for v in virtual):
+                continue
+            cols = {r["name"] for r in conn.execute(f'PRAGMA table_info("{table}")')}
+            keys = [c for c in _SESSION_KEY_COLUMNS if c in cols]
+            if not keys:
+                continue
+            where = " OR ".join(f'"{c}" IN ({marks})' for c in keys)
+            cur = conn.execute(f'DELETE FROM "{table}" WHERE {where}', ids * len(keys))
+            if cur.rowcount:
+                removed[table] = cur.rowcount
+        # Keys of the form "<what>:<session id>".
+        if "snooze_state" in tables:
+            for sid in ids:
+                cur = conn.execute("DELETE FROM snooze_state WHERE key LIKE ?", (f"%:{sid}",))
+                if cur.rowcount:
+                    removed["snooze_state"] = removed.get("snooze_state", 0) + cur.rowcount
+        cur = conn.execute(f"DELETE FROM sessions WHERE id IN ({marks})", ids)
+        removed["sessions"] = cur.rowcount
+    finally:
+        conn.execute("PRAGMA secure_delete=FAST")
+        try:
+            conn._secure_delete = "FAST"
+        except AttributeError:
+            pass  # a plain sqlite3 connection (the backup's)
+    return removed
+
+
+def checkpoint_sessions_db() -> None:
+    """Fold the write-ahead log into the database file and empty it, so rows
+    just deleted are not still readable in the log."""
+    try:
+        with connect_sessions() as conn:
+            conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+    except sqlite3.Error as e:
+        logger.debug("WAL checkpoint failed: %s", e)
+
+
 def delete_session(session_id: str) -> None:
-    """Delete session and cascade (messages, questions)."""
+    """Delete session and cascade (messages, questions).
+
+    An incognito session takes the complete path whichever caller asked:
+    every row that names it or a session under it, in every table.
+    """
+    root = incognito_root_of(session_id)
+    if root:
+        family = incognito_family(root) if root == session_id else [session_id, *descendant_ids(session_id)]
+        purge_session_rows(family)
+        return
     # Delete workers first (recursive), then parent — all in one transaction
     with connect_sessions() as conn:
         worker_ids = [
@@ -1843,9 +2027,14 @@ def add_message(
         # Keep messages_fts in sync
         if role in ("user", "assistant", "tool") and len(content) > 10:
             try:
+                # Never for an incognito session: the index is shared, and a
+                # word deleted from it can stay in its segments until a merge.
+                # INSERT ... SELECT, so the check and the write are one statement.
                 conn.execute(
-                    "INSERT INTO messages_fts (rowid, session_id, role, content) VALUES (?, ?, ?, ?)",
-                    (msg_id, session_id, role, content),
+                    "INSERT INTO messages_fts (rowid, session_id, role, content) "
+                    "SELECT ?, ?, ?, ? WHERE NOT EXISTS "
+                    "(SELECT 1 FROM sessions WHERE id = ? AND incognito_root IS NOT NULL)",
+                    (msg_id, session_id, role, content, session_id),
                 )
             except Exception as e:
                 logger.debug("FTS insert skipped for message %d: %s", msg_id, e)
@@ -2205,7 +2394,9 @@ def update_message_content(message_id: int, content: str) -> None:
         try:
             conn.execute(
                 "INSERT OR REPLACE INTO messages_fts (rowid, session_id, role, content) "
-                "SELECT id, session_id, role, content FROM messages WHERE id = ?",
+                "SELECT m.id, m.session_id, m.role, m.content FROM messages m "
+                "JOIN sessions s ON s.id = m.session_id "
+                "WHERE m.id = ? AND s.incognito_root IS NULL",
                 (message_id,),
             )
         except Exception as e:
@@ -2314,8 +2505,14 @@ def search_messages_fts(
             WHERE messages_fts MATCH ?
               AND f.role IN ('user', 'assistant', 'tool')
               AND (s.session_type IS NULL OR s.session_type NOT IN ('canary'))
+              AND (s.incognito_root IS NULL OR s.incognito_root = ?)
         """
-        params: list = [fts_query]
+        # An incognito session's messages are found only by a search made
+        # from inside that same session. Every other search, the sidebar's
+        # included, runs as if they were not there.
+        from core import incognito
+
+        params: list = [fts_query, incognito.active_root() or ""]
 
         if include_session:
             sql += " AND f.session_id = ?"
@@ -2694,6 +2891,13 @@ def token_usage_by_model_since(since_iso: str, until_iso: str | None = None) -> 
             (anchor, until),
         ).fetchall()
         return [dict(r) for r in rows]
+
+
+def set_session_reasoning_effort(session_id: str, effort: str | None) -> None:
+    """Store a session's reasoning effort. Does not bump updated_at: like a
+    rename or a pin, it must not change the session's place in the sidebar."""
+    with connect_sessions() as conn:
+        conn.execute("UPDATE sessions SET reasoning_effort = ? WHERE id = ?", (effort or None, session_id))
 
 
 def record_model_selection(
@@ -3618,7 +3822,8 @@ def list_session_ids_by_type_before(session_type: str, cutoff_iso: str) -> list[
     the ones the sweep could not see."""
     with connect_sessions() as conn:
         rows = conn.execute(
-            "SELECT id FROM sessions WHERE session_type = ? AND updated_at < ? ORDER BY updated_at",
+            "SELECT id FROM sessions WHERE session_type = ? AND incognito_root IS NULL "
+            "AND updated_at < ? ORDER BY updated_at",
             (session_type, cutoff_iso),
         ).fetchall()
         return [r["id"] for r in rows]
@@ -3715,7 +3920,7 @@ def list_prunable_worker_ids(cutoff_iso: str, horizon_iso: str) -> list[str]:
     with connect_sessions() as conn:
         rows = conn.execute(
             f"""SELECT id FROM sessions
-                 WHERE session_type = 'worker' AND updated_at < ?
+                 WHERE session_type = 'worker' AND incognito_root IS NULL AND updated_at < ?
                    AND (
                         updated_at < ?
                         OR (COALESCE(state_v2, '') IN ({placeholders}, '')
@@ -3929,6 +4134,7 @@ def get_unreviewed_sessions(min_age_minutes: int = 10, limit: int = 5) -> list[d
                  AND {SQL_SESSION_IS_IDLE}
                  AND s.updated_at < ?
                  AND s.archived_at IS NULL
+                 AND s.incognito_root IS NULL
                  AND s.session_type NOT IN ('worker', 'canary')
                  AND (
                      SELECT COUNT(*) FROM messages m
@@ -4033,6 +4239,7 @@ def get_unrefined_sessions(min_idle_minutes: int = 10, limit: int = 1) -> list[d
                       ('idle_ready', 'cancelling', 'finalizing'))
                  AND s.updated_at < ?
                  AND s.archived_at IS NULL
+                 AND s.incognito_root IS NULL
                  AND s.session_type NOT IN ('worker', 'canary')
                  AND NOT EXISTS (
                      SELECT 1 FROM snooze_state ss
@@ -4603,7 +4810,13 @@ def upsert_signal(
     subject). Pass delta_reinforcements=0 when adding outcome deltas to a
     subject whose usage was already counted elsewhere — double-counting the
     observation would inflate the denominator every ratio divides by. Does not touch user_approved.
+
+    Nothing is counted for work done in an incognito session.
     """
+    from core import incognito
+
+    if incognito.is_active():
+        return
     now = _now()
     with connect_sessions() as conn:
         conn.execute(
@@ -4835,7 +5048,14 @@ def list_rlm_runs(session_id: str | None = None, limit: int = 20, space_id: str 
                 (session_id, limit),
             ).fetchall()
         else:
-            rows = conn.execute("SELECT * FROM rlm_runs ORDER BY created_at DESC LIMIT ?", (limit,)).fetchall()
+            # The list of every run never names one an incognito session made.
+            rows = conn.execute(
+                """SELECT r.* FROM rlm_runs r
+                   LEFT JOIN sessions s ON s.id = r.session_id
+                   WHERE s.incognito_root IS NULL
+                   ORDER BY r.created_at DESC LIMIT ?""",
+                (limit,),
+            ).fetchall()
         return [dict(r) for r in rows]
 
 

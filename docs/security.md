@@ -294,6 +294,32 @@ Data leaves your machine **only** when the agent explicitly:
 
 ---
 
+## Incognito Sessions
+
+An incognito session is a chat that leaves nothing behind. Start one with the eye-off button beside "+ new", with `/incognito`, or with `POST /api/sessions {"incognito": true}`.
+
+**It is only as private as the place your model runs.** The prompt goes to the model server you configured. A hosted model, a web search, a web page and a tool server all see what the session sends them.
+
+What it does:
+
+- **Memory is read-only.** The session reads existing memory. `remember`, `ingest`, `update_memory` and `forget` are refused. No distill, reflect, refine, dream or snooze pass reads the session. Search hit counts, lesson counters and tool statistics are not updated.
+- **One folder.** Files, uploads, large tool output, kernel state and worker reports live in `data/incognito/<id>/`. `/tmp` and the shared workspace are not write roots for its file tools. Other sessions' tools cannot read the folder or the transcript.
+- **Not listed anywhere but the sidebar.** Transcript search, session tools, background selectors and backups skip it. Its messages are not put in the full-text index.
+- **Delete removes all of it.** Every row keyed to the session or its workers, in every table, and the folder. Freed database space is overwritten with zeros. A delete that a crash interrupts is finished at the next start. There is no archive, no pin and no space for an incognito session.
+- **Notices.** The chat shows a line the first time the session sends text to a model, search service, web host or tool server that is not on this machine, and on every failover to another model. A shell command that looks like network use, or a write outside the folder, shows a "may have" line. `GET /api/sessions/{id}/privacy` lists where each endpoint runs.
+- **The model is told.** Its prompt names the session type, the folder and the tools that are refused or that leave something behind.
+
+What it does **not** do:
+
+- It does not stop the session from using the network. Shell tools run as before. The notice for a shell command is a pattern guess and can miss.
+- It does not hide the session from the same OS user. Another session's `bash`, or any program you run, can read `data/incognito/` and `data/sessions.db` while the session exists.
+- It does not remove what the session asked to keep: a scheduled job, a gate, a tool server or an installed package stays after delete. The chat says so when one is made.
+- It does not control the model server's own logs, on this machine or elsewhere.
+- It does not scrub backups made before this feature, and deleted bytes can stay on a copy-on-write or flash disk.
+- The server log drops lines that name an incognito session, access-log lines included. An error raised inside one is logged with its type only.
+
+---
+
 ## Data Retention
 
 - **Sessions.** A daily sweep archives plain chats idle for more than `session_archive_idle_days` (default `30`; `0` = never archives) — archiving keeps every message and only removes the chat from the sidebar and its space group; nothing is deleted. Pinned chats are exempt from archiving; chats filed in a space are not, because archiving loses nothing. `session_delete_archived_days` (default `0` = **never**) is the separate, opt-in horizon that hard-deletes chats once they have sat in the archive that long — the default keeps every archived transcript forever. See [configuration.md#storage](configuration.md#storage).

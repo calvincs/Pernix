@@ -293,6 +293,12 @@ async def distill_session(
     # a future caller cannot reopen the leak by forgetting a WHERE clause.
     if session_type == "canary":
         return
+    # Incognito: the same funnel, the same reason. Nothing from such a
+    # session becomes memory, whichever path asked.
+    from core import incognito
+
+    if incognito.is_active() or incognito.is_incognito(session_id):
+        return
 
     from core.llm.client import get_llm_client
     from core.memory.store import get_memory_store

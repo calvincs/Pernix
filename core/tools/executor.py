@@ -520,6 +520,7 @@ async def _execute_single(
     session_type = ""
     workspace_override: str | None = None
     workspace_home: str | None = None
+    incognito_root: str | None = None
     if sid:
         from sessions.manager import get_manager
         from sessions.state import turn_state
@@ -528,6 +529,7 @@ async def _execute_single(
         session_type = (s.session_type or "") if s else ""
         workspace_override = getattr(s, "workspace_override", None) if s else None
         workspace_home = getattr(s, "workspace_home", None) if s else None
+        incognito_root = getattr(s, "incognito_root", None) if s else None
     # Retry effector (audit P1f): reflect can mechanically disable tools for
     # the current retry attempt; the schema filter removes them, this guard
     # catches a model that calls one anyway.
@@ -555,6 +557,14 @@ async def _execute_single(
 
     if session_type and session_type in tool.denied_session_types:
         return _refusal(name, f"Error: Tool '{name}' cannot be used in {session_type} sessions.")
+
+    # Incognito: a tool that would leave something behind is refused. Checked
+    # here, at the one place every call passes, and not only in the schema.
+    if incognito_root:
+        from core import incognito as _incognito
+
+        if _incognito.tool_policy(name, tool.source) == "deny":
+            return _refusal(name, f"Error: {_incognito.REFUSAL}")
 
     # Enforce safety_level="dangerous" gate.
     # Both parent and worker sessions must pass — workers cannot escalate
@@ -640,6 +650,13 @@ async def _execute_single(
                     latency_ms=0,
                 )
 
+    # Incognito: the call will run. Tell the session when it sends data off
+    # this machine or leaves something behind. FYI only; it never blocks.
+    if incognito_root:
+        from core import egress as _egress
+
+        _egress.note_tool_call(sid, incognito_root, tool, name, arguments)
+
     timeout = _resolve_timeout(tool, arguments)
     start = time.monotonic()
     call_id = f"{name}@{next(_call_id_counter)}"
@@ -668,6 +685,8 @@ async def _execute_single(
             ctx["workspace_override"] = workspace_override
         if workspace_home:
             ctx["workspace_home"] = workspace_home
+        if incognito_root:
+            ctx["incognito_root"] = incognito_root
 
         # Never asyncio.to_thread here: that is the default executor the API
         # depends on. See the pool comments at the top of this module.

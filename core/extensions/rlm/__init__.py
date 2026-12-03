@@ -33,6 +33,17 @@ from db import models as db
 
 logger = logging.getLogger(__name__)
 
+
+def _run_dir_is_private(candidate: Path) -> bool:
+    """True when the run dir belongs to the incognito session now running.
+    Only that session may continue one of its runs; to every other session
+    the run does not exist."""
+    from core import incognito
+
+    root = incognito.active_root()
+    return bool(root) and candidate.is_relative_to(incognito.root_dir(root))
+
+
 # Extra dispatch headroom so the engine's own deadline always fires first
 # (BASH_MAX_TIMEOUT/dispatch-grace precedent).
 _DISPATCH_GRACE = 60
@@ -176,7 +187,9 @@ def _resolve_prior_run(continue_from: str) -> tuple[str | None, Path | None, dic
         row = db.get_rlm_run(rid)
         if row and row.get("run_dir"):
             candidate = (Path(settings.workspace_dir) / row["run_dir"]).resolve()
-            if candidate.is_relative_to(Path(settings.workspace_dir).resolve()) and candidate.exists():
+            if (
+                candidate.is_relative_to(Path(settings.workspace_dir).resolve()) or _run_dir_is_private(candidate)
+            ) and candidate.exists():
                 prior_dir = candidate
     except Exception:
         prior_dir = None
@@ -608,7 +621,10 @@ def rlm_process(task: str, source, model: str = "", continue_from: str = "", _co
         # workspace home (v33) — visible in the space folder, listed under
         # the space, continuable by any sibling session.
         _space_home = (_context or {}).get("workspace_home")
-        run_id, run_dir, run_rel = runs.mint_run_dir(base_dir=Path(_space_home) if _space_home else None)
+        # An incognito session's run lives in the session's folder (the
+        # override), so its trace and payloads are removed with it.
+        _run_base = (_context or {}).get("workspace_override") or _space_home
+        run_id, run_dir, run_rel = runs.mint_run_dir(base_dir=Path(_run_base) if _run_base else None)
     except OSError as e:
         return f"Error: could not create RLM run dir: {e}"
 

@@ -654,6 +654,10 @@ async def run_for_session(session_id: str) -> dict[str, Any]:
     # data, so refine neither learns lessons nor proposes skill edits or new
     # canaries from one. db.get_unrefined_sessions already excludes the type;
     # this guard covers direct callers, which the selector cannot.
+    # Incognito: background work never reads the session at all.
+    if session.get("incognito_root"):
+        stats["skipped_reason"] = "incognito_session"
+        return stats
     session_type = session.get("session_type") or "normal"
     if session_type in ("worker", "canary"):
         stats["skipped_reason"] = f"{session_type}_session"

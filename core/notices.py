@@ -186,6 +186,16 @@ def _notify(category, title, body, session_id, subject, link, session_type, dedu
             _warned_unknown.add(category)
             logger.warning("notify(): unregistered category %r — treated as a bell item", category)
 
+    # Incognito: nothing the system says about such a session is recorded.
+    # The one exception is the agent's own notify_user, which the user asked
+    # for; it is kept as a bell item (removed with the session) and is never
+    # sent to the event bus, where the webhook and push senders listen.
+    from core import incognito
+
+    private = incognito.is_active() or bool(session_id and incognito.is_incognito(session_id))
+    if private and category not in ("agent.notify_user", "agent.notify_user_urgent"):
+        return ""
+
     if session_type is None and session_id and cat.by_session_type:
         try:
             session_type = (db.get_session(session_id) or {}).get("session_type")
@@ -204,6 +214,12 @@ def _notify(category, title, body, session_id, subject, link, session_type, dedu
         urgency = _TIER_URGENCY[tier]
         event_tier = tier
         emit_sse, emit_bus = tier in ("interrupt", "bell"), tier == "interrupt"
+
+    if private:
+        emit_bus = False
+        if tier == "interrupt":
+            tier = event_tier = "bell"
+            urgency = _TIER_URGENCY["bell"]
 
     if dedup_key is None and cat.dedup_daily:
         dedup_key = f"{category}:{subject}" if subject else category

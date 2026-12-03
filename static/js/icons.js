@@ -27,7 +27,7 @@
 // any module has run, and painting them from JS would flash an empty status
 // bar on every load. If you change one of those shapes here, change it there
 // too — the names are menu, arrow-down, pause, bell, copy, download, folder,
-// settings, attach, mic, send.
+// settings, attach, mic, send, and the sidebar's incognito button.
 
 const NS = 'http://www.w3.org/2000/svg';
 
@@ -182,6 +182,15 @@ const PATHS = {
     sparkle: [
         'M11 3.5l1.7 4.3 4.3 1.7-4.3 1.7L11 15.5 9.3 11.2 5 9.5l4.3-1.7z',
         'M18 14.5l.8 2 2 .8-2 .8-.8 2-.8-2-2-.8 2-.8z',
+    ],
+
+    // An incognito session: an eye with a line through it. Nothing from the
+    // chat is kept once it is deleted.
+    incognito: [
+        'M3 3l18 18',
+        'M10.6 5.1A9.7 9.7 0 0 1 12 5c6 0 9.5 7 9.5 7a16.6 16.6 0 0 1-2.4 3.3',
+        'M6.6 6.6C4 8.3 2.5 12 2.5 12S6 19 12 19c1.9 0 3.6-.6 5-1.5',
+        'M9.9 9.9a3 3 0 0 0 4.2 4.2',
     ],
 
     // --- the three the composer already had, moved here verbatim ---

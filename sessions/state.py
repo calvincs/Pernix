@@ -210,6 +210,13 @@ class AgentSession:
     # executor context -> paths.WORKSPACE_OVERRIDE.
     workspace_override: str | None = None
 
+    # Incognito (v48). Mirrors sessions.incognito_root: the id of the incognito
+    # session this one belongs to (its own id, or its parent's root for a
+    # worker or child), None for an ordinary session. Set at create and
+    # rehydrate by the manager, which also points workspace_override at the
+    # session's folder. Never changed after creation.
+    incognito_root: str | None = None
+
     # Space membership (v33). Mirrors sessions.space_id; set at create and
     # rehydrate by the manager. workspace_home is the space's folder inside
     # the shared workspace (absolute path) — a soft default for relative
@@ -265,6 +272,12 @@ class AgentSession:
 
     # Per-session model override (for workers with specific model needs)
     model_override: str | None = None
+
+    # Per-session reasoning effort, set by the user from the model menu.
+    # None means "use the Reasoning Effort — Primary setting". Read once at
+    # the start of each turn (core/agent.py), so a change applies from the
+    # next turn and a turn never switches effort halfway.
+    reasoning_effort: str | None = None
 
     # Per-dispatch tool allow-list for scheduled (cron) runs. Set by
     # the scheduling extension from the job's `allowed_tools` field before the

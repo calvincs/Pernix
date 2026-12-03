@@ -70,17 +70,37 @@ _CONTENT_TYPES = {
 }
 
 
+def _workspace_root(session_id: str = "") -> Path:
+    """The folder these routes work in: the shared workspace, or the session's
+    own folder when the caller names an incognito session.
+
+    An incognito session's files are reachable ONLY with its id. Without one
+    every route sees the shared workspace, which does not contain them.
+    """
+    # Tests call these routes as plain functions, where an omitted argument
+    # is the Query default object, not a string.
+    if isinstance(session_id, str) and session_id:
+        from core import incognito
+
+        private = incognito.session_workspace(session_id)
+        if private is not None:
+            private.mkdir(parents=True, exist_ok=True)
+            return private.resolve()
+    return Path(settings.workspace_dir).resolve()
+
+
 @router.get("/api/workspace")
 async def list_workspace(
     path: str = Query("", description="Directory path relative to workspace root"),
     q: str = Query("", description="Search query — substring match on file paths"),
+    session_id: str = Query("", description="An incognito session: list its own folder"),
 ):
     """List workspace directory contents or search for files.
 
     Without ``q``: returns immediate children (files + dirs) of ``path``.
     With ``q``: searches the full workspace tree for matching file paths.
     """
-    workspace = Path(settings.workspace_dir).resolve()
+    workspace = _workspace_root(session_id)
     if not workspace.exists():
         return {"entries": [], "path": path, "parent": None}
 
@@ -198,8 +218,8 @@ def _search_workspace(workspace: Path, query: str, scope: str) -> dict:
 
 
 @router.get("/workspace/{path:path}")
-async def serve_workspace_file(path: str):
-    workspace = Path(settings.workspace_dir).resolve()
+async def serve_workspace_file(path: str, session_id: str = Query("")):
+    workspace = _workspace_root(session_id)
     file_path = (workspace / path).resolve()
     if not file_path.is_relative_to(workspace):
         raise HTTPException(403, detail="Path traversal blocked")
@@ -251,10 +271,22 @@ def _preview_dir() -> Path:
     return Path(settings.workspace_dir).resolve().parent / "cache" / "video_preview"
 
 
+def _preview_dir_for(file_path: Path) -> Path:
+    """The shared cache, or the session's own folder for a video an incognito
+    session holds: a copy in the shared cache would outlive the session."""
+    from core import incognito
+
+    try:
+        rel = file_path.resolve().relative_to(Path(incognito.INCOGNITO_ROOT).resolve())
+    except ValueError:
+        return _preview_dir()
+    return incognito.root_dir(rel.parts[0]) / "preview"
+
+
 def _preview_target(file_path: Path) -> Path:
     st = file_path.stat()
     key = hashlib.sha256(f"{file_path}|{st.st_mtime_ns}|{st.st_size}".encode()).hexdigest()[:32]
-    return _preview_dir() / f"{key}.mp4"
+    return _preview_dir_for(file_path) / f"{key}.mp4"
 
 
 def _preview_command(src: Path, dst: Path) -> list[str]:
@@ -312,14 +344,14 @@ async def _make_preview(src: Path, target: Path) -> None:
 
 
 @router.get("/api/workspace/video-preview")
-async def video_preview(path: str = Query(...), probe: bool = Query(False)):
+async def video_preview(path: str = Query(...), probe: bool = Query(False), session_id: str = Query("")):
     """An H.264 copy of a workspace video, for a browser that cannot play the original.
 
     probe=1 answers with the state only: ready, converting or failed. The
     first call starts the conversion. Without probe the copy itself is served
     once it is ready (202 until then).
     """
-    workspace = Path(settings.workspace_dir).resolve()
+    workspace = _workspace_root(session_id)
     file_path = (workspace / path).resolve()
     if not file_path.is_relative_to(workspace):
         raise HTTPException(403, detail="Path traversal blocked")
@@ -370,8 +402,8 @@ def _stale(file_path: Path, base_mtime) -> float | None:
 
 
 @router.put("/workspace/{path:path}")
-async def save_workspace_file(path: str, body: dict):
-    workspace = Path(settings.workspace_dir).resolve()
+async def save_workspace_file(path: str, body: dict, session_id: str = Query("")):
+    workspace = _workspace_root(session_id)
     file_path = (workspace / path).resolve()
     if not file_path.is_relative_to(workspace):
         raise HTTPException(403, detail="Path traversal blocked")
@@ -387,8 +419,8 @@ async def save_workspace_file(path: str, body: dict):
 
 
 @router.delete("/workspace/{path:path}")
-async def delete_workspace_entry(path: str):
-    workspace = Path(settings.workspace_dir).resolve()
+async def delete_workspace_entry(path: str, session_id: str = Query("")):
+    workspace = _workspace_root(session_id)
     target = (workspace / path).resolve()
     if not target.is_relative_to(workspace):
         raise HTTPException(403, detail="Path traversal blocked")
@@ -447,7 +479,7 @@ async def list_datafiles():
 
 
 @router.post("/api/upload")
-async def upload_file(file: UploadFile = File(...), path: str = Form("")):
+async def upload_file(file: UploadFile = File(...), path: str = Form(""), session_id: str = Form("")):
     """Upload one file into the workspace.
 
     ``path`` is an optional directory relative to the workspace root — the
@@ -474,9 +506,8 @@ async def upload_file(file: UploadFile = File(...), path: str = Form("")):
         raise HTTPException(400, detail=f"File too large ({len(content)} bytes, max {MAX_UPLOAD_SIZE})")
 
     # Save to workspace. Up to 250 MB of disk writes, so this stays off the loop.
-    workspace = Path(settings.workspace_dir)
+    workspace = _workspace_root(session_id)
     workspace.mkdir(parents=True, exist_ok=True)
-    workspace = workspace.resolve()
 
     dest_dir = workspace
     if path:

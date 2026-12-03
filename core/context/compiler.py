@@ -742,6 +742,66 @@ def _build_space_block(session_id: str) -> str:
         return ""
 
 
+def _build_incognito_block(session_id: str) -> str:
+    """[INCOGNITO SESSION] — tells the model what kind of session it is in.
+
+    The harness enforces the rules that can be enforced (memory writes are
+    refused, the file tools see one folder). This block covers the rest: the
+    model is the only one who knows, before it acts, that a step will send
+    the user's words somewhere or leave a file behind, so it is asked to say
+    so first. Constant for the life of the session, so it sits in the fixed
+    prefix. Empty for an ordinary session.
+
+    A lookup error is raised, not swallowed: an incognito session that ran
+    without this block would behave like an ordinary one.
+    """
+    from core import incognito
+
+    root = incognito.root_of(session_id)
+    if not root:
+        return ""
+    folder = incognito.workspace_dir(root)
+    scheme = "https" if settings.network_enabled else "http"
+    base_url = f"{scheme}://localhost:{settings.port}"
+    refused = ", ".join(incognito.denied_tool_names())
+    kept = ", ".join(sorted(n for n, p in incognito.TOOL_POLICY.items() if p == "warn"))
+    return "\n".join(
+        [
+            "[INCOGNITO SESSION]",
+            "This is an incognito session. The user chose it so that nothing from this chat is kept.",
+            "When the chat is deleted, its transcript and every file in its folder are removed.",
+            "",
+            "What the harness does for you:",
+            f"- Memory is read-only. You can recall. These tools are refused: {refused}.",
+            "  If the user asks you to remember something, say you cannot in this chat, and that",
+            "  an ordinary chat can.",
+            f"- Your only folder is {folder}. bash starts there, and the file tools read and",
+            "  write only there. The shared workspace and /tmp are not available to the file tools.",
+            f"- A file in this folder is served at {base_url}/workspace/<path>?session_id={root}",
+            "  (the plain /workspace/<path> address shows the shared workspace, not this folder).",
+            "- Workers you start are incognito too and share this folder.",
+            "- The user sees a notice after data leaves this machine.",
+            "",
+            "What you must do, because only you know before it happens:",
+            "- BEFORE a step that sends anything off this machine, say so in one short line: what",
+            "  will be sent, and to where. This covers a web search, opening a page, the browser,",
+            "  a remote tool server, a call to another model, and a network command in bash",
+            "  (curl, wget, git, ssh, pip, npm and the like). Then do the step. Do not ask for",
+            "  permission unless the user told you to ask.",
+            "- BEFORE you write a file outside your folder with bash, say that the file will stay",
+            "  after the chat is deleted. Prefer the folder.",
+            f"- These tools work, but what they save stays after the chat is deleted: {kept}.",
+            "  Say that before you use one, and keep this chat's content out of what they save",
+            "  unless the user wants it there.",
+            "- Do not copy this chat's content into another session, a scheduled job, or any",
+            "  service, unless the user asked for exactly that.",
+            "- If the user asks how private this chat is: it is only as private as the place the",
+            "  model runs. The model server sees the whole conversation. Web sites, search",
+            "  services and tool servers see what is sent to them.",
+        ]
+    )
+
+
 def _build_temporal_context() -> str:
     """Build the STATIC temporal guidance section (birthdate + how to use time).
 
@@ -1195,6 +1255,11 @@ def compile_context(
     space_block = _build_space_block(session_id)
     if space_block:
         system_parts.append(space_block)
+
+    # Incognito: per-session-constant too, so it is in the fixed prefix.
+    incognito_block = _build_incognito_block(session_id)
+    if incognito_block:
+        system_parts.append(incognito_block)
 
     # Agent directives (SOUL/RULES/SESSIONS) — deterministic, byte-stable, and
     # delivered whole. Lives in the fixed prefix, not the scout section, so the

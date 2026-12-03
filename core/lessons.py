@@ -130,6 +130,21 @@ def _conn():
     return conn
 
 
+def _incognito(session_id: str = "") -> bool:
+    """True when this ledger write belongs to an incognito session: nothing
+    such a session does is counted. An error in the lookup counts as yes."""
+    from core import incognito
+
+    if incognito.is_active():
+        return True
+    if not session_id:
+        return False
+    try:
+        return incognito.is_incognito(session_id)
+    except Exception:
+        return True
+
+
 def index_lesson(file_name: str, epoch: int, content: str) -> None:
     """Record a lesson's match tokens (called by store.add_entry). Never raises."""
     try:
@@ -162,6 +177,8 @@ def backfill_signatures(store) -> int:
 
 
 def _log_event(session_id: str, file_name: str, epoch: int, channel: str, event: str) -> None:
+    if _incognito(session_id):
+        return
     try:
         conn = _conn()
         try:
@@ -359,7 +376,7 @@ def _clear(kind: str, key: str) -> None:
 
 def record_outcome(tool: str, args: dict | None, content: str, *, failed: bool) -> None:
     """Feed the capability map from one tool result. Never raises."""
-    if not settings.capability_map_enabled:
+    if not settings.capability_map_enabled or _incognito():
         return
     try:
         args = args or {}

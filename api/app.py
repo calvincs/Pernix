@@ -136,6 +136,16 @@ async def lifespan(app: FastAPI):
     except Exception as e:
         logger.warning("RLM orphan sweep failed: %s", e)
 
+    # 2.9 Incognito sweep — finish any delete a crash interrupted, and remove
+    # any incognito folder whose session rows are already gone. Before the
+    # sessions are reconciled, so a half-deleted one is never brought back.
+    try:
+        from core import incognito as _incognito
+
+        await asyncio.to_thread(_incognito.sweep_at_startup)
+    except Exception as e:
+        logger.error("Incognito startup sweep failed: %s", type(e).__name__)
+
     # 2.4 Token estimator — built lazily on the first compile, which put a
     # cold tiktoken load (a 1.7MB CDN download when the cache is empty) on
     # the first turn after every deploy. Warm it here instead, off the
@@ -707,6 +717,7 @@ from api.routers import (
     mcp,
     memory,
     models,
+    privacy,
     push,
     questions,
     rlm,
@@ -723,6 +734,7 @@ from api.routers import (
 app.include_router(health.router)
 app.include_router(canary.router)
 app.include_router(sessions.router)
+app.include_router(privacy.router)
 app.include_router(spaces.router)
 app.include_router(chat.router)
 app.include_router(tools.router)

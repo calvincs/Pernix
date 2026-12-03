@@ -42,6 +42,12 @@ def read_session_summary(session_id: str, recent: int = 5, _context: dict | None
         else:
             return f"Session '{session_id}' not found."
 
+    # An incognito session does not exist for any other session.
+    from core import incognito
+
+    if not incognito.may_read(session_id):
+        return f"Session '{session_id}' not found."
+
     usage = db.get_session_usage(session_id)
     messages = db.get_messages(session_id)
 
@@ -123,7 +129,8 @@ def agent_state(_context: dict | None = None) -> str:
         try:
             marks = ",".join("?" for _ in busy_states)
             rows = conn.execute(
-                f"SELECT session_type, COUNT(*) c FROM sessions WHERE state_v2 IN ({marks}) GROUP BY session_type",
+                f"SELECT session_type, COUNT(*) c FROM sessions WHERE state_v2 IN ({marks}) "
+                "AND incognito_root IS NULL GROUP BY session_type",
                 busy_states,
             ).fetchall()
             busy = {r["session_type"]: r["c"] for r in rows}

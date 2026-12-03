@@ -126,6 +126,9 @@ def test_migration_keeps_history_unknown_and_resolves_legacy_alert():
             conn.execute(f"ALTER TABLE token_usage DROP COLUMN {col}")
         conn.execute("DROP TABLE model_selection_events")
         conn.execute("ALTER TABLE messages DROP COLUMN reasoning")  # v46, re-applied below
+        conn.execute("ALTER TABLE sessions DROP COLUMN reasoning_effort")  # v47, re-applied below
+        conn.execute("ALTER TABLE sessions DROP COLUMN incognito_root")  # v48, re-applied below
+        conn.execute("ALTER TABLE sessions DROP COLUMN purging_at")  # v48
         conn.execute("UPDATE schema_meta SET value='44' WHERE key='schema_version'")
         _run_migrations(conn)
         row = conn.execute("SELECT * FROM token_usage").fetchone()

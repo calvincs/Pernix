@@ -57,6 +57,13 @@ POST /api/sessions
 ```
 Returns the new session object including `session_id`.
 
+Add `"incognito": true` for an [incognito session](security.md#incognito-sessions). It must be an ordinary chat with no `space_id` and no parent (else `400`). The reply carries `"incognito": true`. An incognito session cannot be pinned, archived or moved to a space (`PATCH` answers `400`). The workspace routes (`GET /api/workspace`, `GET|PUT|DELETE /workspace/{path}`, `POST /api/upload`, `GET /api/workspace/video-preview`) and `POST /api/voice/transcribe` take a `session_id` to work in that session's own folder.
+
+```
+GET /api/sessions/{session_id}/privacy
+```
+Where the session's text goes: each model endpoint with its host and whether it is on this machine, the local network or the internet, plus what an incognito session keeps private and what it does not.
+
 ### List Sessions
 ```
 GET /api/sessions?limit=50&offset=0&archived=false&exclude_types=canary,worker

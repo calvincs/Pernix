@@ -32,6 +32,8 @@ async def list_models():
                 for m in models
             ],
             "current": settings.llm_model,
+            # For the session menu's "default" row.
+            "reasoning_effort": settings.reasoning_effort or "",
         }
     except Exception as e:
         return {"models": [], "current": settings.llm_model, "error": str(e)}

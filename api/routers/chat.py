@@ -303,7 +303,12 @@ async def chat(body: dict):
 
     # Rewrite attachment references: extract PDF text to sidecars, leave
     # image refs as-is for compile-time expansion. No base64 enters the DB.
-    stored_message = await _prepare_attachments(message)
+    # An incognito session's attachments are in its own folder, and the
+    # sidecars written here must land there too.
+    from core import incognito as _incognito
+
+    with _incognito.file_scope(session_id):
+        stored_message = await _prepare_attachments(message)
     admission = await manager.prompt(
         session_id,
         stored_message,

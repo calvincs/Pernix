@@ -199,6 +199,16 @@ def _quota_block_remaining(model: str) -> float:
     return remaining
 
 
+def _note_egress(session_id: str, model: str, provider: str, *, failover: bool = False) -> None:
+    """Incognito egress notice for one model call. Never raises into the ladder."""
+    try:
+        from core import egress
+
+        egress.note_model_call(session_id, model, provider, failover=failover)
+    except Exception as e:
+        logger.debug("egress notice skipped: %s", type(e).__name__)
+
+
 async def stream_with_failover(
     *,
     client,
@@ -263,6 +273,10 @@ async def stream_with_failover(
         finish_reason: str | None = None
         attempt_failure_reason = "provider_stream_error"
         started_at = time.monotonic()
+
+        # Incognito: say where this attempt's model runs when it is not this
+        # machine. A notice only; the model is never changed for it.
+        _note_egress(session_id, current_model, serving_provider(client, current_model))
 
         if not client.has_capacity(current_model):
             emit({"type": "session.waiting_llm"})
@@ -435,6 +449,9 @@ async def stream_with_failover(
             )
             emit({"type": "stream.reset", "discard_partial": True, "reason": "fallback"})
             emit({"type": "stream.fallback", "model": fallback})
+            # Always shown in an incognito session, wherever the backup runs:
+            # the turn is now on a model the user did not pick.
+            _note_egress(session_id, fallback, serving_provider(client, fallback), failover=True)
             fb_provider = client.resolve_provider(fallback)
             if fb_provider in OPENAI_FORMAT_PROVIDERS:
                 current_messages = normalize_for_openrouter(base_messages)

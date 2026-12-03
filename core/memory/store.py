@@ -1522,6 +1522,11 @@ class MemoryStore:
 
     def _record_hits(self, results: list[SearchResult]) -> None:
         """Record usage hits for search results. Non-blocking, never raises."""
+        from core import incognito
+
+        if incognito.is_active():
+            # A search from an incognito session leaves no mark on what it found.
+            return
         try:
             now = int(time.time())
             conn = self._connect()
@@ -2182,6 +2187,49 @@ class MemoryStore:
 # ---------------------------------------------------------------------------
 # Module singleton
 # ---------------------------------------------------------------------------
+
+# ---------------------------------------------------------------------------
+# Incognito: memory is read-only
+# ---------------------------------------------------------------------------
+# Every method that changes the corpus refuses while the running work belongs
+# to an incognito session. The callers (tools, distill, grading) check the
+# session first; this is the second lock, at the place the data would land,
+# for the caller nobody remembered to change.
+
+_INCOGNITO_READ_ONLY = (
+    "add_entry",
+    "add_or_supersede_entry",
+    "rewrite_file",
+    "write_file",
+    "update_entry",
+    "retype_entry",
+    "delete_entry",
+    "archive_file",
+    "delete_file",
+    "move_entries",
+    "relocate_entries",
+    "_write_locked",
+    "_ensure_file",
+)
+
+
+def _refuse_in_incognito(method):
+    import functools
+
+    @functools.wraps(method)
+    def guarded(self, *args, **kwargs):
+        from core import incognito
+
+        incognito.refuse_if_active(f"memory {method.__name__}")
+        return method(self, *args, **kwargs)
+
+    return guarded
+
+
+for _name in _INCOGNITO_READ_ONLY:
+    setattr(MemoryStore, _name, _refuse_in_incognito(getattr(MemoryStore, _name)))
+del _name
+
 
 _store: MemoryStore | None = None
 _store_lock = threading.Lock()

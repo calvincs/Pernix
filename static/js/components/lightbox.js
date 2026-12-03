@@ -14,7 +14,9 @@ import { openOverlay } from '../a11y.js';
 let _closeOpen = null;   // the live viewer — one at a time
 
 function _fileName(src) {
-    try { return decodeURIComponent(src.split('/').pop() || ''); } catch { return src.split('/').pop() || ''; }
+    // An incognito session's picture carries ?session_id=; that is not part of the name.
+    const last = (src.split('?')[0].split('/').pop()) || '';
+    try { return decodeURIComponent(last); } catch { return last; }
 }
 
 /**

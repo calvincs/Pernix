@@ -191,6 +191,21 @@ body.fp-resizing #main { pointer-events: none; }
     letter-spacing: 0.08em;
     color: var(--text-faint);
 }
+/* "This chat's folder" — the Workspace tab is showing an incognito chat's
+   own folder, not the shared workspace. */
+.fp-scope-label {
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+    margin-left: var(--sp-2);
+    padding: 0 5px;
+    border-radius: 3px;
+    border: 1px solid var(--incognito);
+    background: var(--incognito-subtle);
+    color: var(--incognito);
+    font-size: var(--text-xxs);
+    white-space: nowrap;
+}
 .fp-section-sub {
     font-size: 9px;
     color: var(--text-faint);
