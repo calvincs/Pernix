@@ -42,6 +42,7 @@ function _nameOf(src) {
  * @param {{title?: string}} [opts]
  * @returns {function} close()
  */
+const _PDF_EXT = /\.pdf$/i;
 const _IMAGE_EXT = /\.(?:png|jpe?g|gif|webp|avif|bmp|ico|svg)$/i;
 
 function _pathOf(src) {
@@ -87,8 +88,11 @@ export function openPageViewer(src, { title = '' } = {}) {
         ? el('div', { class: 'page-viewer-frame page-viewer-image' }, [
             el('img', { src, alt: label, decoding: 'async', referrerpolicy: 'no-referrer' })])
         : el('iframe', {
-            class: 'page-viewer-frame', src, sandbox: PAGE_SANDBOX, allowfullscreen: '',
-            referrerpolicy: 'no-referrer', title: label,
+            class: 'page-viewer-frame', src, allowfullscreen: '', referrerpolicy: 'no-referrer', title: label,
+            // A browser's PDF viewer will not run in a sandboxed frame. The
+            // server serves .pdf as application/pdf with nosniff and no
+            // sandbox; every other type keeps the sandbox.
+            ...(_PDF_EXT.test(_pathOf(src)) ? {} : { sandbox: PAGE_SANDBOX }),
         });
     const card = el('div', { class: 'page-viewer-card' }, [bar, frame]);
     const overlay = el('div', { class: 'modal-overlay page-viewer-overlay' }, [card]);

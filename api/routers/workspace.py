@@ -297,17 +297,25 @@ def _serve_sandboxed(file_path: Path) -> FileResponse:
     # cookie is not sent and the API answers 401. Never add
     # allow-same-origin or allow-top-navigation here. `nosniff` stops a
     # browser from promoting a .txt to HTML on content sniffing.
-    return FileResponse(
-        file_path,
-        media_type=media_type,
-        headers={
-            "Content-Security-Policy": WORKSPACE_SANDBOX_CSP,
-            "X-Content-Type-Options": "nosniff",
-            "Referrer-Policy": "no-referrer",
-            "X-File-Mtime": f"{mtime:.6f}",
-            "Access-Control-Expose-Headers": "X-File-Mtime",
-        },
-    )
+    #
+    # The app page sets COEP credentialless, and a browser then blocks any
+    # framed document that does not set COEP itself: every in-app preview
+    # showed the "blocked" icon. A PDF is the one type served without the
+    # sandbox: Chrome's PDF viewer refuses to run in a sandboxed document,
+    # and a PDF (pinned to application/pdf by nosniff) cannot run as a page
+    # on the app origin.
+    headers = {
+        "Content-Security-Policy": WORKSPACE_SANDBOX_CSP,
+        "Cross-Origin-Embedder-Policy": "credentialless",
+        "X-Content-Type-Options": "nosniff",
+        "Referrer-Policy": "no-referrer",
+        "X-File-Mtime": f"{mtime:.6f}",
+        "Access-Control-Expose-Headers": "X-File-Mtime",
+    }
+    if file_path.suffix.lower() == ".pdf":
+        media_type = "application/pdf"
+        del headers["Content-Security-Policy"]
+    return FileResponse(file_path, media_type=media_type, headers=headers)
 
 
 @router.get("/workspace/{path:path}")

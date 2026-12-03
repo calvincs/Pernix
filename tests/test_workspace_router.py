@@ -323,3 +323,25 @@ async def test_upload_collision_renames_inside_the_target_folder(tmp_path, monke
     assert (tmp_path / "sub" / "note_1.txt").read_bytes() == b"second"
     assert (tmp_path / "sub" / "note.txt").read_bytes() == b"first"
     assert not (tmp_path / "note_1.txt").exists()
+
+
+async def test_workspace_files_can_be_framed_by_the_app_and_pdfs_render(tmp_path, monkeypatch):
+    """2026-12-03: the app page sets COEP credentialless, so a framed workspace
+    file without its own COEP was blocked: every in-app preview showed the
+    "blocked" icon. And Chrome's PDF viewer will not run in a sandboxed
+    document. Every file now sends COEP; a PDF drops only the sandbox and is
+    pinned to application/pdf with nosniff."""
+    monkeypatch.setattr("config.settings.workspace_dir", str(tmp_path))
+    (tmp_path / "doc.pdf").write_bytes(b"%PDF-1.4\n<script>alert(1)</script>")
+    (tmp_path / "page.html").write_text("<p>x</p>")
+    app = _make_app()
+    async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
+        pdf = await client.get("/workspace/doc.pdf")
+        assert pdf.status_code == 200
+        assert pdf.headers["content-type"] == "application/pdf"
+        assert pdf.headers["x-content-type-options"] == "nosniff"
+        assert pdf.headers["cross-origin-embedder-policy"] == "credentialless"
+        assert "content-security-policy" not in pdf.headers
+        page = await client.get("/workspace/page.html", follow_redirects=True)
+        assert page.headers["cross-origin-embedder-policy"] == "credentialless"
+        assert page.headers["content-security-policy"].split()[0] == "sandbox"

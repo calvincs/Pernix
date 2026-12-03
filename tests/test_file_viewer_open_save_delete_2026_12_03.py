@@ -84,7 +84,7 @@ const PV = mod('components/page-viewer.js');
 const RENDER_SRC = fs.readFileSync(mod('render.js'), 'utf8');
 const PAGE_SANDBOX = /^export const PAGE_SANDBOX = '([^']+)';/m.exec(RENDER_SRC)[1];
 const SHARE_MAX = /^const SHARE_MAX_BYTES = (.+);$/m.exec(fs.readFileSync(PV, 'utf8'))[1];
-const CODE = decls(['_IMAGE_EXT'], PV) + '\n' + fns(['_nameOf', '_pathOf', 'openPageViewer', 'prefersShareSheet', '_authHeaders', '_linkDownload',
+const CODE = decls(['_PDF_EXT', '_IMAGE_EXT'], PV) + '\n' + fns(['_nameOf', '_pathOf', 'openPageViewer', 'prefersShareSheet', '_authHeaders', '_linkDownload',
                   '_fetchFile', '_shareOrSave', 'fileSaver'], PV);
 """
     + FAKE_DOM
