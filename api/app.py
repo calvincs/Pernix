@@ -652,6 +652,55 @@ async def _send_401(send: Send) -> None:
     await send({"type": "http.response.body", "body": body, "more_body": False})
 
 
+def _is_page_navigation(scope: Scope) -> bool:
+    """A browser loading a page into a tab, as opposed to a script's fetch.
+
+    Sec-Fetch-Mode is the reliable signal and every current browser sends it:
+    `navigate` for a page load, `cors`/`same-origin`/`no-cors` for a fetch or
+    a subresource. Only when it is missing does an Accept that asks for HTML
+    stand in for it."""
+    if scope.get("method") not in ("GET", "HEAD"):
+        return False
+    mode = accept = None
+    for name, value in scope.get("headers", []):
+        if name == b"sec-fetch-mode":
+            mode = value.decode("latin-1").strip().lower()
+        elif name == b"accept":
+            accept = value.decode("latin-1").lower()
+    if mode is not None:
+        return mode == "navigate"
+    return bool(accept and "text/html" in accept)
+
+
+async def _send_login_redirect(send: Send, scope: Scope) -> None:
+    """Send a logged-out page load of a workspace file to the login screen.
+
+    The file's own path (and an incognito session_id, nothing else: never a
+    token) rides along as `?open=`, so the app can open it once the user has
+    signed in. A raw JSON 401 in a browser tab is a dead end."""
+    from urllib.parse import quote, urlencode
+
+    raw = scope.get("raw_path")
+    path = raw.decode("latin-1") if raw else quote(scope.get("path", ""))
+    query = _parse_qs(scope.get("query_string", b"").decode("latin-1"))
+    sid = (query.get("session_id") or [""])[0]
+    if sid:
+        path += "?" + urlencode({"session_id": sid})
+    location = "/?open=" + quote(path, safe="")
+    await send(
+        {
+            "type": "http.response.start",
+            "status": 302,
+            "headers": [
+                (b"location", location.encode("latin-1")),
+                (b"cache-control", b"no-store"),
+                (b"content-length", b"0"),
+            ],
+        }
+    )
+    await send({"type": "http.response.body", "body": b"", "more_body": False})
+
+
 class _AuthMiddleware:
     def __init__(self, app: ASGIApp) -> None:
         self.app = app
@@ -700,6 +749,9 @@ class _AuthMiddleware:
         # comparison timing.
         presented = _extract_token(scope)
         if presented is None or not secrets.compare_digest(presented, settings.auth_token):
+            if (path == "/workspace" or path.startswith("/workspace/")) and _is_page_navigation(scope):
+                await _send_login_redirect(send, scope)
+                return
             await _send_401(send)
             return
 

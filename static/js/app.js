@@ -334,6 +334,9 @@ document.addEventListener('DOMContentLoaded', async () => {
         if (landing) setTimeout(() => selectSession(landing), 0);
     }
 
+    // A workspace file opened in a tab while signed out lands here as ?open=.
+    _resumeOpenRequest();
+
     // Jobs indicator
     initJobsIndicator(document.getElementById('status-bar'), {
         onOpenPanel: () => openFilePanel({ tab: 'jobs' }),
@@ -6652,6 +6655,73 @@ function processFileRefs(container) {
 
 function openWorkspaceFile(path) {
     openFilePanel({ tab: 'workspace', file: path });
+}
+
+// ---------------------------------------------------------------------------
+// ?open= — a workspace file asked for before signing in
+// ---------------------------------------------------------------------------
+//
+// A signed-out page load of /workspace/<path> is redirected by the server to
+// `/?open=<that path>` (the login screen) rather than shown a raw 401. Once
+// signed in, the tab goes on to the file. The value is only ever a path on
+// THIS server under /workspace/: anything else is dropped, so the parameter
+// cannot be used to send a signed-in user somewhere else.
+
+const OPEN_PENDING_KEY = 'pernix_open_after_login';
+const OPEN_LAST_KEY = 'pernix_open_last';
+// The same file asked for again this soon means the page load bounced back
+// here (the cookie was not accepted): open it in the Explorer instead of
+// sending the tab round the same loop.
+const OPEN_LOOP_MS = 15000;
+
+/** `raw` as a same-origin `/workspace/...` path (plus its query), or null. */
+function safeOpenPath(raw) {
+    if (typeof raw !== 'string') return null;
+    const v = raw.trim();
+    if (!v.startsWith('/workspace/') || v.startsWith('//') || v.includes('\\')) return null;
+    let u;
+    try { u = new URL(v, location.origin); } catch { return null; }
+    if (u.origin !== location.origin || !u.pathname.startsWith('/workspace/')) return null;
+    for (const seg of v.split(/[?#]/)[0].split('/')) {
+        let d = seg;
+        try { d = decodeURIComponent(seg); } catch { /* keep it */ }
+        if (d === '..' || d.includes('/') || d.includes('\\')) return null;
+    }
+    const sid = u.searchParams.get('session_id');
+    return u.pathname + (sid ? `?session_id=${encodeURIComponent(sid)}` : '');
+}
+
+async function _resumeOpenRequest() {
+    const params = new URLSearchParams(location.search);
+    if (params.has('open')) {
+        const safe = safeOpenPath(params.get('open'));
+        params.delete('open');
+        const q = params.toString();
+        history.replaceState(null, '', location.pathname + (q ? `?${q}` : '') + location.hash);
+        if (safe) sessionStorage.setItem(OPEN_PENDING_KEY, safe);
+    }
+    const pending = safeOpenPath(sessionStorage.getItem(OPEN_PENDING_KEY));
+    if (!pending) return;
+    // Not signed in yet: the login screen reloads the page, and this runs again.
+    const token = getAuthToken();
+    let ok = false;
+    try {
+        const resp = await fetch('/api/settings', { headers: token ? { Authorization: `Bearer ${token}` } : {} });
+        ok = resp.ok;
+    } catch { /* offline: try again on the next load */ }
+    if (!ok) return;
+    sessionStorage.removeItem(OPEN_PENDING_KEY);
+    let last = null;
+    try { last = JSON.parse(sessionStorage.getItem(OPEN_LAST_KEY) || 'null'); } catch { /* ignore */ }
+    if (last && last.path === pending && Date.now() - last.at < OPEN_LOOP_MS) {
+        sessionStorage.removeItem(OPEN_LAST_KEY);
+        let rel = pending.split('?')[0].slice('/workspace/'.length);
+        try { rel = rel.split('/').map(decodeURIComponent).join('/'); } catch { /* keep it */ }
+        openWorkspaceFile(rel);
+        return;
+    }
+    sessionStorage.setItem(OPEN_LAST_KEY, JSON.stringify({ path: pending, at: Date.now() }));
+    location.replace(pending);
 }
 
 // ---------------------------------------------------------------------------
