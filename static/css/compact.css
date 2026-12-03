@@ -527,3 +527,6 @@ body[data-compact] .space-dir-mode-cell {
 .fp-tree.fp-grid {
     grid-template-columns: repeat(auto-fill, minmax(104px, 1fr));
 }
+
+/* The selection bar on a phone: icons only, so all six fit on one line. */
+.fp-selbar-label { display: none; }
