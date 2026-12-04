@@ -3840,11 +3840,14 @@ function initResize(handle) {
         if (!dragging) return;
         dragging = false;
         try { if (handle.hasPointerCapture(e.pointerId)) handle.releasePointerCapture(e.pointerId); } catch { /* gone */ }
+        // The stylesheet's min/max may have held the panel short of the
+        // number asked for; store what is actually on screen. Read it while
+        // body.fp-resizing still turns the width transition off: once the
+        // class goes, the last inline width would animate in and this read
+        // would catch it halfway.
+        _state.width = Math.round(_panel.offsetWidth) || _state.width;
         handle.classList.remove('dragging');
         document.body.classList.remove('fp-resizing');
-        // The stylesheet's min/max may have held the panel short of the
-        // number asked for; store what is actually on screen.
-        _state.width = Math.round(_panel.offsetWidth) || _state.width;
         saveState();
     };
     handle.addEventListener('pointerup', endDrag);

@@ -63,6 +63,8 @@ def test_drags_no_longer_refuse_a_finger():
     assert "'pointerdown'" in init and "'mousedown'" not in init
     assert "isTouch()" not in init and "setPointerCapture" in init
     assert "'pointercancel'" in init
+    # No width animation mid-drag, or the width saved at the end lags.
+    assert "body.fp-resizing #file-panel { transition: none; }" in _read("css/file-panel.css")
 
 
 def test_explorer_can_grow_until_the_chat_has_400px():

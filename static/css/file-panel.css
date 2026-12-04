@@ -39,6 +39,9 @@ body.fp-resizing {
     cursor: col-resize;
 }
 body.fp-resizing #main { pointer-events: none; }
+/* The width follows the finger or mouse directly: an animated width lags
+   behind it, and the width stored at the end would be a mid-animation one. */
+body.fp-resizing #file-panel { transition: none; }
 
 /* ======================================================================
    Header
