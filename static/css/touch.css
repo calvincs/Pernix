@@ -1368,9 +1368,24 @@ body[data-touch] .ce-fallback {
         padding-top: var(--sp-1);
         padding-bottom: max(var(--sp-2), var(--safe-bottom));
     }
+    /* 240px wrapped the type legend to five rows and left the session list
+       80px. 280px plus a one-line, sideways-scrolling legend gives it back. */
     #sidebar.mobile-open {
-        width: 240px !important;
+        width: 280px !important;
     }
+    #sidebar-legend {
+        flex-wrap: nowrap;
+        justify-content: flex-start;
+        overflow-x: auto;
+        scrollbar-width: none;
+    }
+    /* The Explorer's header rows left the file list ~60px (12px while
+       selecting). The whole tab scrolls instead, the list with it, and the
+       description line goes. */
+    #file-panel .fp-tab-content.active { overflow-y: auto; }
+    #file-panel .fp-tab-content.active .fp-tree { flex: none; overflow: visible; }
+    #file-panel .fp-tab-desc { display: none; }
+    #file-panel .fp-selbar { position: sticky; top: 0; z-index: 3; }
     .modal-card {
         max-height: 95vh;
         max-height: 95dvh;
@@ -1626,3 +1641,49 @@ body[data-touch] .ce-fallback {
     padding-right: max(var(--sp-3), var(--safe-right));
 }
 .compose-editor--sheet .compose-editor-saved { margin-left: 0; }
+
+
+/* ======================================================================
+   2026-12-03 phone/tablet audit
+   ====================================================================== */
+
+/* Dialogs sit in the VISIBLE viewport. iOS does not shrink the layout
+   viewport for the keyboard, so a bottom sheet in an inset:0 overlay (the
+   text dialog, the thumbs-down note) had its field and buttons under the
+   keyboard. --vvh/--vv-top come from mobile.js. The page viewer and the
+   compose editor keep their own rules. */
+.modal-overlay {
+    top: var(--vv-top, 0px);
+    bottom: auto;
+    height: var(--vvh, 100dvh);
+}
+
+/* The selection bar: finger-sized buttons, and Delete kept apart from Done. */
+.fp-selbar-btn {
+    min-height: 44px;
+    min-width: 44px;
+}
+.fp-selbar-actions { gap: var(--sp-1); }
+.fp-selbar-btn[data-act="delete"] { margin-left: var(--sp-3); }
+
+/* Small targets the audit measured under 44px. */
+.fp-tab-desc-toggle,
+.fp-col-h.sortable {
+    min-height: 44px;
+    display: inline-flex;
+    align-items: center;
+}
+.fp-col-h.col-h-meta.sortable,
+.fp-col-h.col-h-date.sortable { justify-content: flex-end; }
+#state-badge,
+#status-model { min-height: 44px; }
+
+/* Grid tiles: two lines of name instead of one. */
+.fp-grid .fp-tree-name {
+    white-space: normal;
+    display: -webkit-box;
+    -webkit-line-clamp: 2;
+    -webkit-box-orient: vertical;
+    overflow: hidden;
+    word-break: break-all;
+}

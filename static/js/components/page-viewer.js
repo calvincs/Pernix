@@ -19,9 +19,10 @@
 
 import { el, text, PAGE_SANDBOX } from '../render.js';
 import { icon } from '../icons.js';
-import { openOverlay } from '../a11y.js';
+import { openOverlay, announce } from '../a11y.js';
 import { getAuthToken } from '../api.js';
 import { isStandalone, isTouch } from '../mobile.js';
+import { notify } from '../feedback.js';
 
 /** Above this a file is not pulled into memory for the share sheet; the plain
  *  download link is used instead. */
@@ -139,25 +140,105 @@ async function _fetchFile(url, name) {
     return new File([blob], name, { type: blob.type || 'application/octet-stream' });
 }
 
-/**
- * Hand `file` to the share sheet; a cancelled sheet is not an error. Without a
- * file (too big, or the fetch failed) the plain link is used; where the sheet
- * refuses the file, a download of the bytes already here.
- */
-async function _shareOrSave(file, url, name) {
-    if (!file) { _linkDownload(url, name); return 'link'; }
+/** A link download in an installed app opens the file in the app's own web
+ *  view, with no way back, so there it is refused with a message instead. */
+function _tooBigHere(name) {
+    _notice(`${name} is too large to save from the installed app. Open Pernix in the browser to download it.`);
+    return 'too-big';
+}
+
+function _notice(msg) { notify('error', msg); }
+
+function _blobDownload(file, name) {
+    const blobUrl = URL.createObjectURL(file);
+    _linkDownload(blobUrl, name);
+    setTimeout(() => URL.revokeObjectURL(blobUrl), 60000);
+    return 'blob';
+}
+
+/** share() at once: the caller is inside a tap. */
+async function _shareNow(file, name) {
     if (navigator.canShare({ files: [file] })) {
         try {
             await navigator.share({ files: [file] });
             return 'shared';
         } catch (e) {
             if (e && e.name === 'AbortError') return 'cancelled';
+            // NotAllowedError: the tap that started this was used up by a
+            // wait. Ask for a fresh tap.
+            if (e && e.name === 'NotAllowedError') return offerSave(file, name);
         }
     }
-    const blobUrl = URL.createObjectURL(file);
-    _linkDownload(blobUrl, name);
-    setTimeout(() => URL.revokeObjectURL(blobUrl), 60000);
-    return 'blob';
+    return isStandalone() ? _tooBigHere(name) : _blobDownload(file, name);
+}
+
+let _closeOffer = null;
+
+/**
+ * A small card, "<name> is ready", whose Save button calls share() inside its
+ * own tap. iOS only opens the share sheet from a user gesture, and a fetch
+ * between the tap and share() uses that gesture up.
+ *
+ * @returns {Promise<string>} what the Save did, or 'cancelled'.
+ */
+export function offerSave(file, name) {
+    if (_closeOffer) _closeOffer();
+    return new Promise((resolve) => {
+        let closeOverlay = null;
+        const done = (result) => {
+            if (!closeOverlay) return;
+            const c = closeOverlay;
+            closeOverlay = null;
+            c();
+            overlay.remove();
+            if (_closeOffer === cancel) _closeOffer = null;
+            resolve(result);
+        };
+        const cancel = () => done('cancelled');
+        _closeOffer = cancel;
+        const save = el('button', { class: 'btn btn-primary', type: 'button' }, [text('Save')]);
+        save.addEventListener('click', () => {
+            done('saving');
+            _shareNow(file, name);   // inside this tap: no await before share()
+        });
+        const card = el('div', { class: 'modal-card confirm-card save-offer-card' }, [
+            el('div', { class: 'modal-header' }, [el('h2', {}, [text('Ready to save')])]),
+            el('div', { class: 'modal-body confirm-body' }, [el('p', {}, [text(name)])]),
+            el('div', { class: 'modal-footer' }, [
+                el('button', { class: 'btn btn-secondary', type: 'button', onClick: cancel }, [text('Cancel')]),
+                save,
+            ]),
+        ]);
+        const overlay = el('div', { class: 'modal-overlay confirm-overlay' }, [card]);
+        overlay.addEventListener('click', (e) => { if (e.target === overlay) cancel(); });
+        document.body.appendChild(overlay);
+        closeOverlay = openOverlay(card, { initialFocus: save, onClose: cancel });
+        announce(`${name} is ready. Save?`, { assertive: true });
+    });
+}
+
+/**
+ * Hand `file` to the share sheet; a cancelled sheet is not an error. `fresh`
+ * says the bytes were already here when the tap came, so share() still has
+ * the gesture; otherwise the user gets a Save button to tap. Without a file
+ * (too big, or the fetch failed) the plain link is used, except in the
+ * installed app, where that link is a dead end.
+ */
+async function _shareOrSave(file, url, name, fresh = true) {
+    if (!file) return isStandalone() ? _tooBigHere(name) : (_linkDownload(url, name), 'link');
+    return fresh ? _shareNow(file, name) : offerSave(file, name);
+}
+
+/**
+ * Fetch `url` (for example a one-time .zip link) and save it the phone way:
+ * the share sheet, behind a Save tap. Desktop browsers keep the plain link.
+ */
+export async function saveFromUrl(url, name) {
+    if (!prefersShareSheet()) { _linkDownload(url, name); return 'link'; }
+    let file = null;
+    try { file = await _fetchFile(url, name); } catch (e) { _notice(`Could not fetch ${name}: ${e.message || e}`); return 'error'; }
+    if (!file) return isStandalone() ? _tooBigHere(name) : (_linkDownload(url, name), 'link');
+    return offerSave(file, name);
 }
 
 /**
@@ -183,8 +264,9 @@ export function fileSaver(url, name) {
         async save() {
             if (!prefersShareSheet()) { _linkDownload(url, name); return 'link'; }
             // Already fetched: no await before share(), so the tap still counts.
-            const file = state.file !== undefined ? state.file : await load();
-            return _shareOrSave(file, url, name);
+            if (state.file !== undefined) return _shareOrSave(state.file, url, name, true);
+            const file = await load();
+            return _shareOrSave(file, url, name, false);
         },
     };
 }

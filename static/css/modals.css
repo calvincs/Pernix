@@ -1492,6 +1492,8 @@
     flex-direction: column;
     max-width: min(96vw, 1800px);
     max-height: 94vh;
+    /* With Safari's toolbars showing, 94vh is taller than the visible area. */
+    max-height: 94dvh;
     background: var(--bg-raised);
     border: 1px solid var(--border);
     border-radius: var(--radius-lg);
@@ -1537,6 +1539,7 @@
     display: block;
     max-width: 100%;
     max-height: calc(94vh - 56px);
+    max-height: calc(94dvh - 56px);
     object-fit: contain;
 }
 .lightbox-nav {
@@ -1626,8 +1629,9 @@
     border: 0;
     /* A page with no background of its own reads as a white page, as in a tab. */
     background: #fff;
-    padding-bottom: env(safe-area-inset-bottom, 0px);
 }
+/* The home-indicator gap is the card's, so a dark page has no white band. */
+.page-viewer-card { padding-bottom: env(safe-area-inset-bottom, 0px); }
 
 /* A picture in the page viewer: scaled down to fit, never up. */
 .page-viewer-image { display: flex; align-items: center; justify-content: center; overflow: auto; background: #111; }

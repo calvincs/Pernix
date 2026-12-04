@@ -10,7 +10,7 @@ import { openSettings } from './modals/settings.js';
 import { confirmDanger } from './modals/confirm.js';
 import { actionSheet } from './modals/sheet.js';
 import { promptText } from './modals/prompt.js';
-import { openPageViewer, fileSaver } from './page-viewer.js';
+import { openPageViewer, fileSaver, saveFromUrl, prefersShareSheet } from './page-viewer.js';
 
 function _authHdr() { const t = getAuthToken(); return t ? { 'Authorization': `Bearer ${t}` } : {}; }
 import {
@@ -1559,8 +1559,14 @@ function _onSelectionKey(e) {
 
 /** Touch: hold a row for half a second to start selecting with it. */
 function _attachLongPress(item, entry) {
-    let timer = null, x = 0, y = 0;
+    let timer = null, x = 0, y = 0, held = false;
     const cancel = () => { if (timer) { clearTimeout(timer); timer = null; } };
+    const lift = () => {
+        cancel();
+        if (!held) return;
+        held = false;
+        setTimeout(() => { _wsSuppressClick = false; }, 400);
+    };
     item.addEventListener('touchstart', (e) => {
         if (e.touches.length !== 1) return;
         x = e.touches[0].clientX;
@@ -1572,9 +1578,10 @@ function _attachLongPress(item, entry) {
             const next = new Set(_wsSelected);
             next.add(entry.path);
             _setSelection(next, entry.path);
-            // The click that follows the lift must not toggle it straight back.
+            // The click that follows the lift must not toggle it straight
+            // back, however long the finger stays down: cleared after the lift.
             _wsSuppressClick = true;
-            setTimeout(() => { _wsSuppressClick = false; }, 800);
+            held = true;
             navigator.vibrate?.(10);
         }, LONG_PRESS_MS);
     }, { passive: true });
@@ -1582,8 +1589,8 @@ function _attachLongPress(item, entry) {
         const t = e.touches[0];
         if (Math.abs(t.clientX - x) > 10 || Math.abs(t.clientY - y) > 10) cancel();
     }, { passive: true });
-    item.addEventListener('touchend', cancel, { passive: true });
-    item.addEventListener('touchcancel', cancel, { passive: true });
+    item.addEventListener('touchend', lift, { passive: true });
+    item.addEventListener('touchcancel', lift, { passive: true });
     // The long press is ours, not the browser's link/image menu.
     item.addEventListener('contextmenu', (e) => { if (isTouch()) e.preventDefault(); });
 }
@@ -1687,7 +1694,11 @@ async function _bulkDownload(paths) {
     try {
         const res = await post('/api/workspace/zip', _scopeBody({ paths }));
         announce(`Downloading ${res.name}`);
-        window.location.assign(res.url);
+        // A phone or the installed app: the share sheet ("Save to Files"),
+        // behind a Save tap. Navigating the app to the link is a dead end in
+        // the installed app.
+        if (prefersShareSheet()) await saveFromUrl(res.url, res.name);
+        else window.location.assign(res.url);
     } catch (e) {
         notify('error', `Could not make the zip: ${e.message || e}`);
     }

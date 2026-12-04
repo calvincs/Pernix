@@ -85,13 +85,14 @@ const RENDER_SRC = fs.readFileSync(mod('render.js'), 'utf8');
 const PAGE_SANDBOX = /^export const PAGE_SANDBOX = '([^']+)';/m.exec(RENDER_SRC)[1];
 const SHARE_MAX = /^const SHARE_MAX_BYTES = (.+);$/m.exec(fs.readFileSync(PV, 'utf8'))[1];
 const CODE = decls(['_PDF_EXT', '_IMAGE_EXT'], PV) + '\n' + fns(['_nameOf', '_pathOf', 'openPageViewer', 'prefersShareSheet', '_authHeaders', '_linkDownload',
-                  '_fetchFile', '_shareOrSave', 'fileSaver'], PV);
+                  '_fetchFile', '_tooBigHere', '_notice', '_blobDownload', '_shareNow', 'offerSave',
+                  '_shareOrSave', 'saveFromUrl', 'fileSaver'], PV);
 """
     + FAKE_DOM
     + r"""
 function build({ standalone = false, touch = false, share = true, canShare = true,
                  shareError = null, size = 10, contentLength = null } = {}) {
-  const log = { clicks: [], fetches: [], shares: [], overlays: [], closed: 0, revoked: [] };
+  const log = { clicks: [], fetches: [], shares: [], overlays: [], closed: 0, revoked: [], notes: [] };
   const body = mk('body');
   const nav = {};
   if (share) {
@@ -122,8 +123,9 @@ function build({ standalone = false, touch = false, share = true, canShare = tru
     isStandalone: () => standalone, isTouch: () => touch,
     getAuthToken: () => 'tok',
     openOverlay: (card, opts) => { log.overlays.push({ card, opts }); return () => { log.closed++; }; },
+    announce: () => {}, notify: (lvl, msg) => log.notes.push([lvl, msg]),
   });
-  run(ctx, `var SHARE_MAX_BYTES = ${SHARE_MAX}; var _closeOpen = null;\n` + CODE);
+  run(ctx, `var SHARE_MAX_BYTES = ${SHARE_MAX}; var _closeOpen = null; var _closeOffer = null;\n` + CODE);
   return { ctx, log, body };
 }
 
@@ -177,16 +179,30 @@ const out = {};
   out.replaced = { firstRemoved: first.removed, open: body.childNodes.length };
 }
 
-async function save(opts, { prime = false, name = 'notes.txt' } = {}) {
+// The "Ready to save" card, if one is showing.
+const offerIn = (body) => body.childNodes.find(n => !n.removed && find(n, m => m._classes && m._classes.has('save-offer-card')));
+
+async function save(opts, { prime = false, name = 'notes.txt', tapOffer = true } = {}) {
   const h = build(opts);
   h.ctx.__name = name;
   const saver = run(h.ctx, "fileSaver('/workspace/notes.txt?session_id=inc1', __name)");
   if (prime) { saver.prime(); await settle(); }
-  const p = saver.save();
+  let done = false, result;
+  const p = saver.save().then(r => { done = true; result = r; });
   const sharedAtOnce = h.log.shares.length;
-  const result = await p;
   await settle();
-  return { result, sharedAtOnce, ...h.log, overlays: undefined };
+  const offer = offerIn(h.body);
+  let sharedOnTap = null;
+  if (offer && tapOffer) {
+    const btn = find(offer, n => n.tagName === 'BUTTON' && n._classes.has('btn-primary'));
+    const before = h.log.shares.length;
+    btn.listeners.click();
+    sharedOnTap = h.log.shares.length - before;   // share() inside the tap
+    await p; await settle();
+  } else if (!offer) {
+    await p; await settle();
+  }
+  return { result: done ? result : 'pending', offered: !!offer, sharedOnTap, sharedAtOnce, ...h.log, overlays: undefined };
 }
 
 out.desktop = await save({ touch: false, standalone: false }, { prime: true });
@@ -194,10 +210,11 @@ out.touchPrimed = await save({ touch: true }, { prime: true });
 out.touchFirstTap = await save({ touch: true });
 out.standaloneDesktop = await save({ touch: false, standalone: true }, { prime: true });
 out.cancelled = await save({ touch: true, shareError: Object.assign(new Error('x'), { name: 'AbortError' }) }, { prime: true });
-out.refused = await save({ touch: true, shareError: Object.assign(new Error('x'), { name: 'NotAllowedError' }) }, { prime: true });
 out.cannotShareFile = await save({ touch: true, canShare: false }, { prime: true });
 out.tooBig = await save({ touch: true, contentLength: String(60 * 1024 * 1024) }, { prime: true });
 out.tooBigChunked = await save({ touch: true, contentLength: '0', size: 60 * 1024 * 1024 }, { prime: true });
+out.tooBigInstalled = await save({ touch: true, standalone: true, contentLength: String(60 * 1024 * 1024) }, { prime: true });
+out.refusedOffer = await save({ touch: true, shareError: Object.assign(new Error('x'), { name: 'NotAllowedError' }) }, { prime: true, tapOffer: false });
 out.noShareApi = await save({ touch: true, share: false }, { prime: true });
 
 report(out);
@@ -258,9 +275,23 @@ def test_touch_shares_the_prefetched_file_inside_the_tap(pv):
     assert t["clicks"] == []
 
 
-def test_touch_without_a_prefetch_fetches_on_the_tap_then_shares(pv):
+def test_touch_without_a_prefetch_asks_for_a_save_tap_then_shares_in_it(pv):
     t = pv["touchFirstTap"]
-    assert t["result"] == "shared" and len(t["fetches"]) == 1 and t["shares"] == [["notes.txt"]]
+    assert t["offered"] is True and t["sharedAtOnce"] == 0
+    assert t["sharedOnTap"] == 1, "share() runs inside the Save tap, before any await"
+    assert len(t["fetches"]) == 1 and t["shares"] == [["notes.txt"]]
+    assert t["result"] == "saving"
+
+
+def test_a_share_refused_for_a_used_up_tap_offers_a_fresh_tap(pv):
+    r = pv["refusedOffer"]
+    assert r["offered"] is True and r["clicks"] == []
+
+
+def test_a_big_file_in_the_installed_app_is_refused_with_a_message(pv):
+    r = pv["tooBigInstalled"]
+    assert r["result"] == "too-big" and r["clicks"] == [] and r["shares"] == []
+    assert r["notes"] and r["notes"][0][0] == "error"
 
 
 def test_an_installed_app_on_a_desktop_also_shares(pv):
@@ -272,7 +303,7 @@ def test_a_cancelled_share_sheet_is_not_an_error(pv):
     assert c["result"] == "cancelled" and c["clicks"] == []
 
 
-@pytest.mark.parametrize("case", ["refused", "cannotShareFile"])
+@pytest.mark.parametrize("case", ["cannotShareFile"])
 def test_a_refused_share_falls_back_to_a_download_of_the_bytes(pv, case):
     r = pv[case]
     assert r["result"] == "blob"

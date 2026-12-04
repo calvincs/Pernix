@@ -47,7 +47,7 @@ export function promptText({
 
         const input = el('input', {
             class: 'msg-note-input prompt-input', type: 'text', value,
-            placeholder, autocomplete: 'off', autocapitalize: 'off', spellcheck: 'false',
+            placeholder, autocomplete: 'off', enterkeyhint: 'done', autocapitalize: 'off', spellcheck: 'false',
             'aria-label': label || title,
         });
         const error = el('p', { class: 'prompt-error', role: 'alert', hidden: '' });

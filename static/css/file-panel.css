@@ -263,7 +263,8 @@ body.fp-resizing #main { pointer-events: none; }
 /* Desktop: the box shows on the row under the pointer, over the icon (so
    the name does not shift), and a click on it starts a selection. */
 @media (hover: hover) and (pointer: fine) {
-    .fp-tree:not(.selecting) .fp-tree-item:hover > .fp-check {
+    /* iPadOS desktop mode claims hover+fine; the touch gate rules it out. */
+    html:not([data-touch-ui]) body:not([data-touch]) .fp-tree:not(.selecting) .fp-tree-item:hover > .fp-check {
         display: inline-flex;
         position: absolute;
         left: var(--sp-2);

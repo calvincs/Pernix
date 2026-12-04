@@ -35,6 +35,7 @@ import { initVoice, stopVoice } from './voice.js';
 import { announce, openOverlay } from './a11y.js';
 import { setTheme, isLight } from './theme.js';
 import { notify } from './feedback.js';
+import { offerSave, prefersShareSheet } from './components/page-viewer.js';
 import { confirmDanger } from './components/modals/confirm.js';
 import { actionSheet } from './components/modals/sheet.js';
 import {
@@ -7518,11 +7519,20 @@ async function exportTranscript() {
         const blob = new Blob([lines.join('\n')], { type: 'text/markdown' });
         const url = URL.createObjectURL(blob);
         const safeName = title.replace(/[^\w\d-]+/g, '-').replace(/^-+|-+$/g, '').slice(0, 60) || 'session';
+        // A phone or the installed app: the share sheet, behind a Save tap
+        // (the messages were fetched after the tap, so it is used up). A
+        // download link there is a dead end in the installed app.
+        if (prefersShareSheet()) {
+            URL.revokeObjectURL(url);
+            await offerSave(new File([blob], `${safeName}.md`, { type: 'text/markdown' }), `${safeName}.md`);
+            return;
+        }
         const a = el('a', { href: url, download: `${safeName}.md` });
         document.body.appendChild(a);
         a.click();
         a.remove();
-        URL.revokeObjectURL(url);
+        // Revoking at once can cancel the download before it starts.
+        setTimeout(() => URL.revokeObjectURL(url), 60000);
     } catch (e) {
         appendMessage('system', `Export failed: ${e.message}`);
     }

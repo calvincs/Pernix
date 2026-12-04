@@ -235,7 +235,14 @@ function openSidebar() {
 
     // The search field is what someone opening the session list came for, and
     // it is the first thing a screen reader should land on.
-    (document.getElementById('session-search') || _firstFocusable(sidebar) || sidebar).focus();
+    // On a touch screen focusing a field raises the keyboard over the list on
+    // every open, so focus goes to the drawer itself there.
+    if (isTouch()) {
+        if (!sidebar.hasAttribute('tabindex')) sidebar.setAttribute('tabindex', '-1');
+        sidebar.focus({ preventScroll: true });
+    } else {
+        (document.getElementById('session-search') || _firstFocusable(sidebar) || sidebar).focus();
+    }
 }
 
 /**
