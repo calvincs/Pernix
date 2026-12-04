@@ -1517,9 +1517,14 @@ function _onRowActivate(e, entry, open) {
     const key = e && e.type === 'keydown';
     const toggle = !key && !!(e && (e.ctrlKey || e.metaKey));
     const range = !key && !!(e && e.shiftKey);
-    if (!key && (toggle || range || _wsSelectMode)) {
+    // The checkbox is a toggle, never "open". And once anything is selected,
+    // a plain click adds or removes a row instead of throwing the selection
+    // away (double-click or Enter still opens).
+    const onBox = !key && !!e?.target?.closest?.('.fp-check');
+    const selecting = _wsSelectMode || _wsSelected.size > 0;
+    if (!key && (toggle || range || onBox || selecting)) {
         const r = _selectionAfterClick(_wsSelected, _wsAnchor, _wsVisibleOrder, entry.path,
-            { toggle: toggle || _wsSelectMode, range });
+            { toggle: toggle || onBox || selecting, range });
         _setSelection(r.selected, r.anchor);
         return;
     }
@@ -1841,6 +1846,13 @@ function _buildEntryItem(entry, grid) {
         : () => viewFile(entry.path, 'workspace');
     _makeActivatable(item, isDir ? `Open the folder ${entry.name}` : `Open ${displayName}`,
         (e) => _onRowActivate(e, entry, open), { onSpace: (e) => _onRowSpace(e, entry) });
+    // While selecting, a plain click toggles, so a double-click is how a
+    // file opens. Its two clicks toggled the row twice: no net change.
+    item.addEventListener('dblclick', (e) => {
+        if (e.ctrlKey || e.metaKey || e.shiftKey || e.target?.closest?.('.fp-check')) return;
+        if (!(_wsSelectMode || _wsSelected.size > 0)) return;
+        open();
+    });
     item.setAttribute('role', 'option');
     item.setAttribute('aria-selected', String(_wsSelected.has(entry.path)));
     _wsRowEls.set(entry.path, item);

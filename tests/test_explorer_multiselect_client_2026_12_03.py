@@ -85,8 +85,18 @@ const out = {};
   out.afterCtrlShift = run(ctx, '_selectedPaths()');
   out.openedSoFar = run(ctx, 'opened.slice()');
   act('b', { type: 'click' });
-  out.plainOpens = run(ctx, 'opened.slice()');
-  out.plainClears = run(ctx, '_wsSelected.size');
+  out.plainWhileSelecting = { opened: run(ctx, 'opened.slice()'), sel: run(ctx, '_selectedPaths()') };
+  act('a', { type: 'click' }); act('c', { type: 'click' });
+  out.lastOffEnds = run(ctx, '_selectedPaths()');
+  act('b', { type: 'click' });
+  out.plainOpensWhenNothingSelected = { opened: run(ctx, 'opened.slice()'), sel: run(ctx, '_selectedPaths()') };
+  run(ctx, `opened.length = 0; var box = { target: { closest: (q) => q === '.fp-check' ? {} : null }, type: 'click' };`);
+  run(ctx, `_onRowActivate(box, ent('a'), () => opened.push('a'))`);
+  run(ctx, `_onRowActivate(box, ent('c'), () => opened.push('c'))`);
+  out.boxToggles = { opened: run(ctx, 'opened.slice()'), sel: run(ctx, '_selectedPaths()') };
+  run(ctx, `_onRowActivate(box, ent('a'), () => opened.push('a'))`);
+  out.boxUntoggles = run(ctx, '_selectedPaths()');
+  run(ctx, `_wsSelected = new Set(); _wsAnchor = null; opened.length = 0; opened.push('b');`);
   run(ctx, '_wsSelectMode = true');
   act('a', { type: 'click' });
   act('c', { type: 'click' });
@@ -169,11 +179,20 @@ def test_a_reload_keeps_what_still_exists_and_another_listing_starts_empty(r):
 def test_rows_select_with_modifiers_and_open_with_a_plain_click_or_enter(r):
     assert r["afterCtrlShift"] == ["a", "b", "c"]
     assert r["openedSoFar"] == []
-    assert r["plainOpens"] == ["b"]
-    assert r["plainClears"] == 0
+    assert r["plainOpensWhenNothingSelected"] == {"opened": ["b"], "sel": []}
     assert r["modeToggles"] == ["a", "c"]
     assert r["enterOpensInMode"] == ["b", "a"]
     assert r["suppressed"] == [[], False], "the click that ends a long press does not toggle"
+
+
+def test_a_plain_click_while_selecting_toggles_instead_of_dropping_the_selection(r):
+    assert r["plainWhileSelecting"] == {"opened": [], "sel": ["a", "c"]}
+    assert r["lastOffEnds"] == [], "unticking the last row ends selecting"
+
+
+def test_the_checkbox_toggles_and_never_opens(r):
+    assert r["boxToggles"] == {"opened": [], "sel": ["a", "c"]}
+    assert r["boxUntoggles"] == ["c"]
 
 
 def test_space_toggles_and_enter_opens(r):

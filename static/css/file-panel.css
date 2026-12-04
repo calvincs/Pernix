@@ -260,6 +260,16 @@ body.fp-resizing #main { pointer-events: none; }
     background: var(--bg);
 }
 .fp-tree.selecting .fp-check { display: inline-flex; }
+/* Desktop: the box shows on the row under the pointer, over the icon (so
+   the name does not shift), and a click on it starts a selection. */
+@media (hover: hover) and (pointer: fine) {
+    .fp-tree:not(.selecting) .fp-tree-item:hover > .fp-check {
+        display: inline-flex;
+        position: absolute;
+        left: var(--sp-2);
+        z-index: 2;
+    }
+}
 .fp-tree-item.selected .fp-check {
     background: var(--accent);
     border-color: var(--accent);
