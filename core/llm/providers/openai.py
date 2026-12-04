@@ -28,6 +28,7 @@ from __future__ import annotations
 import json
 import logging
 import os
+import re
 import time
 from typing import AsyncGenerator
 
@@ -81,6 +82,32 @@ _MIN_OUTPUT_TOKENS = 1_024
 # as an empty list for the life of the process.
 _MODELS_RETRY_S = 30.0
 
+# Effort levels from least to most thinking. A server that accepts only some of
+# them (Qwen4 on vLLM: off, low, high, xhigh) rejects the rest with HTTP 400 and
+# lists the ones it takes; the provider learns that list per model and sends the
+# nearest accepted level instead (ties go up: medium -> high).
+_EFFORT_LADDER = ("none", "minimal", "low", "medium", "high", "xhigh", "max")
+_EFFORT_ALIASES = {"off": "none"}
+_EFFORT_ERROR_RE = re.compile(r"reasoning_effort value: '([^']*)', expected one of \(([^)]*)\)")
+
+
+def nearest_effort(effort: str, allowed: tuple[str, ...]) -> str:
+    """`effort`, or the closest level in `allowed` (spelled as the server spells it)."""
+    if not effort or effort in allowed:
+        return effort
+    by_level = {_EFFORT_ALIASES.get(a, a): a for a in allowed}
+    if effort in by_level:
+        return by_level[effort]
+    if effort not in _EFFORT_LADDER:
+        return effort
+    want = _EFFORT_LADDER.index(effort)
+    ranked = sorted(
+        (abs(_EFFORT_LADDER.index(level) - want), -_EFFORT_LADDER.index(level), level)
+        for level in by_level
+        if level in _EFFORT_LADDER
+    )
+    return by_level[ranked[0][2]] if ranked else effort
+
 
 # Both cache-token dialects now live in providers/_shared so the OpenRouter
 # adapter reads the OpenAI shape too; kept as a module-level name because it
@@ -105,6 +132,8 @@ class OpenAIProvider:
         self._models_retry_at = 0.0
         # Models that rejected max_tokens and require max_completion_tokens.
         self._needs_max_completion_tokens: set[str] = set()
+        # model -> reasoning_effort values its server accepts, learned from a 400.
+        self._effort_allowed: dict[str, tuple[str, ...]] = {}
 
     def _get_client(self) -> httpx.AsyncClient:
         if self._client is None or self._client.is_closed:
@@ -175,6 +204,8 @@ class OpenAIProvider:
             # provenance key never leaves the process.
             messages = reasoning_mod.wire_messages(messages, model)
             effort = reasoning_mod.effort_for(model)
+            if model in self._effort_allowed:
+                effort = nearest_effort(effort, self._effort_allowed[model])
             # max_tokens is shared between reasoning and the answer, so the
             # caller's number is the answer budget and reasoning gets its own
             # headroom on top; the window then bounds the sum. The flat 16K
@@ -209,7 +240,11 @@ class OpenAIProvider:
         # Self-hosted Qwen with thinking off sometimes ends a finished answer
         # with a stray `</think>` where its stop token belongs, then writes the
         # answer again. Everything past that tag is noise, so end there.
-        if self_hosted:
+        # Only when thinking is explicitly off: a thinking model (Qwen4, or any
+        # model left at its default effort) writes `</think>` to close its
+        # reasoning, and the server applies stop strings to that text, so the
+        # stop ended every reply before its answer or tool call (2026-12-04).
+        if self_hosted and _EFFORT_ALIASES.get(effort, effort) == "none":
             payload["stop"] = ["</think>"]
         return payload
 
@@ -267,6 +302,23 @@ class OpenAIProvider:
     def _is_max_tokens_param_error(status: int, body: str) -> bool:
         return status == 400 and "max_tokens" in body and "max_completion_tokens" in body
 
+    def _learn_effort_values(self, model: str, status: int, body: str) -> bool:
+        """Remember the effort levels a 400 says the server takes; True to retry."""
+        if status != 400:
+            return False
+        m = _EFFORT_ERROR_RE.search(body)
+        if not m:
+            return False
+        allowed = tuple(v.strip().strip("'\"") for v in m.group(2).split(",") if v.strip())
+        if not allowed:
+            return False
+        self._effort_allowed[model] = allowed
+        logger.info(
+            "Model %s does not take reasoning_effort=%r; it takes %s, sending %r instead",
+            model, m.group(1), ", ".join(allowed), nearest_effort(m.group(1), allowed),
+        )
+        return True
+
     # ------------------------------------------------------------------
     # Chat (non-streaming)
     # ------------------------------------------------------------------
@@ -300,6 +352,17 @@ class OpenAIProvider:
             json=payload,
             headers=self._headers(),
         )
+        if not _retried and self._learn_effort_values(model, resp.status_code, resp.text):
+            return await self.chat(
+                messages,
+                tools=tools,
+                model=model,
+                max_tokens=max_tokens,
+                temperature=temperature,
+                _retried=True,
+                response_format=response_format,
+                tool_choice=tool_choice,
+            )
         if not _retried and self._is_max_tokens_param_error(resp.status_code, resp.text):
             logger.info("Model %s requires max_completion_tokens; retrying", model)
             self._needs_max_completion_tokens.add(model)
@@ -414,9 +477,11 @@ class OpenAIProvider:
             ) as resp:
                 if resp.status_code >= 400:
                     body = (await resp.aread()).decode("utf-8", errors="replace")
-                    if not _retried and self._is_max_tokens_param_error(resp.status_code, body):
-                        logger.info("Model %s requires max_completion_tokens; retrying stream", model)
-                        self._needs_max_completion_tokens.add(model)
+                    effort_retry = not _retried and self._learn_effort_values(model, resp.status_code, body)
+                    if effort_retry or (not _retried and self._is_max_tokens_param_error(resp.status_code, body)):
+                        if not effort_retry:
+                            logger.info("Model %s requires max_completion_tokens; retrying stream", model)
+                            self._needs_max_completion_tokens.add(model)
                         async for event in self.chat_stream(
                             messages,
                             tools=tools,
