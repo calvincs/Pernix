@@ -606,15 +606,32 @@ function _syncPanelModality(moveFocus = true) {
 // either editor — asks through this, and a confirmed discard clears the flag
 // so the beforeunload handler stops prompting for changes the user already
 // agreed to lose. (S1)
-function guardDirty() {
+//
+// Clean: returns true at once, so the caller carries on in the same tick.
+// Dirty: returns false, so the caller stops, and asks in the app's own
+// dialog (window.confirm is a bare system box in an installed iOS app). On
+// Discard the flag is cleared and `retry` runs: the caller passes itself, and
+// this time it finds nothing unsaved and goes straight through.
+let _discardAsk = null;
+function guardDirty(retry) {
     if (!_state.dirty) return true;
-    if (!confirm('Discard unsaved changes?')) return false;
-    _state.dirty = false;
-    return true;
+    if (_discardAsk) return false;          // already asking
+    _discardAsk = confirmDanger({
+        title: 'Discard unsaved changes?',
+        body: 'Your edits to this file have not been saved.',
+        verb: 'Discard',
+        cancelLabel: 'Keep editing',
+    }).then((ok) => {
+        _discardAsk = null;
+        if (!ok) return;
+        _state.dirty = false;
+        if (typeof retry === 'function') retry();
+    });
+    return false;
 }
 
 export function toggleFilePanel() {
-    if (_state.open && !guardDirty()) return;
+    if (_state.open && !guardDirty(toggleFilePanel)) return;
     _state.open = !_state.open;
     if (_state.open) {
         _panel.classList.add('open');
@@ -657,7 +674,7 @@ export function openFilePanel(opts = {}) {
         }
     }
     if (opts.file) {
-        if (!guardDirty()) return;
+        if (!guardDirty(() => openFilePanel(opts))) return;
         viewFile(opts.file, 'workspace');
     }
     loadTabData();
@@ -785,7 +802,7 @@ function _stripArrows(e, ids, index) {
 
 function _selectTab(key) {
     if (!key || key === _state.tab) return;
-    if (!guardDirty()) return;
+    if (!guardDirty(() => _selectTab(key))) return;
     if (_state.tab === 'jobs' && key !== 'jobs') clearElapsedTimers();
     _state.tab = key;
     _state.group = _groupOf(key).key;
@@ -1276,12 +1293,18 @@ function _buildColumnHeaders() {
         return span;
     }
 
+    // The header mirrors a row cell for cell, spacers included: the
+    // checkbox a row grows while selecting, and the touch-only ⋯ button at
+    // its end. Without them Size and Modified sat a button's width away from
+    // their numbers. file-panel.css shows and hides the spacers with the rows.
     return el('div', { class: 'fp-col-headers' }, [
+        el('span', { class: 'fp-col-h col-h-check', 'aria-hidden': 'true' }),
         el('span', { class: 'fp-col-h col-h-icon' }),
         makeCol('Name', 'name', 'col-h-name'),
         el('span', { class: 'fp-col-h col-h-count' }),
         makeCol('Size', 'size', 'col-h-meta'),
         makeCol('Modified', 'date', 'col-h-date'),
+        ...(isTouch() ? [el('span', { class: 'fp-col-h col-h-menu', 'aria-hidden': 'true' })] : []),
     ]);
 }
 
@@ -2209,7 +2232,7 @@ function renderViewer(container) {
             class: 'fp-btn danger', title: `Delete ${file.name}`, 'aria-label': `Delete ${file.name}`,
         }, [text('delete')]);
         delBtn.addEventListener('click', () => {
-            if (!guardDirty()) return;
+            if (!guardDirty(() => delBtn.click())) return;
             deleteEntry(file.path, 'file', _fileScope(file));
         });
         actions.appendChild(delBtn);
@@ -2368,7 +2391,7 @@ function renderEditor(container) {
         class: 'fp-toolbar-back', title: 'Back', 'aria-label': 'Back to the file, discarding unsaved changes',
     }, [icon('arrow-left')]);
     backBtn.addEventListener('click', () => {
-        if (!guardDirty()) return;
+        if (!guardDirty(() => backBtn.click())) return;
         disposeActiveEditor();
         _state.viewMode = 'viewer';
         _state.dirty = false;
@@ -2380,7 +2403,7 @@ function renderEditor(container) {
 
     const cancelBtn = el('button', { class: 'fp-btn' }, [text('cancel')]);
     cancelBtn.addEventListener('click', () => {
-        if (!guardDirty()) return;
+        if (!guardDirty(() => cancelBtn.click())) return;
         disposeActiveEditor();
         _state.viewMode = 'viewer';
         _state.dirty = false;
@@ -2941,7 +2964,7 @@ function renderSearchResults(listEl) {
  * it. Sent alongside base_mtime, which older servers still answer. (S05)
  */
 async function openMemoryFile(name, { edit = false } = {}) {
-    if (!guardDirty()) return;
+    if (!guardDirty(() => openMemoryFile(name, { edit }))) return;
     try {
         const data = await get(`/api/memory/files/${encodeURIComponent(name)}`);
         if (data.error) { notify('error', data.error); return; }
@@ -2972,7 +2995,7 @@ function renderMemoryEditor(container) {
         'aria-label': 'Back to the memory file, discarding unsaved changes',
     }, [icon('arrow-left')]);
     const leave = () => {
-        if (!guardDirty()) return;
+        if (!guardDirty(leave)) return;
         disposeActiveEditor();
         _state.viewMode = 'viewer';
         _state.dirty = false;
@@ -3594,7 +3617,7 @@ function renderSkillEditor(container) {
         class: 'fp-toolbar-back', title: 'Back', 'aria-label': 'Back to the skill, discarding unsaved changes',
     }, [icon('arrow-left')]);
     backBtn.addEventListener('click', () => {
-        if (!guardDirty()) return;
+        if (!guardDirty(() => backBtn.click())) return;
         disposeActiveEditor();
         _state.viewMode = 'viewer';
         _state.dirty = false;
@@ -3606,7 +3629,7 @@ function renderSkillEditor(container) {
 
     const cancelBtn = el('button', { class: 'fp-btn' }, [text('cancel')]);
     cancelBtn.addEventListener('click', () => {
-        if (!guardDirty()) return;
+        if (!guardDirty(() => cancelBtn.click())) return;
         disposeActiveEditor();
         _state.viewMode = 'viewer';
         _state.dirty = false;
@@ -3787,38 +3810,48 @@ async function deleteSkill(name) {
 function initResize(handle) {
     let startX = 0;
     let startWidth = 0;
+    let dragging = false;
 
-    handle.addEventListener('mousedown', (e) => {
-        // Drag-to-resize is a mouse affordance; touch.css hides the handle at
-        // every width, so nothing on a finger device should arm it.
-        if (isTouch()) return;
+    // Pointer events, so one listener serves a mouse, a finger and a pencil.
+    // The compact tier makes the panel full-screen: no edge to drag there.
+    // On a docked tablet the handle is a 24px strip with a grip (touch.css).
+    handle.addEventListener('pointerdown', (e) => {
+        if (isCompact() || (e.pointerType === 'mouse' && e.button !== 0)) return;
         e.preventDefault();
+        dragging = true;
         startX = e.clientX;
         startWidth = _panel.offsetWidth;
+        // Capture, so a finger that outruns the strip keeps reporting here.
+        try { handle.setPointerCapture(e.pointerId); } catch { /* pointer gone */ }
         handle.classList.add('dragging');
         document.body.classList.add('fp-resizing');
-
-        const onMove = (e) => {
-            const delta = startX - e.clientX;
-            const newWidth = Math.min(
-                Math.max(MIN_WIDTH, startWidth + delta),
-                window.innerWidth * 0.6
-            );
-            _panel.style.width = newWidth + 'px';
-            _state.width = newWidth;
-        };
-
-        const onUp = () => {
-            handle.classList.remove('dragging');
-            document.body.classList.remove('fp-resizing');
-            document.removeEventListener('mousemove', onMove);
-            document.removeEventListener('mouseup', onUp);
-            saveState();
-        };
-
-        document.addEventListener('mousemove', onMove);
-        document.addEventListener('mouseup', onUp);
     });
+    handle.addEventListener('pointermove', (e) => {
+        if (!dragging) return;
+        const delta = startX - e.clientX;
+        const newWidth = Math.round(Math.min(
+            Math.max(MIN_WIDTH, startWidth + delta),
+            window.innerWidth * 0.6
+        ));
+        _panel.style.width = newWidth + 'px';
+        _state.width = newWidth;
+    });
+    const endDrag = (e) => {
+        if (!dragging) return;
+        dragging = false;
+        try { if (handle.hasPointerCapture(e.pointerId)) handle.releasePointerCapture(e.pointerId); } catch { /* gone */ }
+        handle.classList.remove('dragging');
+        document.body.classList.remove('fp-resizing');
+        // The stylesheet's min/max may have held the panel short of the
+        // number asked for; store what is actually on screen.
+        _state.width = Math.round(_panel.offsetWidth) || _state.width;
+        saveState();
+    };
+    handle.addEventListener('pointerup', endDrag);
+    handle.addEventListener('pointercancel', endDrag);
+    // Safari before pointer-capture-aware touch-action: stop the page
+    // scrolling under a drag that started on the strip.
+    handle.addEventListener('touchmove', (e) => { if (dragging) e.preventDefault(); }, { passive: false });
 
     // Double-click resets to default
     handle.addEventListener('dblclick', () => {

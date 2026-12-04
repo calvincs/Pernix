@@ -349,10 +349,11 @@ function _initResizer() {
 
     let dragging = false;
     handle.addEventListener('pointerdown', (e) => {
-        // The handle is display:none on the other two tiers, so this only
-        // ever fires under a mouse. The guard is here for the reason
-        // file-panel.js has the same one: a stylesheet is not a contract.
-        if (isTouch() || isCompact() || e.button !== 0) return;
+        // The compact tier has a drawer, not an edge. A docked tablet gets
+        // the same drag with a finger: touch.css widens the strip to 24px
+        // and turns off the browser's own touch gestures on it.
+        if (isCompact() || (e.pointerType === 'mouse' && e.button !== 0)) return;
+        e.preventDefault();
         dragging = true;
         // Capture, so a pointer that outruns a 6px strip — which it will —
         // keeps sending its moves here instead of to whatever it flew over.
@@ -380,6 +381,7 @@ function _initResizer() {
     };
     handle.addEventListener('pointerup', endDrag);
     handle.addEventListener('pointercancel', endDrag);
+    handle.addEventListener('touchmove', (e) => { if (dragging) e.preventDefault(); }, { passive: false });
 
     // Double-click puts the width back to whatever the stylesheets say, which
     // is not one number: 270 on a desktop, 220 under the 1024px rule.

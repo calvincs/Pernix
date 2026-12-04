@@ -502,20 +502,33 @@ def run_vp(browser, name, w, h, opts):
     sbr = rect(pg, "#sidebar")
     scrim = pg.evaluate("() => !!document.querySelector('.mobile-scrim')")
     if LEVEL == "m2":
-        # The drag handle for --sidebar-w is a mouse affordance: a 6px strip
-        # is not something a finger can aim at, on a phone or on a docked
-        # 1180px tablet. touch.css and compact.css each hide it, for their
-        # own reason, so this has to fail on every touch viewport.
-        check(
-            name,
-            "m2: no sidebar resize handle on touch",
-            pg.evaluate(
-                "() => { const e=document.getElementById('sidebar-resizer');"
-                " return !e || getComputedStyle(e).display === 'none'; }"
-            ),
-            "",
-            "m2",
-        )
+        # On a phone the sidebar is a drawer: nothing to drag. On a docked
+        # tablet (900px and up) the edge is a 24px strip a finger can hold,
+        # with touch-action: none so Safari does not scroll mid-drag.
+        if compact:
+            check(
+                name,
+                "m2: no sidebar resize handle on a compact touch screen",
+                pg.evaluate(
+                    "() => { const e=document.getElementById('sidebar-resizer');"
+                    " return !e || getComputedStyle(e).display === 'none'; }"
+                ),
+                "",
+                "m2",
+            )
+        else:
+            grip = pg.evaluate(
+                "() => { const e=document.getElementById('sidebar-resizer'); if(!e) return null;"
+                " const c=getComputedStyle(e); return {d:c.display, w:Math.round(e.getBoundingClientRect().width),"
+                " ta:c.touchAction}; }"
+            )
+            check(
+                name,
+                "m2: docked tablet gets a finger-sized sidebar handle",
+                grip and grip["d"] != "none" and grip["w"] >= 24 and grip["ta"] == "none",
+                grip,
+                "m2",
+            )
     if compact:
         check(name, "compact: sidebar off-canvas when closed", sbr and sbr["r"] <= 0, sbr)
         check(

@@ -81,6 +81,19 @@ export function openPageViewer(src, { title = '' } = {}) {
             title: 'Open in a new tab', 'aria-label': 'Open in a new tab',
         }, [icon('external', { size: 14 }), el('span', {}, [text('New tab')])]));
     }
+    // iOS draws a framed PDF as a picture of its pages, and has been known
+    // to show only the first one with no way to scroll. On a touch device a
+    // PDF also gets Share: the share sheet opens it in Files or Books, all
+    // pages. The bytes start loading now so the tap can share at once.
+    if (_PDF_EXT.test(_pathOf(src)) && isTouch() && prefersShareSheet()) {
+        const saver = fileSaver(src, label);
+        saver.prime();
+        bar.appendChild(el('button', {
+            class: 'page-viewer-tab page-viewer-share', type: 'button',
+            title: 'Share or save the PDF', 'aria-label': `Share or save ${label}`,
+            onClick: () => saver.save(),
+        }, [icon('download', { size: 14 }), el('span', {}, [text('Share')])]));
+    }
     bar.appendChild(closeBtn);
 
     // A picture is shown as a picture, scaled to fit. An <img> runs no

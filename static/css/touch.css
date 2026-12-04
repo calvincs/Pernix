@@ -779,17 +779,54 @@ body[data-touch] .space-group-header .space-menu-btn {
 /* ------------------------------------------------------------------
    Explorer — control sizes, and the drag handle that cannot exist here
    ------------------------------------------------------------------ */
-/* A 4px col-resize strip is a mouse affordance at every width. Hidden on
-   touch rather than only on compact, and file-panel.js refuses to arm the
-   drag on touch for the same reason. */
+/* The two edge handles, sized for a finger. A 4-6px strip is a mouse
+   affordance; here each edge gets a 24px strip to grab and a visible grip
+   so there is something to aim at. Only the docked tablet layout has edges
+   to drag: compact.css hides both handles under 900px (drawer and full-screen
+   Explorer), and its rules load first but nothing here overrides `display`
+   at that width because these sit inside the min-width block.
+   touch-action: none hands the whole gesture to the pointer listeners, so
+   Safari does not scroll or swipe-back halfway through a drag. */
 .fp-resize-handle {
     display: none;
 }
-/* The sidebar's edge handle is the same affordance and goes the same way: a
-   6px strip is not something a finger can aim at, on a phone or on a docked
-   1180px tablet. sidebar.js refuses to arm that drag on touch too. */
-#sidebar-resizer {
-    display: none;
+@media (min-width: 900px) {
+    #sidebar-resizer {
+        width: 24px;
+        left: calc(var(--sidebar-w) - 12px);
+        touch-action: none;
+        -webkit-user-select: none;
+        user-select: none;
+    }
+    #sidebar-resizer::after,
+    .fp-resize-handle::after {
+        content: '';
+        position: absolute;
+        top: 50%;
+        left: 10px;
+        width: 4px;
+        height: 44px;
+        margin-top: -22px;
+        border-radius: 2px;
+        background: var(--line-faint);
+        transition: background var(--transition);
+    }
+    #sidebar-resizer.dragging::after,
+    .fp-resize-handle.dragging::after {
+        background: var(--accent);
+    }
+    /* The panel clips its overflow, so the strip sits just inside its left
+       edge rather than straddling it. */
+    .fp-resize-handle {
+        display: block;
+        width: 24px;
+        background: none;
+        touch-action: none;
+        -webkit-user-select: none;
+        user-select: none;
+    }
+    .fp-resize-handle:hover { background: none; }
+    .fp-resize-handle::after { left: 4px; }
 }
 .fp-tab-btn {
     min-height: 44px;
@@ -817,6 +854,7 @@ body[data-touch] .space-group-header .space-menu-btn {
     width: 22px;
     height: 22px;
 }
+.fp-col-h.col-h-check { width: 22px; }
 .fp-selbar-btn {
     min-height: 40px;
     min-width: 40px;
@@ -936,17 +974,35 @@ body[data-touch] .ce-fallback {
    from disappears. (This @media NARROWS the link gate, which is the only
    kind of @media allowed in this file — see the header.)
 
-   file-panel.js writes the stored desktop width inline, and an inline
+   file-panel.js writes the width the user dragged to inline, and an inline
    `width` beats a stylesheet one; min/max-width beat both, so those are
-   the limits that actually hold. The cap is whichever is tighter: the
-   clamp, or whatever leaves #messages 400px to live in.
+   the limits that actually hold. The edge handle can make the panel as
+   wide as the user likes, short of leaving #messages under 400px.
    ------------------------------------------------------------------ */
+/* ------------------------------------------------------------------
+   Docked tablet — clear the status bar
+   ------------------------------------------------------------------
+   An installed app uses black-translucent with viewport-fit=cover, so the
+   page starts at the very top of the glass and the clock, Wi-Fi and battery
+   sit over it. On a phone everything at the top is the status bar row (which
+   pads itself) or a full-height drawer/overlay (compact.css pads those). On
+   an iPad three columns start at y=0 side by side, and the sidebar and
+   Explorer headers had no inset: their top row sat under the system bar.
+   --safe-top is 0 in a browser tab, so this changes nothing there. */
+@media (min-width: 900px) {
+    #sidebar header {
+        padding-top: calc(var(--sp-4) + var(--safe-top));
+    }
+    #file-panel .fp-header {
+        padding-top: calc(var(--sp-3) + var(--safe-top));
+    }
+}
+
 @media (min-width: 900px) {
     #file-panel.open {
         width: clamp(360px, 42%, 560px);
-        min-width: 360px;
-        max-width: min(clamp(360px, 42%, 560px),
-                       max(360px, calc(100% - var(--sidebar-w) - 400px)));
+        min-width: 300px;
+        max-width: max(300px, calc(100% - var(--sidebar-w) - 400px));
     }
 }
 
@@ -1686,4 +1742,26 @@ body[data-touch] .ce-fallback {
     -webkit-box-orient: vertical;
     overflow: hidden;
     word-break: break-all;
+}
+
+/* ------------------------------------------------------------------
+   Small targets left over from the 2026-12-03 audit (L5)
+   ------------------------------------------------------------------
+   Both keep their painted size, which suits the text beside them, and grow
+   an invisible hit area to 44px: the pseudo-element is part of the element,
+   so a tap on it is a tap on the control. */
+.section-help::after {
+    inset: -15px;
+}
+.incognito-chip {
+    position: relative;
+}
+.incognito-chip::after {
+    content: '';
+    position: absolute;
+    left: 0;
+    right: 0;
+    top: 50%;
+    height: 44px;
+    margin-top: -22px;
 }

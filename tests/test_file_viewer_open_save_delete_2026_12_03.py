@@ -44,6 +44,7 @@ function mk(tag) {
   const e = D.element(tag);
   e.listeners = {};
   e.addEventListener = (t, f) => { e.listeners[t] = f; };
+  e.click = () => { if (e.listeners.click) e.listeners.click(); };
   return e;
 }
 function el(tag, attrs = {}, children = []) {
@@ -430,13 +431,13 @@ async function toolbar(file, { dirty = false, discard = true, scope = null } = {
       isMarkdown: () => false,
       getLang: () => 'text',
       _state: { currentFile: file, dirty },
-      confirm: () => { log.asked++; return discard; },
+      confirmDanger: async (o) => { log.asked++; log.title = o.title; return discard; },
       deleteEntry: (...a) => { log.deletes.push(a); },
       openPageViewer: (src, o) => { log.viewers.push([src, o.title]); },
       fileSaver: (url, name) => ({ prime: () => log.primes.push(url), save: () => log.saves.push([url, name]) }),
       window: { open: () => { log.windowOpen++; } },
     });
-    run(ctx, 'var _scopeSid = null; var _saver = null;\n' + CODE + '\n' + fns(['guardDirty'], FP));
+    run(ctx, 'var _scopeSid = null; var _saver = null; var _discardAsk = null;\n' + CODE + '\n' + fns(['guardDirty'], FP));
     for (const n of stubbed) run(ctx, `var ${n} = function ${n}_autoStub() {};`);
     ctx._scopeSid = scope;
     return { ctx, log };
@@ -510,6 +511,8 @@ def test_a_memory_file_gets_no_delete(tb):
 def test_unsaved_edits_are_asked_about_first(tb):
     assert tb["dirtyKeep"]["asked"] == 1 and tb["dirtyKeep"]["deletes"] == []
     assert tb["dirtyDiscard"]["asked"] == 1 and tb["dirtyDiscard"]["deletes"] == [["a.txt", "file", None]]
+    # Asked in the app's own dialog, never the browser's bare confirm() box.
+    assert tb["dirtyKeep"]["title"] == "Discard unsaved changes?"
 
 
 # ── lightbox.js ────────────────────────────────────────────────────────────

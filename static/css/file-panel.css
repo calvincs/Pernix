@@ -921,6 +921,12 @@ body.fp-resizing #main { pointer-events: none; }
 .fp-col-h.col-h-count { width: 56px; text-align: right; }
 .fp-col-h.col-h-meta  { width: 44px; text-align: right; padding-left: var(--sp-2); }
 .fp-col-h.col-h-date  { width: 72px; text-align: right; }
+/* Spacers that track the rows below: the checkbox column appears with the
+   rows' checkboxes, and the ⋯ column (touch only) steps aside with theirs. */
+.fp-col-h.col-h-check { display: none; width: 14px; }
+.fp-col-headers:has(+ .fp-tree.selecting) .fp-col-h.col-h-check { display: inline-block; }
+.fp-col-h.col-h-menu  { width: 44px; margin-left: var(--sp-1); }
+.fp-col-headers:has(+ .fp-tree.select-mode) .fp-col-h.col-h-menu { display: none; }
 
 .fp-memory-list {
     flex: 1;
