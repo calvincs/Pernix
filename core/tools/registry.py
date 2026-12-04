@@ -577,6 +577,12 @@ class ToolRegistry:
 
         _ws_token = _paths.WORKSPACE_OVERRIDE.set((context or {}).get("workspace_override"))
         _wh_token = _paths.WORKSPACE_HOME.set((context or {}).get("workspace_home"))
+        # Same scoping for the incognito mark: pool threads do not inherit the
+        # turn's context, and the sinks (memory store, notices, ledgers) read
+        # this to refuse a long-term write.
+        from core import incognito as _incognito
+
+        _inc_token = _incognito.push((context or {}).get("incognito_root"))
         try:
             result = tool.function(**arguments)
             # Tools can return (str, dict) to include structured metadata
@@ -604,6 +610,7 @@ class ToolRegistry:
             # session's tool call on that thread.
             _paths.WORKSPACE_OVERRIDE.reset(_ws_token)
             _paths.WORKSPACE_HOME.reset(_wh_token)
+            _incognito.pop(_inc_token)
 
     # --- Health report ---
 

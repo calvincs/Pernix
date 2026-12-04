@@ -115,7 +115,15 @@
                          heading at all. -->
                     <h1 class="brand-word">Pernix</h1>
                 </a>
-                <button id="new-session-btn">+ new</button>
+                <!-- The incognito icon is icons.js's `incognito`, inline for
+                     the same reason as the status-bar icons: it is on screen
+                     before any module runs. -->
+                <span class="sidebar-new">
+                    <button id="new-incognito-btn" type="button"
+                            title="New incognito session — nothing is kept after you delete it"
+                            aria-label="New incognito session — nothing is kept after you delete it"><svg class="pxi pxi-incognito" viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false"><path d="M3 3l18 18"/><path d="M10.6 5.1A9.7 9.7 0 0 1 12 5c6 0 9.5 7 9.5 7a16.6 16.6 0 0 1-2.4 3.3"/><path d="M6.6 6.6C4 8.3 2.5 12 2.5 12S6 19 12 19c1.9 0 3.6-.6 5-1.5"/><path d="M9.9 9.9a3 3 0 0 0 4.2 4.2"/></svg></button>
+                    <button id="new-session-btn">+ new</button>
+                </span>
             </header>
             <div id="session-list"></div>
         </nav>

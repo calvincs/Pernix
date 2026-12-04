@@ -24,7 +24,7 @@ import shutil
 import tempfile
 from pathlib import Path
 
-from fastapi import APIRouter, File, HTTPException, UploadFile
+from fastapi import APIRouter, File, Form, HTTPException, UploadFile
 
 from config import settings
 
@@ -175,8 +175,12 @@ async def _transcribe_remote(audio_path: Path, content_type: str) -> str:
 
 
 @router.post("/api/voice/transcribe")
-async def transcribe(file: UploadFile = File(...)):
-    """Transcribe a dictation clip using the configured server-side engine."""
+async def transcribe(file: UploadFile = File(...), session_id: str = Form("")):
+    """Transcribe a dictation clip using the configured server-side engine.
+
+    ``session_id`` is optional and used for one thing: when the clip is
+    dictated into an incognito session and the engine is a remote service,
+    that session shows a notice that audio left this machine."""
     mode = settings.voice_mode
     if mode not in ("local_whisper", "remote_whisper"):
         raise HTTPException(400, detail=f"voice_mode is {mode!r} — transcription only applies to whisper modes")
@@ -208,6 +212,13 @@ async def transcribe(file: UploadFile = File(...)):
         src.write_bytes(payload)
 
         if mode == "remote_whisper":
+            if isinstance(session_id, str) and session_id:
+                try:
+                    from core import egress
+
+                    await asyncio.to_thread(egress.report, session_id, "voice", settings.voice_remote_url)
+                except Exception as e:
+                    logger.debug("voice egress notice failed: %s", type(e).__name__)
             text = await _transcribe_remote(src, file.content_type or "")
             return {"text": text, "engine": "remote_whisper"}
 

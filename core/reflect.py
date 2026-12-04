@@ -68,7 +68,7 @@ Output a JSON object — emit fields in THIS order so the verdict is committed b
   - clarification_loop: true if the user had to rephrase, repeat themselves, or correct the agent's understanding of what they wanted.
   - first_response_sufficient: true if the first substantive response would have satisfied the request without further prodding from the user.
   - friction: what degraded the experience, as reusable labels — e.g. "misread_intent", "over_delivered", "under_delivered", "tone_mismatch", "slow_progress", "tool_noise", "excessive_questions", "ignored_constraint". Empty array when the interaction was smooth. Coin a new label when none fits.
-  - user_observations: max 3 durable facts about the user this turn actually revealed — a stated preference, an expertise signal, a communication-style pattern, a correction they made. Each must be self-contained (readable without the transcript). Empty array when the turn revealed nothing new about them.
+  - user_observations: max 3 durable facts about the user as a person that they revealed in conversation this turn — a stated preference, an expertise signal, a communication-style pattern, a correction they made. Each must be self-contained and name the user as its subject. Not a user fact: the content of task instructions, job or cron prompts, charters or specs the user wrote for the agent; the state of a system, key, quota, job, file or tool; anything about the task's subject. Empty array when the turn revealed nothing new about them.
   - note: why the interaction went well or poorly FOR THE USER and what would have made it better. This is about the interaction, not task completion — do not restate the verdict or diagnostic.
   Ground every field in transcript evidence: the user's actual words and reactions, not your judgment of the work's quality.
 
@@ -107,6 +107,141 @@ EVIDENCE QUALITY (outcome vs. execution):
 - A deliverable whose only evidence is "tool exited 0 with no readable output" should be "unknown" with low confidence — not "met".
 - FORMAT CONSTRAINTS: When the user or an active skill specifies output format rules (e.g., "no markdown", "plain text only", "no bold"), these constraints apply to the *deliverable artifact content* — the file written, the post produced, the data returned. They do NOT apply to the agent's own status updates, headers, or explanatory text in its final chat response, unless the user's request explicitly says so (e.g., "don't use markdown in your reply"). If a file on disk satisfies the format constraint but the agent's response summary uses headers or bold, that is NOT a violation. When evaluating a format constraint, check WORKSPACE FILES for the deliverable path and treat its content as the ground truth, not the agent's prose wrapper.
 - Output valid JSON only. No markdown fences, no explanation outside the JSON. /no_think"""
+
+
+# Debrief mode (settings.reflect_llm_retry off — the default since the
+# 2026-11-05 review). Reflect stops judging and starts recording: what a future
+# turn should know. Tested against eight real turns beside REFLECT_PROMPT: the
+# grade prompt extracted nothing on passed turns (what_worked/what_failed are
+# retry-only fields), while this one surfaced concrete, evidenced lessons
+# memory did not hold (http_get rejects a JSON media type; a public API ignores
+# one of its documented filters; the grep tool ignores \\d).
+DEBRIEF_PROMPT = """You are the Debrief step of an agent harness. A turn has finished. You do NOT grade it and nothing you say re-runs it. Your job is to record what is worth knowing NEXT time — so a future turn on a similar task goes better.
+
+You get: the user's request, the turn's transcript (tool calls with their results, the agent's messages, its final reply), a tool execution summary, and sometimes the user's next message and lessons already on file.
+
+Output ONE JSON object with exactly these keys:
+- outcome: "done" | "partial" | "failed" | "blocked" | "unclear" — what the transcript shows happened to the user's request. An observation, not a verdict.
+- summary: one sentence: what was asked and what the user actually got.
+- failure_cause: "none" | "scout" | "agent" | "skill" | "task" | "env" (use "none" when outcome is done).
+- confidence: 0.0-1.0 for outcome.
+- lessons: 0-3 items, each {"kind": "tool" | "process" | "environment" | "domain", "lesson": "...", "evidence": "..."}.
+    A lesson is a reusable, specific instruction for a FUTURE turn: which tool or argument works for which kind of source, a failure mode and its fix, a constraint of this environment, a step that saved or wasted time. Write it so it stands alone without this transcript ("http_get truncates docs.vllm.ai pages at 100KB; use browse_web for them").
+    evidence: the tool call / result / quote from THIS transcript that shows it. No evidence → no lesson.
+    Record a lesson ONLY when this turn hit friction a future turn can avoid (an error, a refusal, a fallback, a retry, a workaround, a wrong first attempt) or uncovered a non-obvious fact about a tool, a source or this environment.
+    NOT a lesson: that something worked as expected ("http_get fetched the page fine"); restating the task; praise; generic advice ("verify claims", "be thorough", "follow the format"); advice about how the harness grades or presents results; anything already listed under LESSONS ON FILE (unless this turn contradicts it — then say so).
+    A lesson must hold in general, not only in this transcript. If the transcript shows it both ways, write nothing.
+    An empty list is the normal answer for a routine turn.
+- user_observations: 0-2 durable, self-contained facts about the USER as a person, revealed in conversation this turn (a preference, a correction, expertise), each naming the user as its subject. Not a user fact: the content of task instructions, job or cron prompts, charters or specs the user wrote for the agent; the state of a system, key, quota, job, file or tool; anything about the task's subject. Never infer from task success. Empty for most turns.
+- what_worked: one short phrase, or "".
+- what_failed: one short phrase, or "".
+- unverified_claims: claims in the final reply that NO tool result in the transcript supports (ids, numbers, names, API names). Empty when every claim is grounded. Quote them exactly.
+
+Ground everything in the transcript. Do not speculate about what you cannot see; a truncated tool result continued past what you see."""
+
+# A debrief outcome is an observation. It still maps onto the verdict column
+# so post-mortem counters keep one vocabulary — nothing acts on it.
+_OUTCOME_VERDICT = {"done": "pass", "partial": "retry", "failed": "retry", "blocked": "escalate", "unclear": "pass"}
+_LESSON_KINDS = ("tool", "process", "environment", "domain")
+# A lesson's evidence must show friction: an error, refusal, cap, wrong or
+# empty result, a fallback. Matched on the evidence quote, not the lesson.
+_FRICTION_RE = re.compile(
+    r"(error|denied|refus|reject|fail|not (?:found|allowed|permitted|installed|text|within)|no matches|cannot|can't|"
+    r"unable|truncat|cap(?:ped)?\b|source_complete=false|exit(?: code)? ?[1-9]|\b[45]\d\d\b|nameerror|exception|"
+    r"traceback|blocked|forbidden|timed? ?out|timeout|method not allowed|returns? (?:none|nothing|unrelated|empty)|"
+    r"none\b|missing|wrong|invalid|mismatch|degenerate|contradict|instead|fallback|retry|workaround|ignores?|"
+    r"false\b|bad\b)",
+    re.IGNORECASE,
+)
+
+
+def _debrief_to_data(d: dict) -> dict:
+    """Map a debrief object onto the grade-shaped dict _result_from_data reads."""
+    outcome = str(d.get("outcome") or "unclear").lower()
+    if outcome not in _OUTCOME_VERDICT:
+        outcome = "unclear"
+    obs = [str(o) for o in (d.get("user_observations") or []) if isinstance(o, str)][:2]
+    return {
+        "verdict": _OUTCOME_VERDICT[outcome],
+        "reasoning": str(d.get("summary") or ""),
+        "failure_cause": str(d.get("failure_cause") or ("none" if outcome == "done" else "agent")),
+        "confidence": d.get("confidence", 0.5),
+        "what_worked": str(d.get("what_worked") or ""),
+        "what_failed": str(d.get("what_failed") or ""),
+        "experience": {"user_observations": obs} if obs else {},
+        "_outcome": outcome,
+        "_lessons": d.get("lessons") or [],
+        "_unverified_claims": d.get("unverified_claims") or [],
+    }
+
+
+def _clean_lessons(raw) -> list[dict]:
+    """Keep well-formed, evidenced lessons, capped at settings.reflect_max_lessons."""
+    out: list[dict] = []
+    for item in raw if isinstance(raw, list) else []:
+        if not isinstance(item, dict):
+            continue
+        lesson = " ".join(str(item.get("lesson") or "").split())
+        evidence = " ".join(str(item.get("evidence") or "").split())
+        kind = str(item.get("kind") or "process").lower()
+        if len(lesson) < 40 or not evidence:
+            continue  # too thin to stand alone, or unevidenced
+        if not _FRICTION_RE.search(evidence):
+            # "X worked as expected" is not a lesson. On 13 real turns this
+            # dropped exactly the weak ones ("http_get fetches sqlite.org
+            # pages cleanly", "await can already report done") and kept the
+            # 20 that quote an error, refusal, cap or wrong result.
+            continue
+        out.append(
+            {"kind": kind if kind in _LESSON_KINDS else "process", "lesson": lesson[:600], "evidence": evidence[:300]}
+        )
+    return out[: max(0, int(settings.reflect_max_lessons))]
+
+
+async def _save_debrief_lessons(session_id: str, lessons: list[dict]) -> int:
+    """Write debrief lessons to memory as entry_type="lesson" — the type
+    search_lessons and scout recall read. add_entry's duplicate gate absorbs
+    a lesson already on file. Never raises. Returns entries written."""
+    if not lessons or not settings.memory_recall:
+        return 0
+    try:
+        session = db.get_session(session_id) or {}
+        if session.get("session_type") == "canary":
+            return 0  # canaries never write memory (same rule as distill)
+        if session.get("incognito_root"):
+            return 0  # an incognito session teaches nothing that outlives it
+        from core.memory.store import get_memory_store
+
+        store = get_memory_store()
+        if not store:
+            return 0
+        written = 0
+        for item in lessons:
+            # Duplicate test on the lesson alone: the evidence quote differs
+            # every session and would let a repeat lesson through the gate.
+            dup = await asyncio.to_thread(store.find_duplicate, item["lesson"])
+            if dup is not None:
+                logger.info("Debrief lesson already on file (%s@%s) — skipped", dup.entry.file_name, dup.entry.epoch)
+                continue
+            res = await asyncio.to_thread(
+                store.add_entry,
+                content=f"{item['lesson']} (evidence: {item['evidence']})",
+                # The store snaps "pernix.lessons_<kind>" onto pernix.lessons
+                # or pernix.environment by name similarity anyway; the kind
+                # lives in the tags.
+                file_name="pernix.lessons",
+                entry_type="lesson",
+                tags=f"lesson,debrief,{item['kind']},{time.strftime('%Y-%m-%d')}",
+                weight="normal",
+                source="reflect",
+                skip_dedup=True,
+            )
+            if isinstance(res, str) and not res.startswith("Error") and "already contains" not in res:
+                written += 1
+        return written
+    except Exception as e:
+        logger.debug("Debrief lesson save failed for %s: %s", session_id, e)
+        return 0
 
 
 @dataclass
@@ -215,6 +350,10 @@ class ReflectResult:
     # case dce9a6de7f81: a 5-row id→policy table with every cell real and
     # every pairing invented passed at 0.95 because nothing checked pairings.
     grounding: dict = field(default_factory=dict)
+
+    # Debrief mode only: the observed outcome and the lessons extracted.
+    outcome: str = ""
+    lessons: list = field(default_factory=list)
 
 
 # Tools whose successful execution has one-shot, externally visible effects —
@@ -847,6 +986,10 @@ def _newest_workspace_files(root, limit: int = 20, budget: int = WORKSPACE_SCAN_
             with os.scandir(path) as entries:
                 for entry in entries:
                     if entry.name.startswith("."):
+                        continue
+                    # The scratch folder holds throwaway files; listing them
+                    # would push the real deliverables off a 20-entry list.
+                    if entry.name == "tmp" and path == str(root):
                         continue
                     seen += 1
                     if seen > budget:
@@ -1868,7 +2011,20 @@ def _write_post_mortem(
     value, "user", is written later by core/feedback.py when a thumb lands on
     the turn. next_msg_correction is the deterministic reading of that reply,
     recorded whatever the grader concluded.
+
+    Not written for an incognito session. The row holds a digest of the
+    transcript, and scout, synthesis and dream all read these rows; with no
+    row, none of them ever reaches the session. The in-turn check still ran
+    and still decided the retry.
     """
+    try:
+        from core import incognito
+
+        if incognito.is_active() or incognito.is_incognito(session_id):
+            return
+    except Exception as e:
+        logger.warning("Post-mortem skipped, incognito state unknown: %s", type(e).__name__)
+        return
     try:
         payload = {
             "verdict": result.verdict,
@@ -2046,27 +2202,32 @@ async def _save_user_observations(session_id: str, result: ReflectResult) -> Non
     if not observations or not (settings.reflect_experience and settings.memory_recall):
         return
     try:
-        # Canary sessions never write memory (plan §5) — same rule as distill.
+        # Only interactive sessions describe the user. In worker, cron, canary,
+        # RLM and snooze sessions the "user" turn is a job's instructions or a
+        # parent agent, and reflect filed those instructions as facts about the
+        # person (2026-11-06: ~20% of profile entries).
         session = db.get_session(session_id) or {}
-        if session.get("session_type") == "canary":
+        from core.memory.profile import PROFILE_SESSION_TYPES
+
+        if (session.get("session_type") or "normal") not in PROFILE_SESSION_TYPES:
             return
+        if session.get("incognito_root"):
+            return  # what the user says in an incognito session is not kept
         from core.memory.store import get_memory_store
 
         store = get_memory_store()
         if not store:
             return
+        from core.memory.profile import save_fact
+
         for content in observations:
-            if len(content) < 20:
-                continue  # too short for the dedup gate to score reliably
-            await asyncio.to_thread(
-                store.add_entry,
-                content=content,
-                file_name="user.profile",
-                entry_type="profile",
-                tags=f"user,profile,reflect,{time.strftime('%Y-%m-%d')}",
-                weight="normal",
-                source="reflect",
+            # One gate for every automatic profile fact: correction replaces,
+            # same-meaning skips, daily cap (core/memory/profile.py).
+            res = await asyncio.to_thread(
+                save_fact, store, content, source="reflect", tags=f"user,profile,reflect,{time.strftime('%Y-%m-%d')}"
             )
+            if res.startswith("Skipped"):
+                logger.debug("Reflect user observation not saved: %s", res)
     except Exception as e:
         logger.debug("Reflect user-observation save failed for %s: %s", session_id, e)
 
@@ -2184,6 +2345,14 @@ async def reflect_on_session(
     INNER_REPROMPT_LIMIT = 2
     raw = ""
     last_parse_err: Exception | None = None
+    # Debrief mode: record, don't judge (settings.reflect_llm_retry off).
+    debrief = not settings.reflect_llm_retry
+    system_prompt = DEBRIEF_PROMPT if debrief else REFLECT_PROMPT
+    required_keys = (
+        "outcome, summary, lessons" if debrief else "verdict, reasoning, failure_cause, confidence, deliverables"
+    )
+    response_format = {"type": "json_object"} if settings.reflect_json_mode else None
+    unverified_claims: list = []
 
     try:
         from core.llm.client import get_llm_client
@@ -2192,7 +2361,7 @@ async def reflect_on_session(
 
         for inner_attempt in range(INNER_REPROMPT_LIMIT + 1):
             messages = [
-                {"role": "system", "content": REFLECT_PROMPT},
+                {"role": "system", "content": system_prompt},
                 {"role": "user", "content": evidence},
             ]
             if inner_attempt > 0:
@@ -2206,8 +2375,7 @@ async def reflect_on_session(
                             "Your previous response could not be parsed as JSON. "
                             "Respond with ONE valid JSON object that matches the schema "
                             "exactly. No markdown fences, no <think> tags, no prose "
-                            "outside the JSON. Required keys: verdict, reasoning, "
-                            "failure_cause, confidence, deliverables. /no_think"
+                            f"outside the JSON. Required keys: {required_keys}. /no_think"
                         ),
                     }
                 )
@@ -2235,10 +2403,11 @@ async def reflect_on_session(
                 client,
                 messages=messages,
                 model=model,
-                max_tokens=8192,
+                max_tokens=4096 if debrief else 8192,
                 session_id=session_id,
                 session_created_at=_created_at,
                 session_priority=_priority,
+                response_format=response_format,
             )
 
             latency_ms = int((time.monotonic() - start) * 1000)
@@ -2269,7 +2438,16 @@ async def reflect_on_session(
                     # Out of inner retries — fall through to soft-pass below.
                     raise
 
+            debrief_lessons: list = []
+            outcome = ""
+            if debrief and isinstance(data, dict):
+                data = _debrief_to_data(data)
+                debrief_lessons = _clean_lessons(data.pop("_lessons", []))
+                outcome = data.pop("_outcome", "")
+                unverified_claims = [str(c)[:200] for c in (data.pop("_unverified_claims", []) or [])][:8]
             result = _result_from_data(data, model, latency_ms)
+            result.outcome = outcome
+            result.lessons = debrief_lessons
 
             # Contentless-pass guard (ARC-3 sweep): a "pass" with zero
             # analysis on a turn with real tool work is a lazy grade, not a
@@ -2422,6 +2600,12 @@ async def reflect_on_session(
             extra_payload = extra_payload or {}
             if gate_results:
                 extra_payload["gates"] = [g.to_payload() for g in gate_results]
+            if debrief:
+                extra_payload["debrief"] = {
+                    "outcome": result.outcome,
+                    "lessons": result.lessons,
+                    "unverified_claims": unverified_claims,
+                }
             await asyncio.to_thread(
                 _write_post_mortem,
                 session_id,
@@ -2437,6 +2621,9 @@ async def reflect_on_session(
                 next_msg_correction=correction,
             )
             await _save_user_observations(session_id, result)
+            if debrief and result.lessons:
+                n = await _save_debrief_lessons(session_id, result.lessons)
+                logger.info("Debrief for %s: %d lesson(s) extracted, %d new", session_id, len(result.lessons), n)
             return result
 
         # Loop fell through without returning — defensive only; should be unreachable.

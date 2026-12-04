@@ -369,6 +369,12 @@ def _map_termination_to_v2_reason(tr: str | None) -> tuple[str, sv2.TerminationR
 _WORKER_RESUME_PREFIX = "[Watched workers have completed"
 
 
+def _is_worker_resume(entry) -> bool:
+    """True for a queued synthetic worker-resume message (never persisted)."""
+    e = PendingMessage.coerce(entry)
+    return e.msg_id is None and str(e.message or "").startswith(_WORKER_RESUME_PREFIX)
+
+
 def _apply_space_fields(session: AgentSession, space_id: str | None) -> None:
     """Set space_id + workspace_home on a session object (create AND
     rehydrate must both run this, or a restart strips space behavior).
@@ -387,6 +393,27 @@ def _apply_space_fields(session: AgentSession, space_id: str | None) -> None:
             session.workspace_home = str(home)
     except Exception as e:
         logger.warning("workspace_home setup failed for space %s: %s", space_id, e)
+
+
+def _apply_incognito_fields(session: AgentSession, incognito_root: str | None) -> None:
+    """Set incognito_root and the folder override on a session object. Create
+    AND rehydrate both run this: the override is not stored, and a session
+    that came back without it would write into the shared workspace.
+
+    A failure here is raised, not logged. An incognito session that cannot
+    get its folder must not run at all.
+    """
+    if not incognito_root:
+        return
+    from core import incognito as _incognito
+
+    session.incognito_root = incognito_root
+    _incognito.remember_id(session.session_id)
+    _incognito.remember_id(incognito_root)
+    session.workspace_override = str(_incognito.ensure_dirs(incognito_root))
+    # A space is a shared folder, kernel and memory route. Incognito sessions
+    # are never in one; the create API refuses the pair.
+    session.workspace_home = None
 
 
 def _durable_termination(session_id: str) -> str | None:
@@ -808,6 +835,7 @@ class SessionManager:
             parent_session_id=db_session.get("parent_session_id"),
         )
         _apply_space_fields(session, db_session.get("space_id"))
+        _apply_incognito_fields(session, db_session.get("incognito_root"))
 
         # Restore the persisted state (migration v16+). A row written before
         # v16, or one carrying a value this build no longer knows, hydrates at
@@ -849,6 +877,7 @@ class SessionManager:
         # default model with the full tool surface — the kind's confinement
         # evaporated exactly when nobody was watching.
         session.model_override = db_session.get("model_override") or None
+        session.reasoning_effort = db_session.get("reasoning_effort") or None
         if session.session_type == "worker":
             _kind_name = db_session.get("worker_kind")
             if _kind_name:
@@ -1265,25 +1294,46 @@ class SessionManager:
         session_type: str = "normal",
         parent_session_id: str | None = None,
         space_id: str | None = None,
+        incognito: bool = False,
     ) -> str:
-        """Create a new session in both DB and memory."""
+        """Create a new session in both DB and memory.
+
+        A session made under an incognito parent is incognito too; the DB
+        layer reads the mark from the parent row. An incognito session never
+        joins a space.
+        """
+        if incognito and space_id:
+            raise ValueError("An incognito session cannot be in a space")
+        if parent_session_id and space_id and db.incognito_root_of(parent_session_id):
+            space_id = None
         sid = db.create_session(
             title=title,
             system_prompt=system_prompt,
             session_type=session_type,
             parent_session_id=parent_session_id,
             space_id=space_id,
+            incognito=incognito,
         )
+        incognito_root = db.incognito_root_of(sid) if (incognito or parent_session_id) else None
         session = AgentSession(
             session_id=sid,
             session_type=session_type,
             parent_session_id=parent_session_id,
         )
         _apply_space_fields(session, space_id)
+        try:
+            _apply_incognito_fields(session, incognito_root)
+        except Exception:
+            db.delete_session(sid)
+            raise
         self._sessions[sid] = session
-        logger.info("Created session %s (type=%s)", sid, session_type)
         from core.snooze import SNOOZE_TRANSPARENT_TYPES, get_snooze
 
+        if incognito_root:
+            # No id in the log, and snooze does not hear about it.
+            logger.info("Created an incognito session (type=%s)", session_type)
+            return sid
+        logger.info("Created session %s (type=%s)", sid, session_type)
         if session_type not in SNOOZE_TRANSPARENT_TYPES:
             get_snooze().notify_activity()
         return sid
@@ -1733,7 +1783,21 @@ class SessionManager:
         kernel state, DB row — for each id in order."""
         from pathlib import Path as _P
 
+        from core import incognito as _incognito
         from core.llm.client import get_llm_client as _get_client
+
+        # An incognito root: the whole family goes, loaded or not, and the
+        # rows and folder are removed by incognito.purge after the live
+        # programs below have been stopped. A delete that cannot tell whether
+        # the session is incognito stops here: the ordinary path would leave
+        # the folder and most of the rows behind.
+
+        incognito_roots = [sid for sid in ids if db.incognito_root_of(sid) == sid]
+        private: set[str] = set()
+        for root_id in incognito_roots:
+            db.mark_purging(root_id)
+            private.update(db.incognito_family(root_id))
+        ids = list(dict.fromkeys([*ids, *sorted(private)]))
 
         for session_id in ids:
             worker_summary = _P(settings.workspace_dir) / f".worker_{session_id[:12]}_summary.md"
@@ -1741,18 +1805,46 @@ class SessionManager:
             # Same scheduler cleanup remove() does. Without it the per-provider
             # wall-clock budget maps keep an entry for a session that no longer
             # exists, for the life of the process.
-            _get_client().purge_session(session_id)
+            try:
+                _get_client().purge_session(session_id)
+            except Exception as e:
+                # Bookkeeping only. It must not stop a delete halfway, least
+                # of all the delete of an incognito session.
+                logger.warning("LLM budget cleanup failed during delete: %s", type(e).__name__)
             self._purge_rlm_artifacts(session_id)
             # Session deletion purges kernel state entirely — no snapshot; there
             # is no session left to revive into (plan 2b).
             try:
                 from core.kernel import get_kernel_registry
 
-                get_kernel_registry().shutdown_session_detached(session_id, snapshot=False, purge_state=True)
+                if session_id in private:
+                    # Not detached: the kernel must be gone before its folder is.
+                    get_kernel_registry().shutdown_session(session_id, snapshot=False, purge_state=True)
+                else:
+                    get_kernel_registry().shutdown_session_detached(session_id, snapshot=False, purge_state=True)
             except Exception as e:
                 logger.warning("Kernel purge scheduling failed for %s: %s", session_id[:12], e)
+            # Live programs and pages the session opened have nobody left to
+            # drive them; without this they run on until their idle timeout.
+            try:
+                from core.tools.builtin.terminal_tool import close_for_session as _close_terminals
+
+                _close_terminals(session_id)
+            except Exception as e:
+                logger.warning("Terminal cleanup failed for %s: %s", session_id[:12], e)
+            try:
+                from core.extensions.web.browser_session import close_for_session as _close_pages
+
+                _close_pages(session_id)
+            except Exception as e:
+                logger.warning("Browser page cleanup failed for %s: %s", session_id[:12], e)
+            if session_id in private:
+                continue  # rows and files go together, below
             db.delete_session(session_id)
             logger.info("Deleted session %s", session_id)
+
+        for root_id in incognito_roots:
+            _incognito.purge(root_id)
 
     def _purge_rlm_artifacts(self, session_id: str) -> None:
         """Deleting an RLM view session (or a parent holding some) also removes
@@ -1816,6 +1908,8 @@ class SessionManager:
                     meta["parent_user_msg_id"] = session.current_turn_user_msg_id
                 mid = db.add_message(session_id, "user", message, metadata=json.dumps(meta))
                 session.turn.user_row_version += 1
+                if origin == "user":
+                    session.user_steer_seq += 1
                 session.emit_event(
                     {
                         "type": "message.injected",
@@ -2908,7 +3002,10 @@ class SessionManager:
         _run = await asyncio.to_thread(_wreport.load_run, session.session_id)
         summary_path = _P(
             (_run or {}).get("report_path")
-            or (_P(session.workspace_home or settings.workspace_dir) / _wreport.report_name(session.session_id))
+            or (
+                _P(session.workspace_override or session.workspace_home or settings.workspace_dir)
+                / _wreport.report_name(session.session_id)
+            )
         )
         workspace = summary_path.parent
 
@@ -2942,8 +3039,13 @@ class SessionManager:
                 "actual deliverable. Use get_worker_transcript for the full stream.\n"
             )
         if not header:
-            # A clean, current, verified pass. This file is ours and says so.
-            header = "# AUTO-STAMPED (reflect=pass; worker did not write an explicit summary)\n"
+            # A clean result. This file is ours and says so — and says which
+            # record it rests on: deterministic checks, or (legacy) a grade.
+            if trust.source == "checks":
+                basis = "checks passed" if trust.verdict == "pass" else "no automated checks applied"
+            else:
+                basis = f"reflect={trust.verdict}" if trust.verdict else "no grade"
+            header = f"# AUTO-STAMPED ({basis}; worker did not write an explicit summary)\n"
 
         truncated = len(last_text) > self._STAMP_MAX_CHARS
         body = last_text[: self._STAMP_MAX_CHARS] if last_text else "(no assistant output)"
@@ -3375,6 +3477,12 @@ class SessionManager:
             elif tr == "interrupted":
                 lines.append(f"  - {wid}{suffix}: INTERRUPTED (the server restarted mid-turn)")
                 problem_workers.append(wid)
+            elif verdict == "flagged":
+                _why = ((_current or {}).get("reasoning") or "")[:160]
+                lines.append(f"  - {wid}{suffix}: CHECKS FLAGGED — {_why}")
+                problem_workers.append(wid)
+            elif verdict == "unchecked" and tr == "complete":
+                lines.append(f"  - {wid}{suffix}: complete (no automated checks applied)")
             elif verdict == "escalate":
                 lines.append(f"  - {wid}{suffix}: ESCALATED — needs review")
                 problem_workers.append(wid)
@@ -3652,6 +3760,33 @@ class SessionManager:
                     session.session_id[:12],
                 )
                 return
+            # A resume queued while the turn was still running (it was blocked
+            # in await_workers, watching the same workers) is redundant once
+            # that turn read every result — the same check the idle path in
+            # _resume_from_workers makes before it queues anything.
+            if (
+                sv2._current_state(session) is sv2.SessionStateV2.IDLE_READY
+                and _is_worker_resume(session.pending_messages[0])
+                and await asyncio.to_thread(self._worker_results_already_collected, session)
+            ):
+                _keep = [e for e in session.pending_messages if not _is_worker_resume(e)]
+                session.pending_messages.clear()
+                session.pending_messages.extend(_keep)
+                session._watched_worker_ids.clear()
+                self._persist_watched(session)
+                logger.info(
+                    "Session %s: queued worker resume dropped — results already collected this turn",
+                    session.session_id[:12],
+                )
+                session.emit_event(
+                    {
+                        "type": "workers.resume_skipped",
+                        "workers": list(session.worker_ids),
+                        "reason": "results-already-collected",
+                    }
+                )
+                if not session.pending_messages:
+                    return
             # A durably debited continuation is claimed here, immediately
             # before the turn that spends it starts, and settled immediately
             # after. Anything the claim refuses — the goal was paused or
@@ -3870,8 +4005,12 @@ class SessionManager:
         # and AWAITING_WORKERS into one "idle" value.
         if sv2._current_state(session) is not sv2.SessionStateV2.FINALIZING:
             return
-        if session.pending_messages:
-            return  # Don't distill if more work queued
+        # Real queued work supersedes this turn's hooks. A queued worker-resume
+        # does not: it is the harness's own follow-up to THIS turn, and letting
+        # it suppress the hooks left the turn ungraded and undistilled (field
+        # case, session 810bc5142b05).
+        if any(not _is_worker_resume(e) for e in session.pending_messages):
+            return
 
         from sessions.hooks import run_post_task_hooks
 
@@ -3997,6 +4136,8 @@ class SessionManager:
             "post_hooks_complete": session.post_hooks_complete,
             "event_seq": session.event_seq,
             "model_override": session.model_override,
+            "reasoning_effort": session.reasoning_effort,
+            "incognito": bool(session.incognito_root),
         }
 
     def active_session_ids(self) -> list[str]:

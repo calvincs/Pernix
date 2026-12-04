@@ -22,6 +22,7 @@ from core.context.compaction import NOTHING_TO_SUMMARIZE, CompactionOutcome, com
 from core.context.compiler import attach_cache_breakpoints, compile_context, normalize_for_openrouter
 from core.context.local_times import local_time_note
 from core.context.tokens import get_estimator
+from core.llm import reasoning as reasoning_mod
 from core.llm.budget import derive_max_output, derive_model_budget, ensure_model_known
 from core.llm.client import get_llm_client
 from core.llm.providers.salvage import salvage_tool_calls
@@ -51,6 +52,15 @@ _FILE_TOOLS = {"file_edit", "file_write", "file_read", "file_append"}
 # bash only counts as a mutation when its output changed, though: see
 # StuckDetector.mark_success.
 _MUTATING_TOOLS = frozenset({"file_write", "file_edit", "multiedit", "repl", "bash"})
+# Tools where the same call is the normal way to make progress, so only the
+# RESULT can say whether anything happened. bash: an identical rerun after an
+# edit. terminal/browser: pressing <pgdn> or <enter> again, clicking Next
+# again — the arguments repeat while the screen moves on. An identical call
+# counts as a change when its result differs from the last time, and as a
+# cycle when it does not (first live terminal run, 2026-11-18: a model paging
+# through a reference pane was told "You are repeating tool calls (terminal)"
+# and abandoned a working session).
+_OUTPUT_COMPARED_TOOLS = frozenset({"bash", "terminal", "browser"})
 
 # Empirically-verified tool-name hallucinations with compatible argument schemas.
 # Rewrite silently (logged) instead of burning a round on the difflib hint path.
@@ -472,7 +482,7 @@ class StuckDetector:
         """
         self.has_unresolved_failure = False
         self.unresolved_failure_rounds = 0
-        if tool_name == "bash" and content is not None:
+        if tool_name in _OUTPUT_COMPARED_TOOLS and content is not None:
             key = _hash_args(args or {})
             digest = hashlib.sha256(content.encode()).hexdigest()[:12]
             if self.bash_outputs.get(key) != digest:
@@ -602,7 +612,10 @@ _SEMANTIC_DEDUP_TOOLS = {"call_model"}
 # still correct for any caller that does cache a shell result, and because the
 # mutation-epoch bump they pair with is what keeps edit-then-rerun from
 # reading as a tool cycle.
-_CROSS_ROUND_DEDUP_EXCLUDED = {"file_read", "glob"}
+# view_image: a picture stays visible for one round only, so a second look at
+# the same file is a real request. The cached "Image queued" answer left the
+# agent without the picture and with a warning that it was repeating itself.
+_CROSS_ROUND_DEDUP_EXCLUDED = {"file_read", "glob", "view_image"}
 
 # Tools that mutate workspace files. When one of these succeeds, any cached bash
 # result may no longer reflect reality (the agent just changed a file that a
@@ -784,6 +797,17 @@ def _announces_future_work(text: str) -> bool:
     if _COURTESY_CLOSER_RE.search(tail):
         return False
     return bool(_FUTURE_INTENT_RE.search(tail))
+
+
+def _round_answers_a_mid_turn_message(payload) -> bool:
+    """True when this round's request carried a message sent mid-turn.
+
+    The compiler lists such rows in delivered_message_ids (rows still pending
+    delivery; the turn's own opening message is already settled). The reply
+    is then an answer to someone who is present, and a forced follow-up must
+    not talk over it.
+    """
+    return bool(getattr(payload, "delivered_message_ids", ()))
 
 
 def _build_followup_nudge(session_id: str, content: str, attempt: int, cap: int) -> str:
@@ -1398,6 +1422,10 @@ class _CompactionController:
     """
 
     ATTEMPT_LIMIT = 3
+    # Rounds between proactive compactions in one long turn. A turn that
+    # works through a batch grows by one item every few rounds; compacting
+    # every round would re-summarize constantly and spoil the prompt cache.
+    PROACTIVE_GAP_ROUNDS = 8
 
     def __init__(self, session: AgentSession, session_id: str):
         self._session = session
@@ -1408,9 +1436,31 @@ class _CompactionController:
         self._stalled = False
         self._refused = False
         self._floor_announced = False
+        self._last_productive = False
+        self._last_round: int | None = None
         # The live turn's root user row, set by run_agent once known, so the
         # compactor clamps to the real ask rather than guessing it.
         self.turn_user_msg_id: int | None = None
+
+    def proactive_due(self, tool_round: int) -> bool:
+        """Whether the compiler's needs_compaction flag should compact now.
+
+        The first time in a turn, always. After that only when the last
+        compaction worked — it ran, and the next compile measured it as
+        having shrunk the context — and PROACTIVE_GAP_ROUNDS have passed.
+        It used to be once per turn, so a long batch turn compacted once and
+        then rode a ~140k-token window for two hours on view pruning alone.
+        A compactor that failed or stalled hands over to the critical path,
+        which keeps its attempt limit and stalled() guard.
+        """
+        if self._refused:
+            return False
+        if self.attempts == 0:
+            return True
+        if not self._last_productive or self._stalled or self._awaiting_measure or self._last_round is None:
+            return False
+        # A renewed round window restarts tool_round at 0; count that as due.
+        return tool_round < self._last_round or tool_round - self._last_round >= self.PROACTIVE_GAP_ROUNDS
 
     @property
     def exhausted(self) -> bool:
@@ -1486,8 +1536,14 @@ class _CompactionController:
         transition_reason: str,
         event_reason: str | None = None,
         restore_state_on_failure: bool = False,
+        tool_round: int | None = None,
+        count_success: bool = True,
     ) -> bool:
-        """Compact once. Returns whether the compactor actually ran."""
+        """Compact once. Returns whether the compactor actually ran.
+
+        count_success=False is for a repeat proactive compaction: a success
+        then spends none of the attempt budget the critical and overflow
+        paths depend on, while a failure still does."""
         from sessions import state_v2 as _sv2
 
         event: dict = {"type": "context.compacting"}
@@ -1518,8 +1574,15 @@ class _CompactionController:
         # and burning the attempt budget on it only walked a long first turn
         # to compaction_failed three rounds sooner.
         self._refused = not compacted and outcome.reason == NOTHING_TO_SUMMARIZE
-        if not self._refused:
+        if not compacted and outcome.in_turn:
+            # A failed fold of the live turn's own rounds is the old refusal
+            # case: keep the turn on the compiler's trim, stop compacting.
+            self._refused = True
+        if not self._refused and (count_success or not compacted):
             self.attempts += 1
+        self._last_productive = bool(compacted)
+        if tool_round is not None:
+            self._last_round = tool_round
         self._session.touch()  # keep the reaper honest — COMPACTING can take seconds
         if compacted or self._refused or restore_state_on_failure:
             try:
@@ -1566,6 +1629,24 @@ async def run_agent(
     client = get_llm_client()
     estimator = get_estimator()
 
+    # The session's reasoning effort is fixed for the whole turn. The model's
+    # chat template writes the effort at the start of the prompt, so a change
+    # makes the server read the full conversation again; once per turn at most.
+    reasoning_mod.set_session_effort(getattr(session, "reasoning_effort", None))
+
+    # The incognito mark, for the whole turn and every task it starts. The
+    # sinks that hold long-term data read it and refuse to write.
+    from core import incognito as _incognito
+
+    _incognito.set_turn(getattr(session, "incognito_root", None))
+    # The file root too, for the reads a turn makes outside a tool call
+    # (attachments in the context). Set on EVERY turn, not only incognito
+    # ones: a turn can be started from another session's tool thread and
+    # inherit that session's values, and the turn must carry its own.
+    from core.tools import paths as _turn_paths
+
+    _turn_paths.WORKSPACE_OVERRIDE.set(getattr(session, "workspace_override", None))
+
     _sched_priority, _sched_created_at = await _scheduling_identity(session, session_id)
     await _resolve_active_goal(session, session_id)
 
@@ -1596,6 +1677,7 @@ async def run_agent(
         # block behind busy_timeout, all of which froze every session's SSE
         # when run on the event loop.
         meta = kwargs.pop("metadata", None)
+        reasoning_model = kwargs.pop("reasoning_model", None)
         try:
             base = json.loads(meta) if meta else {}
         except Exception:
@@ -1613,6 +1695,13 @@ async def run_agent(
             latency = kwargs.get("latency_ms")
             if latency is not None:
                 base.setdefault("latency_ms", int(latency))
+            # Which model thought it: the compiler echoes stored reasoning
+            # only back to that same model. Usually equal to `model`, but the
+            # final-answer path names its own.
+            if kwargs.get("reasoning"):
+                base.setdefault("reasoning_model", reasoning_model or _stream_current_model)
+        else:
+            kwargs.pop("reasoning", None)
         if _turn_user_msg_id is not None:
             base.setdefault("parent_user_msg_id", _turn_user_msg_id)
         if base:
@@ -1951,8 +2040,14 @@ async def run_agent(
         # A refusal costs no attempt, so `attempts == 0` alone would re-run
         # the compactor — a full transcript read — on every round of a turn
         # it has already said it cannot help with.
-        if payload.needs_compaction and compaction.attempts == 0 and not compaction.cannot_help:
-            await compaction.run(payload, transition_reason="compact-proactive", restore_state_on_failure=True)
+        if payload.needs_compaction and compaction.proactive_due(tool_round):
+            await compaction.run(
+                payload,
+                transition_reason="compact-proactive",
+                restore_state_on_failure=True,
+                tool_round=tool_round,
+                count_success=compaction.attempts == 0,
+            )
 
         # Normalize for provider
         messages = payload.messages
@@ -1989,6 +2084,7 @@ async def run_agent(
             client=client,
             session_id=session_id,
             emit=session.emit_event,
+            on_activity=session.touch,
             messages=messages,
             base_messages=payload.messages,
             static_prefix_chars=payload.static_prefix_chars,
@@ -2011,6 +2107,9 @@ async def run_agent(
         _stream_current_model = outcome.model
         collected_content = outcome.content
         collected_tool_calls = outcome.tool_calls
+        # Stored with whichever assistant row this round produces, and sent
+        # back to the same model on later rounds (core/llm/reasoning.py).
+        collected_reasoning = outcome.reasoning
         _stream_finish_reason = outcome.finish_reason
         # Per-round assistant latency measured from the attempt that actually
         # answered, not the cumulative time across retries.
@@ -2077,6 +2176,19 @@ async def run_agent(
         # request. A failed/overflowed call leaves delivery pending for recovery.
         await _acknowledge_delivery(session, payload)
 
+        if _stream_finish_reason == "length" and not collected_content and not collected_tool_calls:
+            # Not an empty answer: the output budget ran out while the model
+            # was still thinking. Named here so the turn's log says why it
+            # ended with nothing to show.
+            logger.warning(
+                "Session %s round %d: %s hit max_tokens with no answer and no tool call "
+                "(%d reasoning chars) — reasoning consumed the output budget",
+                session_id,
+                tool_round,
+                _stream_current_model,
+                len(collected_reasoning or ""),
+            )
+
         # --- Length-truncation continuation ---
         if (
             _stream_finish_reason == "length"
@@ -2089,6 +2201,7 @@ async def run_agent(
                 session=session,
                 session_id=session_id,
                 content=collected_content,
+                reasoning=collected_reasoning,
                 tool_round=tool_round,
                 attempt=_length_continuation_count,
                 limit=LENGTH_CONTINUATION_LIMIT,
@@ -2128,7 +2241,7 @@ async def run_agent(
                 and _claims_unbacked_action(collected_content, did_tool_calls)
             ):
                 _action_claim_checked = True
-                await _save_turn_msg("assistant", collected_content)
+                await _save_turn_msg("assistant", collected_content, reasoning=collected_reasoning)
                 await asyncio.to_thread(
                     db.add_message,
                     session_id,
@@ -2158,7 +2271,7 @@ async def run_agent(
             )
             if _bad_refs:
                 _sources_checked = True
-                await _save_turn_msg("assistant", collected_content)
+                await _save_turn_msg("assistant", collected_content, reasoning=collected_reasoning)
                 await asyncio.to_thread(
                     db.add_message,
                     session_id,
@@ -2186,10 +2299,16 @@ async def run_agent(
                 and tool_round < settings.max_tool_rounds - 2
                 and not session.cancel_requested
                 and collected_content
+                # A round that carried a mid-turn user message is the model
+                # answering that person, and the person is right there. A nudge
+                # here talks over them: 2026-11-07 (937fd96364ba) the user said
+                # to pause, the agent agreed, and the goal-worded nudge read as an
+                # override of that request — so it kept working.
+                and not _round_answers_a_mid_turn_message(payload)
                 and _announces_future_work(collected_content)
             ):
                 _forced_followups += 1
-                await _save_turn_msg("assistant", collected_content)
+                await _save_turn_msg("assistant", collected_content, reasoning=collected_reasoning)
                 _nudge_text = await asyncio.to_thread(
                     _build_followup_nudge, session_id, collected_content, _forced_followups, _followup_cap
                 )
@@ -2221,7 +2340,9 @@ async def run_agent(
             # cost. The tool-round save below already did this.
             _round_latency_ms = int((time.monotonic() - _round_started_at) * 1000)
             if collected_content:
-                await _save_turn_msg("assistant", collected_content, latency_ms=_round_latency_ms)
+                await _save_turn_msg(
+                    "assistant", collected_content, latency_ms=_round_latency_ms, reasoning=collected_reasoning
+                )
             logger.info(
                 "agent.round session=%s round=%d model=%s latency_ms=%d tool_calls=0 content_chars=%d "
                 "compiled_tokens=%d prompt_tokens=%d cache_read=%d (final)",
@@ -2351,6 +2472,7 @@ async def run_agent(
             collected_content or "",
             tool_calls=json.dumps(proposed_tool_calls) if proposed_tool_calls else None,
             latency_ms=_round_latency_ms,
+            reasoning=collected_reasoning,
         )
         # Now that the parent row exists, answer the calls it will never run.
         await gate.flush_rejections()
@@ -2596,6 +2718,17 @@ async def _grant_round_renewal(
         else "This is the LAST renewal — when these rounds run out the next "
         "round is text-only synthesis with no tools."
     )
+    # The budget-cut notice names goal_create too, but only after the turn
+    # has ended, when no tool call can follow it. A renewal is the one point
+    # where a long job is visibly outgrowing its turn AND the agent can still
+    # act (2026-11-06: a 319-item ingest renewed, stopped, and waited).
+    goal_hint = ""
+    if settings.goals_enabled and not getattr(session, "active_goal_id", None):
+        goal_hint = (
+            " If the user handed you a long batch that will not fit in this turn, "
+            "call goal_create(objective=..., continuation_budget=N) now so the "
+            "harness carries it across turns instead of parking it."
+        )
     await asyncio.to_thread(
         db.add_message,
         session_id,
@@ -2603,7 +2736,7 @@ async def _grant_round_renewal(
         f"[round budget renewed ({granted}/{authorized}) — {settings.max_tool_rounds} "
         f"fresh tool rounds, granted because tool work is still progressing. Use "
         f"them to FINISH: complete the task or wrap up honestly with verified "
-        f"state. {tail}]",
+        f"state. {tail}{goal_hint}]",
     )
     session.emit_event(
         {
@@ -3067,6 +3200,31 @@ async def _record_round_results(
             stored_content = stored_content + "\n\n" + nudge
             logger.info("harness.nudge fired tool=%s pattern hint appended", result.tool_name)
 
+        # Lessons at the moment of need (core/lessons.py): a failed result
+        # gets at most one past lesson naming this error's distinctive token,
+        # and every result feeds the capability map. Both append-only to the
+        # tool message — the prompt prefix and tool list are untouched.
+        from core import lessons as _lessons
+
+        _failed = _lessons.is_failure(
+            result.content,
+            was_error=result.was_error,
+            command_failed=bool(_tm.get("command_failed")),
+            tool=result.tool_name,
+        )
+        _args = item.get("parsed_args") if isinstance(item.get("parsed_args"), dict) else {}
+        await asyncio.to_thread(_lessons.record_outcome, result.tool_name, _args, result.content, failed=_failed)
+        if _failed:
+            _hint = await asyncio.to_thread(
+                _lessons.error_hint,
+                result.tool_name,
+                result.content,
+                nudges_fired,
+                session_id=getattr(session, "session_id", ""),
+            )
+            if _hint:
+                stored_content = stored_content + "\n\n" + _hint
+
         await save_turn_msg(
             "tool",
             stored_content,
@@ -3450,6 +3608,7 @@ async def _continue_after_length_truncation(
     attempt: int,
     limit: int,
     save_turn_msg,
+    reasoning: str = "",
 ) -> None:
     """Let the model finish a response the max_tokens cap cut off.
 
@@ -3467,7 +3626,7 @@ async def _continue_after_length_truncation(
     )
     # Save the partial as the assistant message (no partial=1 flag — this
     # isn't an error path, the response IS valid, just unfinished).
-    await save_turn_msg("assistant", content)
+    await save_turn_msg("assistant", content, **({"reasoning": reasoning} if reasoning else {}))
     # The next round sees its own truncated assistant message in the
     # transcript and picks up from where it stopped.
     await asyncio.to_thread(
@@ -3573,6 +3732,7 @@ async def _stream_final_answer(
         client=client,
         session_id=session_id,
         emit=session.emit_event,
+        on_activity=session.touch,
         messages=messages,
         base_messages=payload.messages,
         static_prefix_chars=payload.static_prefix_chars,
@@ -3589,7 +3749,10 @@ async def _stream_final_answer(
     )
     usage = final.usage or last_usage
     if final.content:
-        await save_turn_msg("assistant", final.content)
+        # Only named when there is any, so a model without reasoning saves
+        # exactly as before.
+        thought = {"reasoning": final.reasoning, "reasoning_model": final.model} if final.reasoning else {}
+        await save_turn_msg("assistant", final.content, **thought)
     if final.error is not None:
         session.error = str(final.error)
         session.termination_reason = "error"

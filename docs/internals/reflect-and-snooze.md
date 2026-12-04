@@ -4,16 +4,20 @@
 
 Two non-obvious subsystems that run alongside the agent loop:
 
-- **Reflect** — a quality-gate pass that runs after every turn, verifies whether the user's intent was actually fulfilled, and can trigger bounded retries if it wasn't.
+- **Reflect** — a quality-gate pass that runs after every turn, reviews whether the user's intent was fulfilled and records lessons. By default it is a debrief and never re-runs a turn; with `reflect_llm_retry` on it can trigger bounded retries.
 - **Snooze** — idle-time housekeeping that runs in the background when no sessions are active, deduplicating memory, consolidating clusters, extracting user-profile facts, archiving old post-mortems — and, when enabled, running the [Dream](dream.md) introspection step.
 
-Snooze and deferred ordinary-chat review run in the background; in-turn worker and cron review remains on the completion path. Both shape how Pernix behaves over weeks and months. This page explains what each does and where to tune it.
+Snooze and reflect run in the background. With `reflect_llm_retry` on, in-turn worker and cron review stays on the completion path. Both shape how Pernix behaves over weeks and months. This page explains what each does and where to tune it.
 
 ---
 
 ## Reflect — the post-turn quality gate
 
-Defined in `core/reflect.py`. Runs after the main agent loop completes. Cron, worker, and canary sessions keep it in-turn, before the session settles; for normal sessions the grade is deferred (`reflect_deferred_normal`, default true) and runs observe-only in the background, `reflect_defer_idle_s` (default 300s) after the session reaches `IDLE_READY`.
+Defined in `core/reflect.py`. Runs after the main agent loop completes.
+
+**Debrief mode (the default).** With `reflect_llm_retry = false`, reflect uses a debrief prompt in every session type. It records an outcome (`done`, `partial`, `failed`, `blocked` or `unclear`), up to `reflect_max_lessons` lessons written to memory as `entry_type="lesson"`, and user observations. Nothing it says re-runs the turn, and a non-interactive turn finalizes without waiting for it. Deterministic gates are the only automatic retry. A worker turn also gets deterministic checks (`worker_checks_enabled`): named output files exist, gate results, cited ids. They fill the worker result header in place of an LLM verdict, and a missing named output file gets one retry through the gate path (`worker_deliverable_retry`). The rest of this section describes the grade-and-retry mode that `reflect_llm_retry = true` restores.
+
+With `reflect_llm_retry` on, cron, worker, and canary sessions keep it in-turn, before the session settles; for normal sessions the grade is deferred (`reflect_deferred_normal`, default true) and runs observe-only in the background, `reflect_defer_idle_s` (default 300s) after the session reaches `IDLE_READY`.
 
 ### Inputs
 
@@ -87,7 +91,7 @@ id→policy table with every token real and every pairing invented passed at
 | Verdict | Meaning | What happens |
 |---|---|---|
 | `pass` | The agent fulfilled the request | Done. Session goes to FINALIZING → IDLE_READY. |
-| `retry` | The agent missed the intent | Cron/worker/canary: re-run the turn from scout, with reflect's lessons + the prior turn-digest appended to the system prompt. A normal session's deferred grade is observe-only — no re-run, a notification is raised instead (deterministic gates can still clamp). |
+| `retry` | The agent missed the intent | With `reflect_llm_retry` on, cron/worker/canary: re-run the turn from scout, with reflect's lessons + the prior turn-digest appended to the system prompt. A normal session's deferred grade is observe-only — no re-run; a notification is raised only with `reflect_notify` on (deterministic gates can still clamp). |
 | `escalate` | Cannot fix automatically | Surface to the user with reflect's analysis. |
 
 When the verdict is `retry` or `escalate`, reflect emits a structured **turn digest** alongside the verdict. The digest is reflect's own record of what happened during the attempt: scout's plan summary, the tool calls that mattered (with verbatim `result_excerpt` of each), the agent's final response, key findings, and a one-line "what was tried." It is stored inside the post-mortem's `payload_json` and carried forward to the *next* scout invocation as `PRIOR ATTEMPT DIGEST` — so scout-N+1 can plan around real evidence, not just reflect's free-form summary. On `pass`, the digest is omitted by default (set `reflect_emit_digest_on_pass = true` to opt in for debugging or audit).
@@ -98,7 +102,7 @@ Alongside the verdict, a `retry` may carry **`retry_without_tools`** — up to f
 
 ### Bounded retries
 
-Each `retry` increments `retry_index` on the same `turn_id`. When `retry_index` reaches `reflect_max_retries` (default 2), retries stop — total of 3 attempts. The next reflect verdict at that point can only be `pass` or `escalate`. This applies to cron/worker/canary sessions; a normal session's deferred grade is observe-only, so it gets zero reflect-driven retries by default.
+Each `retry` increments `retry_index` on the same `turn_id`. When `retry_index` reaches `reflect_max_retries` (default 2), retries stop — total of 3 attempts. The next reflect verdict at that point can only be `pass` or `escalate`. This applies to cron/worker/canary sessions when `reflect_llm_retry` is on; with it off (the default) no session gets a reflect-driven retry, and a normal session's deferred grade is observe-only either way.
 
 For worker sessions, `reflect_max_retries_worker` is a separate cap (default 2). Workers run on tighter budgets so you might want fewer retries there.
 
@@ -210,6 +214,12 @@ The cause feeds into Snooze for offline analysis. Repeated `agent`-class failure
 | Setting | Default | When to change |
 |---|---|---|
 | `reflect_enabled` | `true` | Set `false` for raw debugging; the gate adds latency |
+| `reflect_llm_retry` | `false` | Off: reflect is a debrief everywhere and never re-runs a turn; gates stay the automatic retry. On: the old grade-and-retry for cron, worker and canary turns. |
+| `reflect_notify` | `false` | Bell notifications from reflect (non-pass verdicts, retries exhausted, circuit breaker). |
+| `reflect_json_mode` | `true` | Ask the provider for JSON-constrained output on reflect calls. |
+| `reflect_max_lessons` | `3` | Debrief lessons written to memory per turn (type `lesson`, through the store's duplicate gate). `0` disables. |
+| `worker_checks_enabled` | `true` | Deterministic worker checks (named output files exist, gate results, cited ids) fill the worker result header in place of an LLM verdict. |
+| `worker_deliverable_retry` | `true` | A worker whose task names an output file it never wrote gets one automatic retry. |
 | `reflect_max_retries` | `2` | Tighten if your provider is expensive, loosen if you tolerate slower turns for higher quality |
 | `reflect_max_retries_worker` | `2` | Set lower for workers if they're cheap to fail-fast |
 | `reflect_min_messages` | `3` | Lower if even short turns deserve verification |
@@ -253,6 +263,7 @@ Each cycle walks an ordered ladder of activities. `core/snooze.py` owns the life
 | 10 | Signal synthesis | Fold post-mortems into tool/skill performance counters (and, per model, into the routing counters behind scout's `[MODEL ROUTING INTEL]` brief). |
 | 11 | Post-mortem TTL | Archive post-mortems past `post_mortem_retention_days` (default 90). |
 | 12a | RLM run cleanup | Delete `data/workspace/rlm/<run_id>/` dirs + `rlm_runs` rows older than `rlm_run_retention_days` (default 30). Running runs are never touched. |
+| 12b | Workspace scratch sweep | At most every 6 h, no LLM, on the background pool: when `workspace_tmp_retention_days` > 0 (default 3), delete each top-level entry of `data/workspace/tmp/` (the agent's `TMPDIR`) whose newest mtime, the entry and everything inside it, is older than that. The folder itself is kept; symlinks are unlinked, never followed; nothing outside the folder is touched (`core/retention.py:prune_workspace_tmp`). |
 | 12c | Canary cleanup | When `canary_enabled`: prune `canary_runs` rows and their sessions past `canary_retention_days` (default 30), and delete retired canaries that have sat in `data/canaries/.retired/` longer than `canary_purge_after_days` (default 30). Never dispatches sweeps. |
 | 12e | Session archive sweeps | Two independent rungs (no LLM): when `session_archive_idle_days` > 0 (default 30), archive ordinary chats idle past the horizon — nothing is deleted, the transcript stays searchable, one `PATCH` restores it; when `session_delete_archived_days` > 0 (default 0 = never), hard-delete sessions archived longer than that. A failure in either must not cost the other its cycle. |
 | 13 | Refine pass | Whole-session refine (`core/refine.py`) — the single session-improvement rung: skill-edit proposals + lessons from any idle session, not gated on the reflect verdict. Selection watermark `refined:{sid}` stores the session's max message id **at selection time**, not a timestamp — a session that grows after its first pass (an `ask_user` gets answered, it resumes, a workaround lands late) re-arms and gets refined again over its full story, instead of being graded once mid-story. Proposals dedupe against existing non-rejected rows per skill so a re-refine can't mint the same change twice; selection also stops treating `awaiting_user`/`awaiting_workers` as idle. |

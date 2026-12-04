@@ -13,6 +13,20 @@ _tmpdir = tempfile.mkdtemp(prefix="pernix_test_")
 os.environ.setdefault("CAI_TEST", "1")
 
 
+@pytest.fixture(autouse=True, scope="session")
+def trust_test_client_hosts():
+    """The app refuses Host names it does not know (DNS rebinding guard).
+    Test HTTP clients send placeholder names — Starlette's TestClient sends
+    `testserver`, and the httpx clients here use `test` and `t` — so trust
+    those for the run. Session-scoped so each xdist worker does it once."""
+    import api.app
+
+    names = {"testserver", "test", "t"}
+    api.app._EXTRA_TRUSTED_HOSTS.update(names)
+    yield
+    api.app._EXTRA_TRUSTED_HOSTS.difference_update(names)
+
+
 @pytest.fixture(autouse=True)
 def isolate_data(tmp_path, monkeypatch):
     """Isolate each test with temp data directories."""
@@ -87,15 +101,19 @@ class FakeLLMClient:
         session_id="",
         session_created_at=float("inf"),
         session_priority=2,
+        response_format=None,
+        tool_choice=None,
     ):
         self.calls.append(
             {
                 "messages": messages,
+                "tool_choice": tool_choice,
                 "tools": tools,
                 "model": model,
                 "session_id": session_id,
                 "session_created_at": session_created_at,
                 "session_priority": session_priority,
+                "response_format": response_format,
             }
         )
         if self.responses:
@@ -256,3 +274,14 @@ def mock_scout(monkeypatch):
 
     monkeypatch.setattr("core.scout.runner.run_scout", _fake_run_scout)
     return default_report
+
+
+@pytest.fixture
+def legacy_reflect(monkeypatch):
+    """Pin reflect's pre-2026-11-05 grade-and-retry mode: an LLM verdict can
+    re-run the turn, bells fire, plain-text decoding. Tests of that machinery
+    (still reachable via reflect_llm_retry=True) use this."""
+    monkeypatch.setattr("config.settings.reflect_llm_retry", True)
+    monkeypatch.setattr("config.settings.reflect_notify", True)
+    monkeypatch.setattr("config.settings.reflect_json_mode", False)
+    monkeypatch.setattr("config.settings.worker_checks_enabled", False)

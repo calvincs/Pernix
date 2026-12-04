@@ -9,6 +9,8 @@ import { notify } from '../feedback.js';
 import { openSettings } from './modals/settings.js';
 import { confirmDanger } from './modals/confirm.js';
 import { actionSheet } from './modals/sheet.js';
+import { promptText } from './modals/prompt.js';
+import { openPageViewer, fileSaver, saveFromUrl, prefersShareSheet } from './page-viewer.js';
 
 function _authHdr() { const t = getAuthToken(); return t ? { 'Authorization': `Bearer ${t}` } : {}; }
 import {
@@ -17,6 +19,8 @@ import {
 } from './modals/jobs.js';
 import { renderCanaryTab } from './modals/canary.js';
 import { renderTrustTab } from './modals/trust.js';
+import { isIncognito } from '../incognito.js';
+import { announce, overlayDepth } from '../a11y.js';
 
 // ---------------------------------------------------------------------------
 // Monaco Editor (vendored) with lightweight textarea fallback
@@ -290,6 +294,7 @@ let _state = {
     dirty: false,
     originalContent: '',
     wsSortBy: 'name',     // name | date | size — workspace file sort key
+    wsView: 'list',       // list | grid — how the workspace listing is laid out
 };
 
 let _activeEditor = null; // current Monaco editor instance { editor, getValue, dispose }
@@ -331,6 +336,14 @@ let _jobsContentEl = null;
 let _lastSnoozeActivity = null; // latest snooze.activity payload while a cycle runs
 let _pendingProposals = [];
 let _searchTimer = null;
+
+// An incognito session has its own folder. While one is open, the Workspace
+// tab lists that folder, every file URL carries its id, and nothing about it
+// reaches localStorage. The ordinary place you were is kept here and put back
+// when you return to an ordinary session. Every other session's requests stay
+// exactly as they were. The scope itself and the URL helpers sit in the
+// preview ownership block below, because every preview is read through them.
+let _ordinaryWs = null;    // { path, expanded } saved while _scopeSid is set
 
 // ---------------------------------------------------------------------------
 // Extension maps
@@ -404,9 +417,11 @@ function saveState() {
             // rather than starting over at Skills. (S7)
             group: _state.group,
             groupTabs: _state.groupTabs,
-            expandedDirs: [..._state.expandedDirs],
-            wsPath: _wsCurrentPath,
+            // Never an incognito folder's paths: those stay in memory.
+            expandedDirs: [...(_scopeSid ? (_ordinaryWs?.expanded || []) : _state.expandedDirs)],
+            wsPath: _scopeSid ? (_ordinaryWs?.path || '') : _wsCurrentPath,
             wsSortBy: _state.wsSortBy,
+            wsView: _state.wsView,
         }));
     } catch {}
 }
@@ -435,7 +450,53 @@ function loadState() {
         if (s.wsSortBy === 'name' || s.wsSortBy === 'date' || s.wsSortBy === 'size') {
             _state.wsSortBy = s.wsSortBy;
         }
+        if (s.wsView === 'list' || s.wsView === 'grid') _state.wsView = s.wsView;
     } catch {}
+}
+
+// ---------------------------------------------------------------------------
+// Incognito scope
+// ---------------------------------------------------------------------------
+
+/**
+ * Point the Workspace tab at the open session's folder when it is incognito,
+ * or back at the shared workspace. Called by app.js on every session switch.
+ *
+ * @param {string|null} sid  the open session, or null
+ */
+export function setWorkspaceScope(sid) {
+    const next = sid && isIncognito(sid) ? sid : null;
+    if (next === _scopeSid) return;
+    const prev = _scopeSid;
+    if (!prev) _ordinaryWs = { path: _wsCurrentPath, expanded: _state.expandedDirs };
+    _scopeSid = next;
+    if (next) {
+        _wsCurrentPath = '';
+        _state.expandedDirs = new Set();
+    } else if (_ordinaryWs) {
+        _wsCurrentPath = _ordinaryWs.path;
+        _state.expandedDirs = _ordinaryWs.expanded;
+        _ordinaryWs = null;
+    }
+    _wsSearchQuery = '';
+    _wsEntries = [];
+    _wsParent = null;
+    _wsSelected = new Set();
+    _wsAnchor = null;
+    _wsSelectMode = false;
+    // A file open from the other folder belongs to it. Unsaved edits stay on
+    // screen and still save to where they came from; anything else closes.
+    const file = _state.currentFile;
+    if (file && file.source === 'workspace') {
+        if (_state.dirty) {
+            if (!('scope' in file)) file.scope = prev;
+        } else {
+            _disposePreview();
+            _state.currentFile = null;
+            _state.viewMode = 'tree';
+        }
+    }
+    if (_panel && _state.open && _state.tab === 'workspace') loadWorkspace({ path: _wsCurrentPath });
 }
 
 // ---------------------------------------------------------------------------
@@ -489,7 +550,9 @@ export function initFilePanel({ selectSession } = {}) {
 // <div>/<span> elements carrying a click handler: visible, clickable by mouse,
 // and completely unreachable from a keyboard or a screen reader. role=button +
 // a tab stop + Enter/Space is the minimum that makes them real controls. (A1)
-function _makeActivatable(node, label, onActivate) {
+// `onSpace`, when given, takes Space instead of onActivate: a workspace row
+// toggles its selection on Space and opens on Enter.
+function _makeActivatable(node, label, onActivate, { onSpace = null } = {}) {
     node.setAttribute('role', 'button');
     node.setAttribute('tabindex', '0');
     if (label) node.setAttribute('aria-label', label);
@@ -500,7 +563,8 @@ function _makeActivatable(node, label, onActivate) {
         if (e.target !== node) return;
         if (e.key !== 'Enter' && e.key !== ' ' && e.key !== 'Spacebar') return;
         e.preventDefault();
-        onActivate(e);
+        if (onSpace && e.key !== 'Enter') onSpace(e);
+        else onActivate(e);
     });
     return node;
 }
@@ -542,15 +606,32 @@ function _syncPanelModality(moveFocus = true) {
 // either editor — asks through this, and a confirmed discard clears the flag
 // so the beforeunload handler stops prompting for changes the user already
 // agreed to lose. (S1)
-function guardDirty() {
+//
+// Clean: returns true at once, so the caller carries on in the same tick.
+// Dirty: returns false, so the caller stops, and asks in the app's own
+// dialog (window.confirm is a bare system box in an installed iOS app). On
+// Discard the flag is cleared and `retry` runs: the caller passes itself, and
+// this time it finds nothing unsaved and goes straight through.
+let _discardAsk = null;
+function guardDirty(retry) {
     if (!_state.dirty) return true;
-    if (!confirm('Discard unsaved changes?')) return false;
-    _state.dirty = false;
-    return true;
+    if (_discardAsk) return false;          // already asking
+    _discardAsk = confirmDanger({
+        title: 'Discard unsaved changes?',
+        body: 'Your edits to this file have not been saved.',
+        verb: 'Discard',
+        cancelLabel: 'Keep editing',
+    }).then((ok) => {
+        _discardAsk = null;
+        if (!ok) return;
+        _state.dirty = false;
+        if (typeof retry === 'function') retry();
+    });
+    return false;
 }
 
 export function toggleFilePanel() {
-    if (_state.open && !guardDirty()) return;
+    if (_state.open && !guardDirty(toggleFilePanel)) return;
     _state.open = !_state.open;
     if (_state.open) {
         _panel.classList.add('open');
@@ -593,7 +674,7 @@ export function openFilePanel(opts = {}) {
         }
     }
     if (opts.file) {
-        if (!guardDirty()) return;
+        if (!guardDirty(() => openFilePanel(opts))) return;
         viewFile(opts.file, 'workspace');
     }
     loadTabData();
@@ -721,7 +802,7 @@ function _stripArrows(e, ids, index) {
 
 function _selectTab(key) {
     if (!key || key === _state.tab) return;
-    if (!guardDirty()) return;
+    if (!guardDirty(() => _selectTab(key))) return;
     if (_state.tab === 'jobs' && key !== 'jobs') clearElapsedTimers();
     _state.tab = key;
     _state.group = _groupOf(key).key;
@@ -843,6 +924,116 @@ async function loadTabData() {
 }
 
 // ---------------------------------------------------------------------------
+// Workspace thumbnails
+// ---------------------------------------------------------------------------
+//
+// A row (list) or tile (grid) shows its file's picture once it scrolls near
+// the screen: one IntersectionObserver for the whole listing, at most four
+// requests at a time, nothing at all when the browser asks to save data. Until
+// the picture arrives, and whenever it cannot be made (the server answers
+// 415), the row shows an icon for the kind of file. SVG is shown as itself,
+// through <img>, where its scripts cannot run; the server never rasterizes it.
+
+const THUMB_IMAGE_EXTS = new Set(['.png', '.jpg', '.jpeg', '.gif', '.webp', '.bmp', '.tif', '.tiff', '.heic', '.heif']);
+const THUMB_VIDEO_EXTS = new Set(['.mp4', '.webm', '.mov', '.m4v', '.mkv', '.avi', '.ogv']);
+const SVG_THUMB_MAX = 512 * 1024;   // a bigger SVG is a drawing to open, not to decode per row
+const THUMB_MAX_IN_FLIGHT = 4;
+let _thumbObserver = null;
+let _thumbQueue = [];
+let _thumbInFlight = 0;
+const _thumbFailed = new Set();     // srcs that failed this page load: not asked for again
+
+/** 'image' | 'film' | 'music' | 'file': the icon a file row shows. */
+function _fileKind(name) {
+    const ext = getExt(name);
+    if (IMAGE_EXTS.has(ext) || THUMB_IMAGE_EXTS.has(ext)) return 'image';
+    if (ext === '.ogg' || AUDIO_EXTS.has(ext) || ext === '.opus' || ext === '.oga') return 'music';
+    if (VIDEO_EXTS.has(ext) || THUMB_VIDEO_EXTS.has(ext)) return 'film';
+    return 'file';
+}
+
+/** Where a row's picture comes from, or null for a file that has none. */
+function _thumbSrc(entry, size, sid = _scopeSid) {
+    const ext = getExt(entry.name);
+    const scope = _scopeQuery(sid);
+    if (ext === '.svg') {
+        if ((entry.size || 0) > SVG_THUMB_MAX) return null;
+        const path = entry.path.split('/').map(encodeURIComponent).join('/');
+        return `/workspace/${path}${scope ? `?${scope}` : ''}`;
+    }
+    if (!THUMB_IMAGE_EXTS.has(ext) && !THUMB_VIDEO_EXTS.has(ext)) return null;
+    const q = [
+        `path=${encodeURIComponent(entry.path)}`,
+        `size=${size}`,
+        `v=${Math.round((entry.modified || 0) * 1000)}`,
+    ];
+    if (scope) q.push(scope);
+    return `/api/workspace/thumb?${q.join('&')}`;
+}
+
+function _thumbsEnabled() {
+    if (typeof IntersectionObserver === 'undefined') return false;
+    const conn = typeof navigator !== 'undefined' ? navigator.connection : null;
+    return !(conn && conn.saveData);
+}
+
+/** Forget the previous listing's rows: called before every render. */
+function _resetThumbs() {
+    if (_thumbObserver) _thumbObserver.disconnect();
+    _thumbQueue = [];
+}
+
+function _observeThumb(img) {
+    if (!_thumbObserver) {
+        _thumbObserver = new IntersectionObserver((seen) => {
+            for (const e of seen) {
+                if (!e.isIntersecting) continue;
+                _thumbObserver.unobserve(e.target);
+                _thumbQueue.push(e.target);
+            }
+            _pumpThumbs();
+        }, { rootMargin: '200px 0px' });
+    }
+    _thumbObserver.observe(img);
+}
+
+function _pumpThumbs() {
+    while (_thumbInFlight < THUMB_MAX_IN_FLIGHT && _thumbQueue.length) {
+        const img = _thumbQueue.shift();
+        const src = img.dataset.src;
+        if (!img.isConnected || !src) continue;
+        _thumbInFlight++;
+        let settled = false;
+        const finish = (ok) => {
+            if (settled) return;
+            settled = true;
+            _thumbInFlight = Math.max(0, _thumbInFlight - 1);
+            if (ok) img.parentNode?.classList.add('has-thumb');
+            else { _thumbFailed.add(src); img.remove(); }
+            _pumpThumbs();
+        };
+        img.onload = () => finish(true);
+        img.onerror = () => finish(false);
+        img.src = src;
+    }
+}
+
+/** The icon cell of a row or tile: a kind icon, plus a lazy picture. */
+function _entryIcon(entry, grid) {
+    const isDir = entry.type === 'dir';
+    const kind = isDir ? 'folder' : _fileKind(entry.name);
+    const cell = el('span', { class: `fp-tree-icon fp-kind-${kind}` }, [icon(kind, { size: grid ? 40 : 14 })]);
+    if (isDir || !_thumbsEnabled()) return cell;
+    const src = _thumbSrc(entry, grid ? 256 : 64);
+    if (!src || _thumbFailed.has(src)) return cell;
+    const img = el('img', { class: 'fp-thumb', alt: '', decoding: 'async', draggable: 'false' });
+    img.dataset.src = src;
+    cell.appendChild(img);
+    _observeThumb(img);
+    return cell;
+}
+
+// ---------------------------------------------------------------------------
 // Workspace tab
 // ---------------------------------------------------------------------------
 
@@ -856,12 +1047,17 @@ async function loadWorkspace(opts = {}) {
         const params = [];
         if (query) params.push(`q=${encodeURIComponent(query)}`);
         if (navPath) params.push(`path=${encodeURIComponent(navPath)}`);
+        if (_scopeSid) params.push(_scopeQuery());
         if (params.length) url += '?' + params.join('&');
 
         const data = await get(url);
         if (seq !== _wsSeq) return; // stale — a newer request is already in flight
         _wsEntries = data.entries || [];
         _wsParent = data.parent ?? null;
+        const listingKey = `${_scopeSid || ''}|${query ? `q:${query}` : `p:${data.path || ''}`}`;
+        _wsSelected = _selectionForListing(_wsSelected, _wsListingKey, listingKey, _wsEntries);
+        if (_wsListingKey !== listingKey) { _wsAnchor = null; _wsSelectMode = false; }
+        _wsListingKey = listingKey;
         if (!query) {
             _wsCurrentPath = data.path || '';
             saveState();
@@ -889,6 +1085,12 @@ function renderWorkspace() {
     if (!container) return;
     disposeActiveEditor();
     clear(container);
+    _resetThumbs();
+    // The previous render's rows and bar are gone; nothing may act on them.
+    _wsSelBar = null;
+    _wsTreeEl = null;
+    _wsRowEls = new Map();
+    _wsVisibleOrder = [];
 
     if (_state.viewMode === 'viewer' && _state.currentFile) {
         renderViewer(container);
@@ -908,14 +1110,35 @@ function renderWorkspace() {
         loadWorkspace({ path: _wsCurrentPath });
     });
 
+    const rootName = _scopeSid ? 'this chat\u2019s folder' : 'the workspace root';
     const uploadBtn = el('button', {
         class: 'fp-icon-btn',
-        title: _wsCurrentPath ? `Upload into ${_wsCurrentPath}/` : 'Upload into the workspace root',
+        title: _wsCurrentPath ? `Upload into ${_wsCurrentPath}/` : `Upload into ${rootName}`,
         'aria-label': _wsCurrentPath
             ? `Upload a file into ${_wsCurrentPath}`
-            : 'Upload a file into the workspace root',
+            : `Upload a file into ${rootName}`,
     }, [icon('arrow-up')]);
     uploadBtn.addEventListener('click', triggerUpload);
+
+    const grid = _state.wsView === 'grid';
+    const viewBtn = el('button', {
+        class: 'fp-icon-btn fp-view-toggle',
+        title: grid ? 'Show as a list' : 'Show as a grid of pictures',
+        'aria-label': grid ? 'Show the files as a list' : 'Show the files as a grid of pictures',
+    }, [icon(grid ? 'list' : 'grid')]);
+    viewBtn.addEventListener('click', () => {
+        _state.wsView = grid ? 'list' : 'grid';
+        saveState();
+        renderWorkspace();
+    });
+
+    _wsSelectBtn = el('button', {
+        class: 'fp-icon-btn fp-select-toggle',
+        title: 'Select files',
+        'aria-label': 'Select files',
+        'aria-pressed': String(_wsSelectMode),
+    }, [icon('check')]);
+    _wsSelectBtn.addEventListener('click', _toggleSelectMode);
 
     const fileCount = _wsEntries.filter(e => e.type === 'file').length;
     const dirCount = _wsEntries.filter(e => e.type === 'dir').length;
@@ -929,11 +1152,18 @@ function renderWorkspace() {
     container.appendChild(el('div', { class: 'fp-section-header' }, [
         el('div', {}, [
             el('span', { class: 'fp-section-label' }, [text('Workspace')]),
+            ...(_scopeSid ? [el('span', { class: 'fp-scope-label' }, [
+                icon('incognito', { size: 12 }),
+                text('This chat\u2019s folder'),
+            ])] : []),
             el('div', { class: 'fp-section-sub' }, [text(subtitle)]),
         ]),
-        el('div', { class: 'fp-section-actions' }, [refreshBtn, uploadBtn]),
+        el('div', { class: 'fp-section-actions' }, [_wsSelectBtn, viewBtn, refreshBtn, uploadBtn]),
     ]));
-    container.appendChild(_buildTabDesc(
+    container.appendChild(_scopeSid ? _buildTabDesc(
+        'This incognito chat\u2019s own folder.',
+        'Files here belong to this chat only. Deleting the chat deletes them. Uploads land in the folder you are currently looking at.',
+    ) : _buildTabDesc(
         'Your agent\'s working directory — browse, upload, and edit files.',
         'Files live at data/workspace/ and are accessible to agent tools. Navigate directories with the tree, view file contents inline, or open the editor to modify them directly. Uploads land in the folder you are currently looking at.',
     ));
@@ -986,12 +1216,15 @@ function renderWorkspace() {
         return;
     }
 
+    _wsSelBar = _buildSelectionBar();
+    container.appendChild(_wsSelBar.root);
     container.appendChild(_buildColumnHeaders());
 
     // Render entries
-    const treeEl = el('div', { class: 'fp-tree' });
+    const treeEl = el('div', { class: `fp-tree${grid ? ' fp-grid' : ''}` });
     _renderEntries(treeEl, _sortedWsEntries(_wsEntries, _state.wsSortBy));
     container.appendChild(treeEl);
+    _syncSelection();
 
     // Restore focus to search input if search is active
     if (_wsSearchQuery) {
@@ -1060,12 +1293,18 @@ function _buildColumnHeaders() {
         return span;
     }
 
+    // The header mirrors a row cell for cell, spacers included: the
+    // checkbox a row grows while selecting, and the touch-only ⋯ button at
+    // its end. Without them Size and Modified sat a button's width away from
+    // their numbers. file-panel.css shows and hides the spacers with the rows.
     return el('div', { class: 'fp-col-headers' }, [
+        el('span', { class: 'fp-col-h col-h-check', 'aria-hidden': 'true' }),
         el('span', { class: 'fp-col-h col-h-icon' }),
         makeCol('Name', 'name', 'col-h-name'),
         el('span', { class: 'fp-col-h col-h-count' }),
         makeCol('Size', 'size', 'col-h-meta'),
         makeCol('Modified', 'date', 'col-h-date'),
+        ...(isTouch() ? [el('span', { class: 'fp-col-h col-h-menu', 'aria-hidden': 'true' })] : []),
     ]);
 }
 
@@ -1115,12 +1354,22 @@ function _sortedWsEntries(entries, sortBy) {
     return all;
 }
 
-/** Save a workspace file. Shared by the viewer's button and the row sheet. */
-function downloadWorkspaceFile(path, name) {
-    const a = document.createElement('a');
-    a.href = `/workspace/${path}`;
-    a.download = name || path.split('/').pop();
-    a.click();
+/** Save a workspace file. Shared by the viewer's button and the row sheet.
+ *  A desktop gets the plain download; a phone, tablet or installed app the
+ *  share sheet (page-viewer.js fileSaver). */
+function downloadWorkspaceFile(path, name, sid = _scopeSid) {
+    return _saverFor(path, name, sid).save();
+}
+
+// One saver per open file, so the bytes the viewer pre-fetched for the share
+// sheet are the ones the tap uses, across the viewer's re-renders.
+
+function _saverFor(path, name, sid = _scopeSid) {
+    const key = `${sid || ''}\n${path}`;
+    if (!_saver || _saver.key !== key) {
+        _saver = { key, saver: fileSaver(_wsFileUrl(path, sid), name || path.split('/').pop()) };
+    }
+    return _saver.saver;
 }
 
 /**
@@ -1146,8 +1395,10 @@ function _rowMenuButton(entry, type) {
     btn.addEventListener('click', async (e) => {
         // The row itself is a role=button that opens the entry.
         e.stopPropagation();
+        if (_wsSelectMode) return;   // hidden while selecting; a stray tap does nothing
         const items = [{ id: 'open', label: isDir ? 'Open folder' : 'Open', icon: 'folder' }];
         if (!isDir) items.push({ id: 'download', label: 'Download', icon: 'download' });
+        items.push({ id: 'select', label: 'Select', icon: 'check' });
         items.push({ id: 'delete', label: 'Delete', icon: 'trash', danger: true });
 
         switch (await actionSheet({ title: entry.name, items })) {
@@ -1162,6 +1413,13 @@ function _rowMenuButton(entry, type) {
             case 'download':
                 downloadWorkspaceFile(entry.path, entry.name);
                 break;
+            case 'select': {
+                _wsSelectMode = true;
+                const next = new Set(_wsSelected);
+                next.add(entry.path);
+                _setSelection(next, entry.path);
+                break;
+            }
             case 'delete':
                 deleteEntry(entry.path, type);
                 break;
@@ -1172,74 +1430,502 @@ function _rowMenuButton(entry, type) {
     return btn;
 }
 
+// ---------------------------------------------------------------------------
+// Workspace multi-select
+// ---------------------------------------------------------------------------
+//
+// Ctrl/Cmd+click toggles a row, Shift+click selects the range from the last
+// one, a drag from the empty space draws a box (mouse only), Ctrl+A selects
+// the whole listing, Space toggles the focused row (Enter still opens it) and
+// Escape clears. On touch a long press, the "Select" button or the row menu
+// turns on checkbox mode, where a tap toggles and swipe/⋯ are off. The bar
+// that appears acts on the selection: zip download, move, archive, delete.
+// The selection belongs to one listing: a different folder, search or scope
+// clears it, and a reload of the same one keeps what still exists.
+
+let _wsSelected = new Set();   // selected workspace paths
+let _wsAnchor = null;          // the row a Shift range starts from
+let _wsSelectMode = false;     // checkbox mode: a plain click/tap toggles
+let _wsSuppressClick = false;  // the click that ends a long press
+let _wsListingKey = '';        // which listing the selection belongs to
+let _wsRowEls = new Map();     // path -> row element, current render
+let _wsVisibleOrder = [];      // selectable paths, in the order shown
+let _wsTreeEl = null;
+let _wsSelBar = null;          // { root, count, buttons } of the current render
+let _wsSelectBtn = null;
+const LONG_PRESS_MS = 500;
+
+/**
+ * The selection after a click on `path`. Pure, so the rules are testable.
+ * toggle (Ctrl/Cmd, or checkbox mode) flips one row and moves the anchor;
+ * range (Shift) selects anchor..path in display order, added to the current
+ * selection only when toggle is held too.
+ */
+function _selectionAfterClick(selected, anchor, order, path, { toggle = false, range = false } = {}) {
+    const next = new Set(selected);
+    const a = anchor === null ? -1 : order.indexOf(anchor);
+    const b = order.indexOf(path);
+    if (range && a >= 0 && b >= 0) {
+        if (!toggle) next.clear();
+        for (let i = Math.min(a, b); i <= Math.max(a, b); i++) next.add(order[i]);
+        return { selected: next, anchor };
+    }
+    if (next.has(path)) next.delete(path);
+    else next.add(path);
+    return { selected: next, anchor: path };
+}
+
+/** Keep the selection for a reload of the same listing, drop it otherwise. */
+function _selectionForListing(selected, prevKey, key, entries) {
+    if (prevKey !== key) return new Set();
+    const present = new Set(entries.map(e => e.path));
+    return new Set([...selected].filter(p => present.has(p)));
+}
+
+/** The one confirm's body: up to five names, then "and N more". */
+function _bulkDeleteBody(paths) {
+    const names = paths.map(p => p.split('/').pop() || p);
+    const more = names.length > 5 ? ` and ${names.length - 5} more` : '';
+    return [
+        `${names.slice(0, 5).join(', ')}${more}.`,
+        'A folder goes with everything inside it. Workspace files have no trash — this cannot be undone.',
+    ];
+}
+
+function _selectedPaths() {
+    return _wsVisibleOrder.filter(p => _wsSelected.has(p));
+}
+
+function _setSelection(next, anchor = _wsAnchor, { speak = true } = {}) {
+    _wsSelected = next;
+    _wsAnchor = anchor;
+    _syncSelection();
+    if (speak) announce(next.size ? `${next.size} selected` : 'Selection cleared');
+}
+
+function _clearSelection({ speak = true } = {}) {
+    const had = _wsSelected.size > 0 || _wsSelectMode;
+    _wsSelectMode = false;
+    _setSelection(new Set(), null, { speak: speak && had });
+}
+
+function _selectAll() {
+    _setSelection(new Set(_wsVisibleOrder), _wsVisibleOrder[0] ?? null);
+}
+
+/** Paint the selection onto the rows and the bar, in place: no re-render,
+ *  so focus and scroll stay where they are. */
+function _syncSelection() {
+    for (const [path, row] of _wsRowEls) {
+        const on = _wsSelected.has(path);
+        row.classList.toggle('selected', on);
+        row.setAttribute('aria-selected', String(on));
+    }
+    _wsTreeEl?.classList.toggle('selecting', _wsSelectMode || _wsSelected.size > 0);
+    _wsTreeEl?.classList.toggle('select-mode', _wsSelectMode);
+    _wsSelectBtn?.setAttribute('aria-pressed', String(_wsSelectMode));
+    _renderSelectionBar();
+}
+
+function _toggleSelectMode() {
+    if (_wsSelectMode) { _clearSelection(); return; }
+    _wsSelectMode = true;
+    _syncSelection();
+    announce(isTouch() ? 'Selecting: tap files to select them' : 'Selecting: click files to select them');
+}
+
+/** A click (or Enter/Space) on a row: select, or open. */
+function _onRowActivate(e, entry, open) {
+    if (_wsSuppressClick) { _wsSuppressClick = false; return; }
+    const key = e && e.type === 'keydown';
+    const toggle = !key && !!(e && (e.ctrlKey || e.metaKey));
+    const range = !key && !!(e && e.shiftKey);
+    // The checkbox is a toggle, never "open". And once anything is selected,
+    // a plain click adds or removes a row instead of throwing the selection
+    // away (double-click or Enter still opens).
+    const onBox = !key && !!e?.target?.closest?.('.fp-check');
+    const selecting = _wsSelectMode || _wsSelected.size > 0;
+    if (!key && (toggle || range || onBox || selecting)) {
+        const r = _selectionAfterClick(_wsSelected, _wsAnchor, _wsVisibleOrder, entry.path,
+            { toggle: toggle || onBox || selecting, range });
+        _setSelection(r.selected, r.anchor);
+        return;
+    }
+    if (_wsSelected.size) _clearSelection({ speak: false });
+    open();
+}
+
+/** Space on a focused row toggles it; Shift+Space extends from the anchor. */
+function _onRowSpace(e, entry) {
+    const r = _selectionAfterClick(_wsSelected, _wsAnchor, _wsVisibleOrder, entry.path,
+        { toggle: true, range: !!e.shiftKey });
+    _setSelection(r.selected, r.anchor);
+}
+
+/** Escape clears the selection, unless a dialog above owns the key. */
+function _onSelectionKey(e) {
+    const tag = (e.target?.tagName || '').toLowerCase();
+    if (e.key === 'Escape') {
+        if (overlayDepth() > 0 || (!_wsSelected.size && !_wsSelectMode)) return;
+        e.preventDefault();
+        e.stopPropagation();
+        _clearSelection();
+        _wsTreeEl?.focus();
+        return;
+    }
+    if ((e.key === 'a' || e.key === 'A') && (e.ctrlKey || e.metaKey) && !e.altKey) {
+        if (tag === 'input' || tag === 'textarea' || e.target?.isContentEditable) return;
+        e.preventDefault();
+        _selectAll();
+    }
+}
+
+/** Touch: hold a row for half a second to start selecting with it. */
+function _attachLongPress(item, entry) {
+    let timer = null, x = 0, y = 0, held = false;
+    const cancel = () => { if (timer) { clearTimeout(timer); timer = null; } };
+    const lift = () => {
+        cancel();
+        if (!held) return;
+        held = false;
+        setTimeout(() => { _wsSuppressClick = false; }, 400);
+    };
+    item.addEventListener('touchstart', (e) => {
+        if (e.touches.length !== 1) return;
+        x = e.touches[0].clientX;
+        y = e.touches[0].clientY;
+        cancel();
+        timer = setTimeout(() => {
+            timer = null;
+            _wsSelectMode = true;
+            const next = new Set(_wsSelected);
+            next.add(entry.path);
+            _setSelection(next, entry.path);
+            // The click that follows the lift must not toggle it straight
+            // back, however long the finger stays down: cleared after the lift.
+            _wsSuppressClick = true;
+            held = true;
+            navigator.vibrate?.(10);
+        }, LONG_PRESS_MS);
+    }, { passive: true });
+    item.addEventListener('touchmove', (e) => {
+        const t = e.touches[0];
+        if (Math.abs(t.clientX - x) > 10 || Math.abs(t.clientY - y) > 10) cancel();
+    }, { passive: true });
+    item.addEventListener('touchend', lift, { passive: true });
+    item.addEventListener('touchcancel', lift, { passive: true });
+    // The long press is ours, not the browser's link/image menu.
+    item.addEventListener('contextmenu', (e) => { if (isTouch()) e.preventDefault(); });
+}
+
+/** Mouse only: drag a box from the empty part of the listing. */
+function _attachMarquee(tree) {
+    tree.addEventListener('pointerdown', (e) => {
+        if (e.pointerType !== 'mouse' || e.button !== 0) return;
+        if (e.target.closest?.('.fp-tree-item')) return;
+        e.preventDefault();   // no text selection while drawing the box
+        const additive = e.ctrlKey || e.metaKey || e.shiftKey;
+        const base = additive ? new Set(_wsSelected) : new Set();
+        const x0 = e.clientX, y0 = e.clientY;
+        let box = null;
+        const move = (ev) => {
+            const x1 = ev.clientX, y1 = ev.clientY;
+            if (!box && Math.abs(x1 - x0) < 4 && Math.abs(y1 - y0) < 4) return;
+            const host = tree.getBoundingClientRect();
+            const l = Math.min(x0, x1), r = Math.max(x0, x1), t = Math.min(y0, y1), b = Math.max(y0, y1);
+            if (!box) {
+                box = el('div', { class: 'fp-marquee', 'aria-hidden': 'true' });
+                tree.appendChild(box);
+            }
+            Object.assign(box.style, {
+                left: `${l - host.left + tree.scrollLeft}px`, top: `${t - host.top + tree.scrollTop}px`,
+                width: `${r - l}px`, height: `${b - t}px`,
+            });
+            const next = new Set(base);
+            for (const [path, row] of _wsRowEls) {
+                const rr = row.getBoundingClientRect();
+                if (rr.left < r && rr.right > l && rr.top < b && rr.bottom > t) next.add(path);
+            }
+            _setSelection(next, _wsAnchor, { speak: false });
+        };
+        const up = () => {
+            tree.removeEventListener('pointermove', move);
+            tree.removeEventListener('pointerup', up);
+            tree.removeEventListener('pointercancel', up);
+            if (box) {
+                box.remove();
+                announce(_wsSelected.size ? `${_wsSelected.size} selected` : 'Nothing selected');
+            } else if (!additive && _wsSelected.size && !_wsSelectMode) {
+                _clearSelection();   // a plain click on empty space
+            }
+        };
+        tree.setPointerCapture?.(e.pointerId);
+        tree.addEventListener('pointermove', move);
+        tree.addEventListener('pointerup', up);
+        tree.addEventListener('pointercancel', up);
+    });
+}
+
+function _buildSelectionBar() {
+    const count = el('span', { class: 'fp-selbar-count' });
+    const make = (id, label, iconName, onClick, extra = {}) => {
+        const b = el('button', {
+            class: `fp-selbar-btn${extra.danger ? ' danger' : ''}`,
+            type: 'button',
+            title: label,
+            'aria-label': label,
+            'data-act': id,
+        }, [icon(iconName, { size: 14 }), el('span', { class: 'fp-selbar-label' }, [text(extra.short || label)])]);
+        b.addEventListener('click', onClick);
+        return b;
+    };
+    const buttons = {
+        all: make('all', 'Select all', 'check', _selectAll, { short: 'All' }),
+        zip: make('zip', 'Download the selection as a .zip', 'download', () => _bulkDownload(_selectedPaths()), { short: 'Zip' }),
+        move: make('move', 'Move the selection to a folder', 'move', () => _bulkMove(_selectedPaths()), { short: 'Move' }),
+        archive: make('archive', 'Pack the selection into a .zip in this folder', 'archive', () => _bulkArchive(_selectedPaths()), { short: 'Archive' }),
+        delete: make('delete', 'Delete the selection', 'trash', () => _bulkDelete(_selectedPaths()), { short: 'Delete', danger: true }),
+        clear: make('clear', 'Clear the selection', 'x', () => _clearSelection(), { short: 'Done' }),
+    };
+    const root = el('div', {
+        class: 'fp-selbar', role: 'toolbar', 'aria-label': 'Selected files',
+    }, [count, el('span', { class: 'fp-selbar-actions' }, Object.values(buttons))]);
+    root.addEventListener('keydown', _onSelectionKey);
+    root.hidden = true;
+    return { root, count, buttons };
+}
+
+function _renderSelectionBar() {
+    if (!_wsSelBar) return;
+    const n = _wsSelected.size;
+    _wsSelBar.root.hidden = !(n || _wsSelectMode);
+    _wsSelBar.count.textContent = n ? `${n} selected` : (isTouch() ? 'Tap files to select' : 'Click files to select');
+    for (const id of ['zip', 'move', 'archive', 'delete']) _wsSelBar.buttons[id].disabled = n === 0;
+    _wsSelBar.buttons.all.disabled = n > 0 && n === _wsVisibleOrder.length;
+}
+
+function _scopeBody(body) {
+    if (_scopeSid) body.session_id = _scopeSid;
+    return body;
+}
+
+/** Zip the selection on the server, then let the browser fetch it like any
+ *  download: nothing is buffered in the page, and the link is single-use. */
+async function _bulkDownload(paths) {
+    if (!paths.length) return;
+    notify('info', `Packing ${paths.length} item${paths.length !== 1 ? 's' : ''}…`, { ttl: 3000 });
+    try {
+        const res = await post('/api/workspace/zip', _scopeBody({ paths }));
+        announce(`Downloading ${res.name}`);
+        // A phone or the installed app: the share sheet ("Save to Files"),
+        // behind a Save tap. Navigating the app to the link is a dead end in
+        // the installed app.
+        if (prefersShareSheet()) await saveFromUrl(res.url, res.name);
+        else window.location.assign(res.url);
+    } catch (e) {
+        notify('error', `Could not make the zip: ${e.message || e}`);
+    }
+}
+
+async function _bulkDelete(paths) {
+    if (!paths.length) return false;
+    const go = await confirmDanger({
+        title: `Delete ${paths.length} item${paths.length !== 1 ? 's' : ''}?`,
+        body: _bulkDeleteBody(paths),
+        verb: 'Delete',
+        cancelLabel: 'Keep',
+    });
+    if (!go) return false;
+    const scope = _scopeQuery();
+    const failed = [];
+    for (const path of paths) {
+        try {
+            await del(`/workspace/${path.split('/').map(encodeURIComponent).join('/')}${scope ? `?${scope}` : ''}`);
+            _closeViewerFor(path);
+        } catch (e) {
+            failed.push(`${path}: ${e.message || e}`);
+        }
+    }
+    const done = paths.length - failed.length;
+    if (failed.length) {
+        notify('error', `Deleted ${done} of ${paths.length}. Not deleted — ${failed.slice(0, 3).join('; ')}${failed.length > 3 ? '…' : ''}`);
+    } else {
+        announce(`Deleted ${done} item${done !== 1 ? 's' : ''}`);
+    }
+    _clearSelection({ speak: false });
+    await loadWorkspace({ path: _wsCurrentPath });
+    return true;
+}
+
+/** A folder inside the workspace, typed by hand: '' is the root. Null when
+ *  it is not a plain relative path. The server checks it again. */
+function _cleanFolderPath(raw) {
+    const parts = String(raw ?? '').trim().replace(/\\/g, '/').split('/').filter(p => p && p !== '.');
+    if (parts.some(p => p === '..')) return null;
+    return parts.join('/');
+}
+
+async function _pickFolder(paths) {
+    const rootLabel = _scopeSid ? 'This chat’s folder' : 'Workspace root';
+    const chosen = new Set(paths);
+    const items = [];
+    if (_wsCurrentPath) items.push({ id: '\u0000', label: rootLabel, icon: 'home' });
+    if (_wsParent) items.push({ id: _wsParent, label: `Up: ${_wsParent}`, icon: 'arrow-up' });
+    for (const e of _sortedWsEntries(_wsEntries, 'name')) {
+        if (e.type === 'dir' && !chosen.has(e.path)) items.push({ id: e.path, label: e.name, icon: 'folder' });
+    }
+    items.push({ id: '\u0001', label: 'Type a folder path…', icon: 'edit' });
+    const pick = await actionSheet({ title: 'Move to which folder?', items });
+    if (pick === null || pick === undefined) return null;
+    if (pick === '\u0000') return '';
+    if (pick !== '\u0001') return pick;
+    const typed = await promptText({
+        title: 'Move to which folder?',
+        label: `A path inside ${_scopeSid ? 'this chat’s folder' : 'the workspace'}. Leave it empty for the top.`,
+        value: _wsCurrentPath,
+        placeholder: 'folder/subfolder',
+        verb: 'Move',
+        allowEmpty: true,
+        validate: (v) => (_cleanFolderPath(v) === null ? 'That folder is outside the workspace.' : ''),
+    });
+    if (typed === null) return null;
+    return _cleanFolderPath(typed);
+}
+
+async function _bulkMove(paths) {
+    if (!paths.length) return;
+    const dest = await _pickFolder(paths);
+    if (dest === null) return;
+    try {
+        const res = await post('/api/workspace/move', _scopeBody({ paths, dest_dir: dest }));
+        const moved = res.moved || [];
+        const conflicts = res.conflicts || [];
+        for (const m of moved) _closeViewerFor(m.from);
+        const where = dest || (_scopeSid ? 'this chat’s folder' : 'the workspace root');
+        if (conflicts.length) {
+            notify(moved.length ? 'warning' : 'error',
+                `Moved ${moved.length} of ${paths.length} to ${where}. Left in place — `
+                + conflicts.slice(0, 3).map(c => `${c.path.split('/').pop()}: ${c.reason}`).join('; ')
+                + (conflicts.length > 3 ? '…' : ''));
+        } else {
+            notify('success', `Moved ${moved.length} item${moved.length !== 1 ? 's' : ''} to ${where}.`);
+        }
+    } catch (e) {
+        notify('error', `Could not move: ${e.message || e}`);
+        return;
+    }
+    _clearSelection({ speak: false });
+    await loadWorkspace({ path: _wsCurrentPath });
+}
+
+async function _bulkArchive(paths) {
+    if (!paths.length) return;
+    const first = paths[0].split('/').pop() || 'archive';
+    const base = paths.length === 1 ? first.replace(/\.[^.]+$/, '') || first
+        : (_wsCurrentPath.split('/').pop() || 'archive');
+    const typed = await promptText({
+        title: 'Archive as a .zip',
+        label: 'Name of the .zip to save in this folder',
+        value: `${base}.zip`,
+        verb: 'Archive',
+        selectUntil: '.zip',
+        validate: (v) => (/[\\/]/.test(v) ? 'A name only, with no folder in it.' : ''),
+    });
+    if (typed === null) return;
+    const name = typed.trim();
+    if (!name) return;
+    try {
+        const res = await post('/api/workspace/archive', _scopeBody({
+            paths, dest_dir: _wsCurrentPath, name, unique: true,
+        }));
+        notify('success', `Saved ${res.name} (${res.files} file${res.files !== 1 ? 's' : ''}).`);
+    } catch (e) {
+        notify('error', `Could not make the archive: ${e.message || e}`);
+        return;
+    }
+    _clearSelection({ speak: false });
+    await loadWorkspace({ path: _wsCurrentPath });
+}
+
+/** One row or tile. Folders open, files view; both take part in selection. */
+function _buildEntryItem(entry, grid) {
+    const isDir = entry.type === 'dir';
+    const displayName = !isDir && _wsSearchQuery ? entry.path : entry.name;
+    const isActive = !isDir && _state.currentFile?.path === entry.path;
+    const count = isDir ? `${entry.children} item${entry.children !== 1 ? 's' : ''}` : '';
+    const size = isDir ? (entry.size > 0 ? formatSize(entry.size) : '') : formatSize(entry.size);
+    const item = el('div', { class: `fp-tree-item ${isDir ? 'dir' : 'file'}${isActive ? ' active' : ''}` }, [
+        el('span', { class: 'fp-check', 'aria-hidden': 'true' }, [icon('check', { size: 12 })]),
+        _entryIcon(entry, grid),
+        el('span', { class: 'fp-tree-name' }, [text(displayName)]),
+        el('span', { class: 'fp-tree-count' }, count ? [text(count)] : []),
+        el('span', { class: 'fp-tree-meta' }, [text(size)]),
+        el('span', { class: 'fp-tree-date' }, [text(formatDate(entry.modified))]),
+    ]);
+    const delBtn = el('button', {
+        class: 'fp-tree-action danger',
+        title: 'Delete',
+        'aria-label': isDir ? `Delete the folder ${entry.name}` : `Delete ${entry.name}`,
+    }, [text('×')]);
+    delBtn.addEventListener('click', (e) => {
+        e.stopPropagation();
+        if (isDir) deleteEntry(entry.path, 'dir');
+        else deleteEntry(entry.path);
+    });
+    item.appendChild(el('span', { class: 'fp-tree-actions' }, [delBtn]));
+    if (isTouch()) item.appendChild(_rowMenuButton(entry, isDir ? 'dir' : 'file'));
+
+    const open = isDir
+        ? () => { _wsSearchQuery = ''; loadWorkspace({ path: entry.path }); }
+        : () => viewFile(entry.path, 'workspace');
+    _makeActivatable(item, isDir ? `Open the folder ${entry.name}` : `Open ${displayName}`,
+        (e) => _onRowActivate(e, entry, open), { onSpace: (e) => _onRowSpace(e, entry) });
+    // While selecting, a plain click toggles, so a double-click is how a
+    // file opens. Its two clicks toggled the row twice: no net change.
+    item.addEventListener('dblclick', (e) => {
+        if (e.ctrlKey || e.metaKey || e.shiftKey || e.target?.closest?.('.fp-check')) return;
+        if (!(_wsSelectMode || _wsSelected.size > 0)) return;
+        open();
+    });
+    item.setAttribute('role', 'option');
+    item.setAttribute('aria-selected', String(_wsSelected.has(entry.path)));
+    _wsRowEls.set(entry.path, item);
+    _wsVisibleOrder.push(entry.path);
+
+    const wrap = el('div', { class: 'fp-tree-item-wrap' }, [
+        el('div', { class: 'fp-swipe-delete-bg' }, [text('Delete')]),
+        item,
+    ]);
+    if (isTouch()) {
+        if (!grid) _attachSwipeDelete(item, entry.path, isDir ? 'dir' : 'file');
+        _attachLongPress(item, entry);
+    }
+    return wrap;
+}
+
 function _renderEntries(parent, entries) {
+    const grid = _state.wsView === 'grid';
+    _wsRowEls = new Map();
+    _wsVisibleOrder = [];
+    _wsTreeEl = parent;
+    parent.setAttribute('role', 'listbox');
+    parent.setAttribute('aria-multiselectable', 'true');
+    parent.setAttribute('aria-label', _wsSearchQuery ? 'Matching files' : 'Files in this folder');
+    parent.addEventListener('keydown', _onSelectionKey);
+    _attachMarquee(parent);
+
     // "Go up" entry when not at root and not searching
     if (!_wsSearchQuery && _wsParent !== null) {
-        const upItem = el('div', { class: 'fp-tree-item dir' }, [
+        const upItem = el('div', { class: 'fp-tree-item dir fp-tree-up' }, [
             el('span', { class: 'fp-tree-icon' }, [icon('arrow-left', { size: 12 })]),
             el('span', { class: 'fp-tree-name' }, [text('..')]),
         ]);
         _makeActivatable(upItem, 'Go up one folder', () => loadWorkspace({ path: _wsParent }));
+        upItem.setAttribute('role', 'option');
         parent.appendChild(upItem);
     }
 
-    for (const entry of entries) {
-        if (entry.type === 'dir') {
-            const childLabel = `${entry.children} item${entry.children !== 1 ? 's' : ''}`;
-            const item = el('div', { class: 'fp-tree-item dir' }, [
-                el('span', { class: 'fp-tree-icon' }, [text('\u25A0')]),
-                el('span', { class: 'fp-tree-name' }, [text(entry.name)]),
-                el('span', { class: 'fp-tree-count' }, [text(childLabel)]),
-                el('span', { class: 'fp-tree-meta' }, [text(entry.size > 0 ? formatSize(entry.size) : '')]),
-                el('span', { class: 'fp-tree-date' }, [text(formatDate(entry.modified))]),
-            ]);
-            const dirDelBtn = el('button', {
-                class: 'fp-tree-action danger',
-                title: 'Delete',
-                'aria-label': `Delete the folder ${entry.name}`,
-            }, [text('\u00d7')]);
-            dirDelBtn.addEventListener('click', (e) => { e.stopPropagation(); deleteEntry(entry.path, 'dir'); });
-            item.appendChild(el('span', { class: 'fp-tree-actions' }, [dirDelBtn]));
-            if (isTouch()) item.appendChild(_rowMenuButton(entry, 'dir'));
-            _makeActivatable(item, `Open the folder ${entry.name}`, () => {
-                _wsSearchQuery = '';
-                loadWorkspace({ path: entry.path });
-            });
-            const dirWrap = el('div', { class: 'fp-tree-item-wrap' }, [
-                el('div', { class: 'fp-swipe-delete-bg' }, [text('Delete')]),
-                item,
-            ]);
-            if (isTouch()) _attachSwipeDelete(item, entry.path, 'dir');
-            parent.appendChild(dirWrap);
-        } else {
-            const displayName = _wsSearchQuery ? entry.path : entry.name;
-            const isActive = _state.currentFile?.path === entry.path;
-            const item = el('div', { class: `fp-tree-item file${isActive ? ' active' : ''}` }, [
-                el('span', { class: 'fp-tree-icon' }, [text(isImage(entry.name) ? '\u25A3' : '\u25AB')]),
-                el('span', { class: 'fp-tree-name' }, [text(displayName)]),
-                el('span', { class: 'fp-tree-count' }),
-                el('span', { class: 'fp-tree-meta' }, [text(formatSize(entry.size))]),
-                el('span', { class: 'fp-tree-date' }, [text(formatDate(entry.modified))]),
-            ]);
-
-            const delBtn = el('button', {
-                class: 'fp-tree-action danger',
-                title: 'Delete',
-                'aria-label': `Delete ${entry.name}`,
-            }, [text('\u00d7')]);
-            delBtn.addEventListener('click', (e) => { e.stopPropagation(); deleteEntry(entry.path); });
-            item.appendChild(el('span', { class: 'fp-tree-actions' }, [delBtn]));
-            if (isTouch()) item.appendChild(_rowMenuButton(entry, 'file'));
-
-            _makeActivatable(item, `Open ${displayName}`, () => viewFile(entry.path, 'workspace'));
-            const fileWrap = el('div', { class: 'fp-tree-item-wrap' }, [
-                el('div', { class: 'fp-swipe-delete-bg' }, [text('Delete')]),
-                item,
-            ]);
-            if (isTouch()) _attachSwipeDelete(item, entry.path, 'file');
-            parent.appendChild(fileWrap);
-        }
-    }
+    for (const entry of entries) parent.appendChild(_buildEntryItem(entry, grid));
 }
 
 // ---------------------------------------------------------------------------
@@ -1272,6 +1958,29 @@ function _renderEntries(parent, entries) {
 // listings, which is where the shape is borrowed from.
 let _previewUrl = null;   // the one object URL this panel owns, or null
 let _previewSeq = 0;      // ownership generation for preview loads
+let _saver = null;        // { key, saver }: the open file's pre-fetched copy for Download
+
+// Which folder previews are read from: an incognito session's own (its id),
+// or the shared workspace (null). Set by setWorkspaceScope.
+let _scopeSid = null;
+
+/** `session_id=<id>` for an incognito folder, or '' for the shared workspace. */
+function _scopeQuery(sid = _scopeSid) {
+    return sid ? `session_id=${encodeURIComponent(sid)}` : '';
+}
+
+/** The URL a workspace file is served from, in the given folder. */
+function _wsFileUrl(path, sid = _scopeSid) {
+    const q = _scopeQuery(sid);
+    return `/workspace/${path}${q ? `?${q}` : ''}`;
+}
+
+/** The folder an open file came from. A file with unsaved edits keeps its
+ *  own folder when the session changes under it. */
+function _fileScope(file) {
+    return file && 'scope' in file ? file.scope : _scopeSid;
+}
+
 
 function _releasePreviewUrl() {
     if (!_previewUrl) return;
@@ -1308,6 +2017,8 @@ function _installPreview(file, url = null) {
  * it unconditionally.
  */
 function _disposePreview() {
+    // Leaving the viewer also drops the saver's pre-fetched copy (up to 50 MB).
+    _saver = null;
     if (_previewUrl) {
         _releasePreviewUrl();
         if (_state.currentFile?.type === 'image') {
@@ -1339,10 +2050,55 @@ function _closeViewerFor(path) {
     _state.viewMode = 'tree';
     return true;
 }
+
+/**
+ * Some browsers cannot decode some videos (an iPhone HEVC clip in Chrome or
+ * Firefox on Linux): the sound plays over a black picture, or the video fails
+ * to load. When that happens, ask the server for an H.264 copy and play that.
+ * The poll belongs to the preview that was on screen when it started. It stops
+ * as soon as any other preview takes over or the player leaves the page.
+ */
+function _watchVideoFormat(video, file, viewer) {
+    const gen = _previewSeq;
+    let started = false;
+    const scope = _scopeQuery(_fileScope(file));
+    const q = `/api/workspace/video-preview?path=${encodeURIComponent(file.path)}${scope ? `&${scope}` : ''}`;
+    const gone = () => _previewSuperseded(gen) || !video.isConnected;
+    const fallback = () => {
+        if (started || gone()) return;
+        started = true;
+        const line = el('div', { class: 'fp-binary-hint fp-video-status', role: 'status' }, [
+            text('This browser cannot play this video’s format. Making a copy it can play…'),
+        ]);
+        viewer.appendChild(line);
+        const poll = async () => {
+            if (gone()) return;
+            let res;
+            try { res = await get(`${q}&probe=1`); } catch (e) { res = { status: 'failed', detail: e.message }; }
+            if (gone()) return;
+            if (res.status === 'ready') {
+                video.src = q;   // a new src loads paused at the start
+                line.remove();
+            } else if (res.status === 'failed') {
+                // The download button in the header still gets the original.
+                line.textContent = `Could not make a playable copy: ${res.detail || 'unknown error'}`;
+            } else {
+                setTimeout(poll, 2000);
+            }
+        };
+        poll();
+    };
+    video.addEventListener('loadedmetadata', () => {
+        if (video.getAttribute('src') === file.content && video.videoWidth === 0) fallback();
+    });
+    video.addEventListener('error', () => {
+        if (video.getAttribute('src') === file.content) fallback();
+    });
+}
 // ── end preview ownership ──────────────────────────────────────────────────
 
 async function viewFile(path, source = 'workspace') {
-    const url = `/workspace/${path}`;
+    const url = _wsFileUrl(path);
     // Claiming the generation here is what makes the SECOND click authoritative:
     // from this line on, whatever this call loads is the only thing allowed to
     // reach the viewer, and any earlier load is already obsolete.
@@ -1451,19 +2207,35 @@ function renderViewer(container) {
     // memory API. Offering them here produced a 404 on click.
     const inWorkspace = file.source !== 'memory-file';
 
-    // Open in new browser tab — for browser-viewable file types
+    // Open full screen inside the app — for browser-viewable file types. Not a
+    // new tab: in an installed app that tab is the app's own web view, with no
+    // way back. (page-viewer.js)
     if (inWorkspace && canOpenInBrowser(file.name)) {
         const openBtn = el('button', { class: 'fp-btn' }, [text('open')]);
         openBtn.addEventListener('click', () => {
-            window.open(`/workspace/${file.path}`, '_blank');
+            openPageViewer(_wsFileUrl(file.path, _fileScope(file)), { title: file.name });
         });
         actions.appendChild(openBtn);
     }
 
     if (inWorkspace) {
         const dlBtn = el('button', { class: 'fp-btn' }, [text('download')]);
-        dlBtn.addEventListener('click', () => downloadWorkspaceFile(file.path, file.name));
+        dlBtn.addEventListener('click', () => downloadWorkspaceFile(file.path, file.name, _fileScope(file)));
         actions.appendChild(dlBtn);
+        // A small file already in hand is fetched for the share sheet now, so
+        // the tap can open it without waiting on the network.
+        if (file.type === 'image' || (file.type === 'text' && !file.truncated)) {
+            _saverFor(file.path, file.name, _fileScope(file)).prime();
+        }
+
+        const delBtn = el('button', {
+            class: 'fp-btn danger', title: `Delete ${file.name}`, 'aria-label': `Delete ${file.name}`,
+        }, [text('delete')]);
+        delBtn.addEventListener('click', () => {
+            if (!guardDirty(() => delBtn.click())) return;
+            deleteEntry(file.path, 'file', _fileScope(file));
+        });
+        actions.appendChild(delBtn);
     }
 
     const toolbar = el('div', { class: 'fp-toolbar' }, [
@@ -1482,6 +2254,7 @@ function renderViewer(container) {
     } else if (file.type === 'video') {
         const video = el('video', { src: file.content, controls: '', style: 'max-width: 100%' });
         viewer.appendChild(video);
+        _watchVideoFormat(video, file, viewer);
     } else if (file.type === 'audio') {
         const audio = el('audio', { src: file.content, controls: '', style: 'width: 100%' });
         viewer.appendChild(audio);
@@ -1618,7 +2391,7 @@ function renderEditor(container) {
         class: 'fp-toolbar-back', title: 'Back', 'aria-label': 'Back to the file, discarding unsaved changes',
     }, [icon('arrow-left')]);
     backBtn.addEventListener('click', () => {
-        if (!guardDirty()) return;
+        if (!guardDirty(() => backBtn.click())) return;
         disposeActiveEditor();
         _state.viewMode = 'viewer';
         _state.dirty = false;
@@ -1630,7 +2403,7 @@ function renderEditor(container) {
 
     const cancelBtn = el('button', { class: 'fp-btn' }, [text('cancel')]);
     cancelBtn.addEventListener('click', () => {
-        if (!guardDirty()) return;
+        if (!guardDirty(() => cancelBtn.click())) return;
         disposeActiveEditor();
         _state.viewMode = 'viewer';
         _state.dirty = false;
@@ -1690,7 +2463,7 @@ async function _reloadWorkspaceFile(container) {
     if (!file) return;
     const statusEl = container.querySelector('.fp-editor-status');
     try {
-        const resp = await fetch(`/workspace/${file.path}`, { headers: _authHdr() });
+        const resp = await fetch(_wsFileUrl(file.path, _fileScope(file)), { headers: _authHdr() });
         if (!resp.ok) throw new Error(`${resp.status} ${resp.statusText}`);
         file.content = await resp.text();
         file.mtime = _mtimeOf(resp);
@@ -1714,7 +2487,7 @@ async function saveFile(container, { force = false } = {}) {
     const saveBtn = container.querySelector('.save-btn');
     const pathLabel = container.querySelector('.fp-toolbar-path');
     const content = _activeEditor.getValue();
-    const url = `/workspace/${file.path}`;
+    const url = _wsFileUrl(file.path, _fileScope(file));
 
     // Indicate saving in progress
     if (saveBtn) { saveBtn.disabled = true; saveBtn.textContent = 'saving\u2026'; }
@@ -1782,7 +2555,7 @@ async function saveFile(container, { force = false } = {}) {
 // File operations
 // ---------------------------------------------------------------------------
 
-async function deleteEntry(path, type = 'file') {
+async function deleteEntry(path, type = 'file', sid = _scopeSid) {
     const name = path.split('/').pop() || path;
     const go = await confirmDanger({
         title: type === 'dir' ? `Delete the folder "${name}"?` : `Delete "${name}"?`,
@@ -1796,9 +2569,13 @@ async function deleteEntry(path, type = 'file') {
     });
     if (!go) return;
     try {
-        await del(`/workspace/${path.split('/').map(encodeURIComponent).join('/')}`);
+        const scope = _scopeQuery(sid);
+        await del(`/workspace/${path.split('/').map(encodeURIComponent).join('/')}${scope ? `?${scope}` : ''}`);
         _closeViewerFor(path);
-        await loadWorkspace({ path: _wsCurrentPath });
+        // A file open from another folder (the session changed under it) is
+        // not in the listing on screen; only the viewer has to go.
+        if (sid === _scopeSid) await loadWorkspace({ path: _wsCurrentPath });
+        else renderCurrentTab();
     } catch (e) {
         notify('error', `Could not delete ${path}: ${e.message || e}`);
     }
@@ -1817,6 +2594,7 @@ function _attachSwipeDelete(item, path, type) {
     };
 
     item.addEventListener('touchstart', (e) => {
+        if (_wsSelectMode) { tracking = false; return; }   // a tap selects now
         const touch = e.touches[0];
         startX = touch.clientX;
         startY = touch.clientY;
@@ -1884,6 +2662,7 @@ function triggerUpload() {
                 // were standing — so a file dropped into a folder simply was
                 // not there afterwards. (S12)
                 if (_wsCurrentPath) formData.append('path', _wsCurrentPath);
+                if (_scopeSid) formData.append('session_id', _scopeSid);
                 const resp = await fetch('/api/upload', {
                     method: 'POST', body: formData, headers: _authHdr(),
                 });
@@ -2185,7 +2964,7 @@ function renderSearchResults(listEl) {
  * it. Sent alongside base_mtime, which older servers still answer. (S05)
  */
 async function openMemoryFile(name, { edit = false } = {}) {
-    if (!guardDirty()) return;
+    if (!guardDirty(() => openMemoryFile(name, { edit }))) return;
     try {
         const data = await get(`/api/memory/files/${encodeURIComponent(name)}`);
         if (data.error) { notify('error', data.error); return; }
@@ -2216,7 +2995,7 @@ function renderMemoryEditor(container) {
         'aria-label': 'Back to the memory file, discarding unsaved changes',
     }, [icon('arrow-left')]);
     const leave = () => {
-        if (!guardDirty()) return;
+        if (!guardDirty(leave)) return;
         disposeActiveEditor();
         _state.viewMode = 'viewer';
         _state.dirty = false;
@@ -2838,7 +3617,7 @@ function renderSkillEditor(container) {
         class: 'fp-toolbar-back', title: 'Back', 'aria-label': 'Back to the skill, discarding unsaved changes',
     }, [icon('arrow-left')]);
     backBtn.addEventListener('click', () => {
-        if (!guardDirty()) return;
+        if (!guardDirty(() => backBtn.click())) return;
         disposeActiveEditor();
         _state.viewMode = 'viewer';
         _state.dirty = false;
@@ -2850,7 +3629,7 @@ function renderSkillEditor(container) {
 
     const cancelBtn = el('button', { class: 'fp-btn' }, [text('cancel')]);
     cancelBtn.addEventListener('click', () => {
-        if (!guardDirty()) return;
+        if (!guardDirty(() => cancelBtn.click())) return;
         disposeActiveEditor();
         _state.viewMode = 'viewer';
         _state.dirty = false;
@@ -3031,38 +3810,51 @@ async function deleteSkill(name) {
 function initResize(handle) {
     let startX = 0;
     let startWidth = 0;
+    let dragging = false;
 
-    handle.addEventListener('mousedown', (e) => {
-        // Drag-to-resize is a mouse affordance; touch.css hides the handle at
-        // every width, so nothing on a finger device should arm it.
-        if (isTouch()) return;
+    // Pointer events, so one listener serves a mouse, a finger and a pencil.
+    // The compact tier makes the panel full-screen: no edge to drag there.
+    // On a docked tablet the handle is a 24px strip with a grip (touch.css).
+    handle.addEventListener('pointerdown', (e) => {
+        if (isCompact() || (e.pointerType === 'mouse' && e.button !== 0)) return;
         e.preventDefault();
+        dragging = true;
         startX = e.clientX;
         startWidth = _panel.offsetWidth;
+        // Capture, so a finger that outruns the strip keeps reporting here.
+        try { handle.setPointerCapture(e.pointerId); } catch { /* pointer gone */ }
         handle.classList.add('dragging');
         document.body.classList.add('fp-resizing');
-
-        const onMove = (e) => {
-            const delta = startX - e.clientX;
-            const newWidth = Math.min(
-                Math.max(MIN_WIDTH, startWidth + delta),
-                window.innerWidth * 0.6
-            );
-            _panel.style.width = newWidth + 'px';
-            _state.width = newWidth;
-        };
-
-        const onUp = () => {
-            handle.classList.remove('dragging');
-            document.body.classList.remove('fp-resizing');
-            document.removeEventListener('mousemove', onMove);
-            document.removeEventListener('mouseup', onUp);
-            saveState();
-        };
-
-        document.addEventListener('mousemove', onMove);
-        document.addEventListener('mouseup', onUp);
     });
+    handle.addEventListener('pointermove', (e) => {
+        if (!dragging) return;
+        const delta = startX - e.clientX;
+        const newWidth = Math.round(Math.min(
+            Math.max(MIN_WIDTH, startWidth + delta),
+            window.innerWidth * 0.6
+        ));
+        _panel.style.width = newWidth + 'px';
+        _state.width = newWidth;
+    });
+    const endDrag = (e) => {
+        if (!dragging) return;
+        dragging = false;
+        try { if (handle.hasPointerCapture(e.pointerId)) handle.releasePointerCapture(e.pointerId); } catch { /* gone */ }
+        // The stylesheet's min/max may have held the panel short of the
+        // number asked for; store what is actually on screen. Read it while
+        // body.fp-resizing still turns the width transition off: once the
+        // class goes, the last inline width would animate in and this read
+        // would catch it halfway.
+        _state.width = Math.round(_panel.offsetWidth) || _state.width;
+        handle.classList.remove('dragging');
+        document.body.classList.remove('fp-resizing');
+        saveState();
+    };
+    handle.addEventListener('pointerup', endDrag);
+    handle.addEventListener('pointercancel', endDrag);
+    // Safari before pointer-capture-aware touch-action: stop the page
+    // scrolling under a drag that started on the strip.
+    handle.addEventListener('touchmove', (e) => { if (dragging) e.preventDefault(); }, { passive: false });
 
     // Double-click resets to default
     handle.addEventListener('dblclick', () => {

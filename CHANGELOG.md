@@ -1,5 +1,174 @@
 # Changelog
 
+## v3.5.0 — 2026-12-04
+
+Minor release on `main` as `v3.5.0`; application and API version: `3.5.0`.
+Three migrations, all forward-only: v46 `messages.reasoning`, v47
+`sessions.reasoning_effort`, v48 `sessions.incognito_root` and
+`sessions.purging_at`. The memory database gains a `memory_moves` table on
+start. New dependencies: `Pillow`, `pyte`; the Docker image adds
+`tesseract-ocr`. One changed default: `llm_session_timeout` 1800 → 0. Two new
+tools: `terminal`, `browser`. New routes: `GET /api/sessions/{id}/privacy`,
+`GET /api/workspace/thumb`, `GET /api/workspace/video-preview`,
+`POST /api/workspace/zip`, `GET /api/workspace/zip/{ticket}`,
+`POST /api/workspace/archive`, `POST /api/workspace/move`,
+`GET /wsview/{grant}/{path}`. New SSE events: `stream.reasoning`,
+`incognito.egress`. Reflect no longer re-runs turns (`reflect_llm_retry`,
+default off). See docs/upgrade.md.
+
+- Incognito sessions. Start one with the eye-off button beside "+ new" or
+  `/incognito`. Memory is read-only for it, and no background pass reads it.
+  Its files, uploads, tool output and worker reports stay in
+  `data/incognito/<id>/`. Delete removes that folder and every database row
+  of the session and its workers, and overwrites the freed space. It is not
+  in transcript search, in backups or in the server log. It cannot be
+  pinned, archived or put in a space.
+- An incognito chat says where its text goes. A bar above the composer says
+  it is only as private as the place the model runs. The chat shows a
+  notice the first time text leaves this machine (model, search, web host,
+  tool server), on every model failover, and when a tool leaves something
+  that stays after delete (a scheduled job, a gate, a tool server, a
+  package). Only the memory-write tools are refused; everything else runs.
+  See [docs/security.md](docs/security.md#incognito-sessions) for the limits.
+
+- Reasoning models on a self-hosted OpenAI-compatible server (Inkling 2 Mini
+  on vLLM). The reasoning is read apart from the answer (`reasoning`, or
+  `reasoning_content` on older servers), stored with the assistant message
+  in the new `messages.reasoning` column, and sent back to the same model on
+  later requests, tool rounds included, as the model expects. It is never
+  sent to a different model, to api.openai.com or to OpenRouter. Search,
+  reflect, titles, memory, summaries and exports still read the answer
+  only. Context trim drops old reasoning before it drops any message.
+- The chat shows the thinking as a folded "Thinking" block above the answer
+  or the tool calls it led to: live while it streams, and again on reload.
+  OpenRouter and Ollama (`ollama_think`) reasoning shows the same way.
+- No 16K output clamp on self-hosted servers. Each request asks for
+  `max_tokens` plus reasoning headroom for the effort (8K up to `medium`,
+  16K for `high` or the default, 32K for `xhigh`/`max`). The total is cut
+  to fit the model window from `/v1/models` (`max_model_len`), so prompt
+  plus output never exceeds it. A small one-shot budget (scout, titles,
+  JSON helpers) is no longer eaten by reasoning. api.openai.com keeps the
+  16K clamp.
+- `reasoning_effort` / `reasoning_effort_background` (Settings → LLM
+  Providers) send `reasoning_effort` to a self-hosted server. Empty (the
+  default) omits it and the model's own default applies.
+- A response cut off while the model was still thinking
+  (`finish_reason=length`, no content) is logged as a warning that names the
+  cause, instead of passing as an empty answer.
+- A keyless self-hosted server's models reach the model registry with
+  their real window. The adapter sent `Authorization: Bearer ` with no key,
+  which httpx rejects, and cached the failed `/models` fetch as an empty
+  list until restart. Budgets then fell back to `context_budget` and
+  `max_tokens`. No header is sent without a key now, and a failed fetch is
+  retried after 30 s.
+- Changing `openai_base_url` in Settings takes effect at once. Only the
+  Ollama and OpenRouter URLs used to rebuild the LLM router, so the OpenAI
+  provider kept the old URL: ConnectError on every call, then the paid
+  fallback. Setting `OPENAI_API_KEY` or `OPENROUTER_API_KEY` in Settings
+  rebuilds it too. Every rebuild now re-reads the model list. Before, a
+  rebuilt router's registry stayed empty until restart, and bare model
+  names went to Ollama.
+- Pictures show in the chat. A workspace image in an answer
+  (`![a dog](generated_images/dog.png)`) is a small thumbnail; several in a
+  row form a grid of square tiles, two across for 2 or 4 pictures and three
+  across otherwise. Click one for the full-size viewer: arrow keys step
+  through the pictures of that message, with open-in-tab and download.
+  The path may be workspace-relative or carry the `/workspace/` prefix.
+  Before, a relative path did not load and a large image ran wider than
+  the column.
+- An image you attach to a message shows under it as a thumbnail and opens
+  in the same viewer.
+- Only raster images inside the workspace are treated this way. Remote
+  images stay blocked by the page CSP, and SVG is left as it was.
+- Reasoning effort per session. Pick it in the model menu, or send
+  `reasoning_effort` to `PATCH /api/sessions/{id}`; `""` or `null` returns
+  the session to the setting. It applies from the next turn.
+- Two new tools, both `dangerous`. `terminal` runs a program on a real
+  pseudo-terminal and keeps it open between calls (ssh, REPLs, installers,
+  full-screen text UIs) and returns the screen as text. `browser` keeps a
+  web page open to click, type, log in, take screenshots and run script,
+  including pages drawn on a canvas. Input is text with named keys
+  (`ls -la<enter>`, `<ctrl-c>`). A parent and its workers can share what
+  either opened. A repeated `open` returns the one already open. New
+  settings: `terminal_enabled`, `terminal_max_per_session`,
+  `terminal_idle_timeout_s`, `terminal_max_lifetime_s`,
+  `browser_max_sessions`, `browser_session_idle_s`. New dependency: `pyte`.
+- Reflect is a debrief. An LLM verdict no longer re-runs a turn in any
+  session type (`reflect_llm_retry`, default `false`). Reflect records the
+  outcome, up to `reflect_max_lessons` (3) lessons as memory entries of type
+  `lesson`, and user observations. Deterministic gates stay the automatic
+  retry, and a worker that never wrote a named output file gets one retry
+  (`worker_deliverable_retry`). Worker result headers come from
+  deterministic checks (`worker_checks_enabled`). Reflect bell
+  notifications are off (`reflect_notify`). Reflect asks for JSON output
+  (`reflect_json_mode`).
+- A stopped worker is reported by what it did. Its parent hears how it
+  ended, how many tool calls it made, its last progress notes and the files
+  it wrote, with `resume_worker` as the way forward, instead of "NO OUTPUT".
+- Explorer: thumbnails for pictures and videos, and a grid view. Select
+  several entries (Ctrl/Cmd-click, Shift-click, a drag box, Ctrl+A; on
+  touch a long press or **Select**) and download them as a .zip (a
+  single-use link that expires after 5 minutes), move them, archive them
+  into a .zip in the folder, or delete them. New dependency: `Pillow`.
+- Files open in an in-app viewer with Close and Delete. On touch devices
+  and in the installed app, saving hands the file to the share sheet. A
+  video the browser cannot decode (HEVC) plays from an H.264 copy made with
+  ffmpeg; the original is not changed.
+- Chat: workspace video and audio get inline players, and an HTML or SVG
+  page gets a click-to-load "Preview here". Links the agent writes as
+  localhost URLs, container paths or `file://` URLs open from this server.
+- Workspace HTML pages run their scripts. Every workspace file is served in
+  a CSP sandbox without `allow-same-origin`, so a page cannot read the app's
+  token and sends no auth cookie. An HTML page redirects to a signed
+  `/wsview/` link that reads only the page's own folder and expires after
+  1 hour. PDFs render in the viewer.
+- A signed-out browser load of `/workspace/...` goes to sign-in, then on to
+  the file.
+- The agent's web tools (`http_get`, `browse_web`, `browser`) and the
+  notification webhook connect through a local egress proxy. It resolves a
+  name once and connects only to an address it checked. Every address that
+  is not globally routable is refused, 100.64.0.0/10 included; loopback is
+  allowed only in localhost mode. On this server's own port, only
+  `/workspace/` paths are reachable.
+- Host check against DNS rebinding. Localhost mode refuses a Host that is
+  not `localhost`, an IP address or a `cors_origins` host. Network mode
+  trusts loopback only for those hosts. The app page sends
+  `X-Frame-Options: DENY` and `frame-ancestors 'none'`.
+- The bash denylist checks every command in a line (`;`, `&&`, newlines,
+  subshells, `$( )`, backticks, `eval`), and judges each `rm` on its own
+  flags. Lines typed into `terminal` pass the same check.
+- Scratch files: bash, jobs, terminals and gates get
+  `TMPDIR=<workspace>/tmp`. Snooze deletes entries untouched for
+  `workspace_tmp_retention_days` (3). `rm -rf /tmp/<dir>` is refused.
+- A message sent mid-turn stops a bash command that has run
+  `shell_user_interrupt_after_s` (15 s) or more. Partial output is kept.
+- Long batch turns: `llm_session_timeout` defaults to 0 (no cap),
+  `goal_create` is a native tool, and compaction can fold part of
+  the live turn.
+- Images: `image_max_edge` (2048) scales a picture before it is sent, and
+  `image_max_per_prompt` caps pictures per prompt. `view_image` calls in one
+  round arrive together.
+- `ollama_chat_enabled=false` keeps an embeddings-only Ollama's chat models
+  out of the model registry.
+- Memory: every sweep move goes through one ledgered path, which ends
+  split/reroute churn (`memory_move_cooldown_days`, `memory_move_breaker`,
+  `memory_reroute_high_cap`, `memory_compact_files_per_cycle`). Recall ranks
+  hits by meaning, not by entry-type volume. Profile facts come only from
+  your own sessions, through one write gate and a merge pass (`profile_*`).
+- Lessons at the moment of need: a past-lesson hint on a matching tool
+  error, a `[KNOWN PITFALLS]` block in the scout report, and a map of
+  missing commands and blocked hosts (`lesson_hints_enabled`,
+  `lesson_pitfalls_enabled`, `capability_map_enabled`).
+- The sidebar opens with Today open and every other group folded. A fresh
+  load opens the running conversation (a running worker opens its parent).
+  Archiving a session archives its workers and RLM runs too.
+- Phone and tablet: on a docked tablet the sidebar and Explorer edges
+  resize by finger; dialogs stay clear of the iOS keyboard; a PDF in the
+  viewer has a Share button on touch.
+- Contributors: `.githooks` and `scripts/privacy_scan.py` block personal
+  data and secrets before a commit (docs/dev/contributing.md).
+
+
 ## v3.4.2 — 2026-11-04
 
 Patch release on `main` as `v3.4.2`; application and API version: `3.4.2`.
@@ -387,7 +556,7 @@ Credits: built by Calvin ([@calvincs](https://github.com/calvincs)) with Claude 
   - **Phantom coalesced catch-ups.** The boot-time missed-run counter rebuilt the cron grid with a hardcoded UTC timezone while live job triggers run on the container's local zone (`from_crontab` with no tz → America/Chicago) — five hours of every day the two grids disagreed, and any restart in that gap dispatched a catch-up for a slot that had already fired (the 17:00 UTC slot completed at 17:03; an 18:30 UTC deploy restart "coalesced" a nonexistent 18:00 UTC slot, spawning a spurious run and run-numbering confusion). `_count_missed_fires` now counts on the job's own live `job.trigger`, so the grids can never disagree, DST included.
   - **remember() honored over content gravity.** `_resolve_file_name` filtered its exact-match candidates to `entry_count > 0`, making an explicitly named EMPTY file invisible — its first entry could never land by name — and the content-dominance step then hijacked the write to whichever file already held similar entries, self-reinforcing with every mis-route (pernix.findings sat at 0 entries while 4 runs' findings were silently diverted to a look-alike file; reflect burned two retries on it). Exact match now sees all known files (explicit writes to archived files still flow to add_entry's revive path), and a valid explicit name that matches nothing existing is honored instead of content-routed: an explicit target is a contract, not a hint. Content-based placement still decides when no file is named.
 
-- feat(refine,skills,snooze,db): skill self-healing — when a skill fails and a session finds a workaround, the loop that folds the workaround back into the skill now actually fires (audit of session 83dc931a8596: youtube-whisper failed 5×, the CPU-on-aibox workaround succeeded, and the skill was only fixed because the user asked — zero refine proposals had ever reached the table). Five pieces:
+- feat(refine,skills,snooze,db): skill self-healing — when a skill fails and a session finds a workaround, the loop that folds the workaround back into the skill now actually fires (audit of session 83dc931a8596: youtube-whisper failed 5×, the CPU-on-llm-host workaround succeeded, and the skill was only fixed because the user asked — zero refine proposals had ever reached the table). Five pieces:
   - **Multi-signal skill attribution.** `_identify_active_skill` detected only `load_skill` tool calls, but scout-planned sessions run skill scripts directly and never call it — so refine silently dropped every proposal it wrote. It now also attributes from `skills/<name>/` path references across assistant/tool/scout messages and from registered skill names in the scout plan, validated against the registry (a stray path can't route a proposal to a nonexistent skill). `load_skill` still outranks both.
   - **Re-armable refine watermarks** (migration v32). `refined:{sid}` stores the max message id seen at selection instead of a timestamp — a session that grows (ask_user answered, resumed, workaround found late) qualifies again instead of being one-shot graded mid-story. Legacy ISO watermarks convert to "processed up to now" so nothing re-refines on deploy. Refine's selection also stops treating `awaiting_user`/`awaiting_workers` as idle: mid-task pauses aren't finished stories, and the re-arm makes waiting safe. Proposals dedupe against existing non-rejected rows per skill so re-refines can't mint the same change twice.
   - **Failure-arc evidence.** Refine's prompt saw only the last 8000 transcript chars — a long session's failure→workaround arc never fit. Failing tool/job results (Error prefix, `state=failed`, tracebacks, non-zero `exit=`) are now extracted chronologically (re-polls deduplicated), paired with the assistant intent that preceded them, and pinned into the prompt with a machine-signal line ("N failures then success — the workaround is what the skill is missing") alongside the original task and the tail.

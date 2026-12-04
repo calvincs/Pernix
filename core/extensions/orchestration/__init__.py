@@ -141,6 +141,12 @@ def spawn_worker(
             if provider == "ollama" and "/" not in model:
                 # Bare name routed to Ollama — check if Ollama actually has it
                 info = registry.get_model_info(model)
+                if not info and not getattr(settings, "ollama_chat_enabled", True):
+                    known = ", ".join(sorted(m.id for m in registry.all_models())[:30])
+                    return (
+                        f"Error: Model '{model}' is not available. Leave `model` empty to use the "
+                        f"default model, or pick one of: {known}."
+                    )
                 if not info:
                     return (
                         f"Error: Model '{model}' not found in Ollama or OpenRouter. "
@@ -376,6 +382,124 @@ def _worker_has_output(wid: str) -> bool:
     return any(m["role"] == "assistant" and m.get("content") for m in messages)
 
 
+# How a run that left no written result ended, in words a parent can act on.
+_END_PHRASES = {
+    "cancelled": "was CANCELLED (stopped by the user or by its parent) — it did not fail",
+    "round_ceiling": "hit its round limit",
+    "budget_exhausted": "ran out of its time or token budget",
+    "stuck_loop": "was stopped as stuck in a loop",
+    "compaction_failed": "ended when its context could not be compacted",
+    "scout_error": "ended on a planning error",
+    "error": "ended on an error",
+}
+_FILE_WRITERS = ("file_write", "file_edit", "multiedit")
+
+
+def _work_evidence(wid: str) -> dict:
+    """What a worker DID, read from its tool calls: how many it made, the
+    progress notes it sent its parent, the files it wrote.
+
+    "Output" used to mean one thing — an assistant message with text in it. A
+    worker on a model that puts nothing but tool calls in its replies made 58
+    of them, cleared three stages of its task, sent two progress notes and
+    wrote 35 files; then its turn was cancelled from the UI, and its parent
+    was told it "produced NO OUTPUT" and "finished with no output". The parent
+    took that for a failure, threw away the worker's working driver and
+    rebuilt it four times (2026-11-18). No text is not no work.
+    """
+    calls = 0
+    notes: list[str] = []
+    files: list[str] = []
+    try:
+        messages = db.get_messages(wid)
+    except Exception:
+        messages = []
+    for m in messages:
+        if m.get("role") != "assistant" or not m.get("tool_calls"):
+            continue
+        raw = m["tool_calls"]
+        try:
+            tcs = json.loads(raw) if isinstance(raw, str) else raw
+        except (ValueError, TypeError):
+            continue
+        for tc in tcs if isinstance(tcs, list) else []:
+            if not isinstance(tc, dict):
+                continue
+            calls += 1
+            name = tc.get("name") or ""
+            args = tc.get("arguments")
+            try:
+                args = json.loads(args) if isinstance(args, str) else args
+            except (ValueError, TypeError):
+                args = None
+            if not isinstance(args, dict):
+                continue
+            if name == "use_tool" and isinstance(args.get("arguments"), dict):
+                name, args = str(args.get("name") or ""), args["arguments"]
+            if name == "notify_parent":
+                note = str(args.get("message") or args.get("findings_summary") or "").strip()
+                if note:
+                    notes.append(note)
+            elif name in _FILE_WRITERS:
+                path = str(args.get("path") or args.get("file_path") or "").strip()
+                if path and path not in files:
+                    files.append(path)
+    return {"calls": calls, "notes": notes, "files": files}
+
+
+def _silent_end(wid: str, term_reason: str | None = None) -> tuple[str, dict]:
+    """(kind, evidence) for a finished worker with no written result.
+
+    kind is "cancelled" (someone stopped it), "worked" (it made tool calls but
+    wrote no result) or "empty" (nothing at all).
+    """
+    evidence = _work_evidence(wid)
+    if term_reason is None:
+        term_reason, _ = worker_termination_reason(wid)
+    evidence["reason"] = term_reason or ""
+    if term_reason == "cancelled":
+        return "cancelled", evidence
+    return ("worked" if evidence["calls"] else "empty"), evidence
+
+
+def _evidence_counts(evidence: dict) -> str:
+    parts = [f"{evidence['calls']} tool call(s)"]
+    if evidence["notes"]:
+        parts.append(f"{len(evidence['notes'])} progress note(s)")
+    if evidence["files"]:
+        parts.append(f"{len(evidence['files'])} file(s) written")
+    return ", ".join(parts)
+
+
+def _silent_end_report(worker_id: str, kind: str, evidence: dict) -> str:
+    """get_worker_result's answer for a worker that left no written result."""
+    wid = worker_id[:8]
+    phrase = _END_PHRASES.get(evidence.get("reason") or "", "")
+    if kind == "cancelled":
+        head = f"Worker {wid} {_END_PHRASES['cancelled']}. It wrote no final result because it was stopped mid-work."
+    elif phrase:
+        head = f"Worker {wid} {phrase} before it wrote a final result."
+    else:
+        head = f"Worker {wid} ended without writing a final result."
+    lines = [head, f"What it did before that: {_evidence_counts(evidence)}."]
+    if evidence["notes"]:
+        lines.append("Its last progress notes to you (already in your history):")
+        lines.extend(f"- {n[:400]}" for n in evidence["notes"][-3:])
+    if evidence["files"]:
+        shown = evidence["files"][-12:]
+        lines.append("Files it wrote (read these before redoing anything): " + ", ".join(shown))
+        if len(evidence["files"]) > len(shown):
+            lines.append(f"(+{len(evidence['files']) - len(shown)} earlier file(s))")
+    lines.append(
+        "Its work is NOT lost and nothing here says its approach was wrong. To continue from where it "
+        "stopped, call resume_worker. get_worker_transcript shows its last steps."
+    )
+    task = next((m.get("content", "") for m in db.get_messages(worker_id) if m["role"] == "user"), "")
+    if task:
+        lines.append(f"Original task: {task[:_TASK_PREVIEW_CHARS]}")
+    return "\n".join(lines)
+
+
 def _worker_has_live_process(w) -> bool:
     """True when the worker still has a subprocess of its own running."""
     if w is None:
@@ -404,6 +528,51 @@ def _worker_idle_seconds(w) -> int:
         return int(w.idle_seconds)
     except Exception:
         return 0
+
+
+# A worker counts as slow on its model when it waits this long with nothing
+# back, or when its replies so far took this long each on average.
+_SLOW_MODEL_WAIT_S = 180
+_SLOW_MODEL_PER_REPLY_S = 300
+
+
+def _model_progress(wid: str, worker_obj, row: dict | None, idle: int) -> list[str]:
+    """Status parts that say how a running worker is doing with its model.
+
+    "processing | idle 322s" did not say why. Three workers ran on a model
+    that needed about 20 minutes per reply; the parent could not see that,
+    waited 36 minutes on them and got nothing. The line now names a model the
+    parent chose, counts the replies, and says what to do when the model is
+    too slow.
+    """
+    parts: list[str] = []
+    try:
+        model = (getattr(worker_obj, "model_override", None) or (row or {}).get("model_override") or "").strip()
+        replies = sum(1 for m in db.get_messages(wid) if m.get("role") == "assistant")
+        created = (row or {}).get("created_at") or ""
+        age = 0
+        if created:
+            from datetime import datetime, timezone
+
+            age = max(0, int((datetime.now(timezone.utc) - datetime.fromisoformat(created)).total_seconds()))
+        if model:
+            parts.append(f"model {model}")
+        parts.append(f"{replies} model repl{'y' if replies == 1 else 'ies'} in {age}s")
+        if worker_obj is not None and _worker_has_live_process(worker_obj):
+            return parts
+        slow = (replies == 0 and idle >= _SLOW_MODEL_WAIT_S) or (
+            replies > 0 and idle >= _SLOW_MODEL_WAIT_S and age / replies >= _SLOW_MODEL_PER_REPLY_S
+        )
+        if slow and model:
+            parts.append(
+                f"SLOW MODEL: '{model}' is too slow for this worker. More waiting will not help. "
+                "Call cancel_worker, then spawn it again without `model`, or do this part yourself"
+            )
+        elif slow:
+            parts.append("no reply from the model for a long time; check it with get_worker_transcript")
+    except Exception as e:  # noqa: BLE001 — a status line must never fail the check
+        logger.debug("worker model progress skipped for %s: %s", wid, e)
+    return parts
 
 
 def check_workers(_context: dict | None = None, _filter_ids: list | None = None) -> str:
@@ -496,13 +665,22 @@ def check_workers(_context: dict | None = None, _filter_ids: list | None = None)
             parts.append(f"ERROR: {worker_obj.error[:100]}")
             failed += 1
         elif truly_done and not _worker_has_output(wid):
-            parts.append("WARNING: no output produced")
+            _kind_of_end, _evidence = _silent_end(wid)
+            if _kind_of_end == "cancelled":
+                parts.append(
+                    f"CANCELLED before it wrote a result ({_evidence_counts(_evidence)}) — stopped, not failed"
+                )
+            elif _kind_of_end == "worked":
+                parts.append(f"ended without a written result ({_evidence_counts(_evidence)})")
+            else:
+                parts.append("WARNING: no output produced")
             empty += 1
         if v2 not in (sv2.SessionStateV2.IDLE_READY, sv2.SessionStateV2.AWAITING_USER):
             # A live subprocess is work in progress, not silence.
             parts.append("running subprocess" if _worker_has_live_process(worker_obj) else f"idle {idle}s")
+            parts.extend(_model_progress(wid, worker_obj, _row, idle))
 
-        lines.append(f"- {wid[:8]} \"{title}\": {' | '.join(parts)}")
+        lines.append(f"- {wid} \"{title}\": {' | '.join(parts)}")
 
     header = f"Workers: {done}/{len(wid_list)} done"
     if failed:
@@ -563,6 +741,9 @@ class TrustState:
     stale_seq: int = 0
     modified: bool = False
     retired: list = field(default_factory=list)
+    # "checks" when the grade is core/worker_checks' deterministic record;
+    # the legacy LLM grade's reflect_mode ("sync"/"deferred") otherwise.
+    source: str = ""
 
     _CAPS = ("round_ceiling", "stuck_loop", "budget_exhausted")
 
@@ -597,6 +778,18 @@ class TrustState:
     def verification_note(self) -> str:
         """What the grader said about THIS run's output. Empty only for a
         clean, current, verified pass."""
+        # Deterministic checks (core/worker_checks.py) — no LLM involved.
+        if self.verdict == "flagged":
+            return (
+                f"# CHECKS FLAGGED (deterministic checks, not a model's opinion)\n"
+                f"# {self.reasoning or '(no detail recorded)'}\n"
+                f"# Use get_worker_transcript({self.worker_id[:12]!r}) to see what happened before "
+                f"relying on this output.\n"
+            )
+        if self.verdict == "unchecked":
+            # Nothing applied (no named output file, no gate). That is not a
+            # problem with the work, so it is not reported as one.
+            return ""
         if self.verdict == "escalate":
             return (
                 f"# ESCALATED (worker reflect: verdict=escalate)\n"
@@ -684,6 +877,7 @@ def worker_trust(
         stale_seq=stale_seq,
         modified=include_history and _report.graded_artifact_changed(worker_id, ref),
         retired=_report.retired_reports(worker_id) if include_history else [],
+        source=grade.get("reflect_mode", "") or "",
     )
 
 
@@ -724,6 +918,43 @@ def _next_step(worker_id: str) -> str:
     return f"{note}\nOriginal task: {task[:_TASK_PREVIEW_CHARS]}" if task else note
 
 
+def _resolve_worker_id(worker_id: str, _context: dict | None = None) -> tuple[str, str]:
+    """(full_id, error) for a worker id the model may have shortened.
+
+    check_workers used to print 8-char ids and every lookup here is exact, so
+    get_worker_result("a10d83a0") matched nothing and answered "finished with
+    no output" about a worker that had written a passing report (session
+    c8152c896a11). An exact id — any session, worker or not — passes through
+    untouched. Otherwise a unique prefix of this parent's own workers resolves;
+    no match or several matches is an explicit error, never a guess.
+    """
+    wid = (worker_id or "").strip()
+    if not wid:
+        return wid, "Error: worker_id is required."
+    from sessions.manager import get_manager
+
+    manager = get_manager()
+    try:
+        if manager.get(wid) is not None or db.get_session(wid):
+            return wid, ""
+    except Exception:
+        return wid, ""
+    parent_id = (_context or {}).get("session_id", "")
+    if not parent_id:
+        return wid, ""
+    try:
+        parent = manager.get(parent_id)
+        inventory = manager.worker_inventory(parent) if parent is not None else db.worker_child_ids(parent_id)
+    except Exception:
+        return wid, ""
+    matches = [w for w in inventory if w.startswith(wid)] if len(wid) >= 6 else []
+    if len(matches) == 1:
+        return matches[0], ""
+    if len(matches) > 1:
+        return wid, f"Error: worker id '{wid}' matches {len(matches)} workers ({', '.join(matches)}). Use the full id."
+    return wid, f"Error: no worker of this session matches id '{wid}'. Call check_workers for the full ids."
+
+
 def get_worker_result(worker_id: str, _context: dict | None = None) -> str:
     """Get the final output from a completed worker.
 
@@ -732,6 +963,9 @@ def get_worker_result(worker_id: str, _context: dict | None = None) -> str:
     bytes that grade read. A verdict from an earlier run is reported as
     history, never applied as certification.
     """
+    worker_id, _id_err = _resolve_worker_id(worker_id, _context)
+    if _id_err:
+        return _id_err
     from core.extensions.orchestration import report as _report
 
     # Typed-kind deterministic gate (Feature 4): a cheap, unambiguous check of
@@ -833,6 +1067,9 @@ def get_worker_result(worker_id: str, _context: dict | None = None) -> str:
                 f"Worker {worker_id[:8]} is still running, so it has no result yet. "
                 "Call await_workers to wait for it."
             )
+    _kind_of_end, _evidence = _silent_end(worker_id, term_reason)
+    if _kind_of_end != "empty":
+        return _silent_end_report(worker_id, _kind_of_end, _evidence)
     return f"Worker {worker_id[:8]} finished with no output.{_next_step(worker_id)}"
 
 
@@ -893,6 +1130,9 @@ def get_worker_transcript(
     message_id: return exactly that one message, in full and unclipped. This
         is what a `[clipped ...]` pointer tells the caller to call.
     """
+    worker_id, _id_err = _resolve_worker_id(worker_id, _context)
+    if _id_err:
+        return _id_err
     try:
         messages = db.get_messages(worker_id)
     except Exception as e:
@@ -1299,16 +1539,32 @@ def await_workers(
             for wid in worker_snapshot:
                 w = manager.get(wid)
                 if w and w.error:
-                    fail_ids.append(wid[:8])
+                    fail_ids.append(wid)
                 elif not _worker_has_output(wid):
-                    empty_ids.append(wid[:8])
+                    empty_ids.append(wid)
             result = check_workers(_context=_context, _filter_ids=worker_snapshot)
             if min_satisfied and not all_done:
                 result = f"[Partial: {done_count}/{len(worker_snapshot)} done]\n" + result
             if fail_ids:
                 result += f"\n⚠ {len(fail_ids)} FAILED: {', '.join(fail_ids)} — call get_worker_result on each for its task and next step."
             if empty_ids:
-                result += f"\n⚠ {len(empty_ids)} produced NO OUTPUT: {', '.join(empty_ids)} — call get_worker_result on each for its task and next step."
+                ends = {wid: _silent_end(wid)[0] for wid in empty_ids}
+                cancelled_ids = [wid for wid in empty_ids if ends[wid] == "cancelled"]
+                worked_ids = [wid for wid in empty_ids if ends[wid] == "worked"]
+                nothing_ids = [wid for wid in empty_ids if ends[wid] == "empty"]
+                if cancelled_ids:
+                    result += (
+                        f"\n⚠ {len(cancelled_ids)} CANCELLED before writing a result: {', '.join(cancelled_ids)} — "
+                        "stopped by the user or the parent, NOT a failure. Its work so far stands: call "
+                        "get_worker_result to see what it did, resume_worker to continue it."
+                    )
+                if worked_ids:
+                    result += (
+                        f"\n⚠ {len(worked_ids)} ended without a written result: {', '.join(worked_ids)} — it did "
+                        "work (see the tool-call counts above). Call get_worker_result for what it did and how it ended."
+                    )
+                if nothing_ids:
+                    result += f"\n⚠ {len(nothing_ids)} produced NO OUTPUT: {', '.join(nothing_ids)} — call get_worker_result on each for its task and next step."
             return result
 
         if stalled:
@@ -1393,6 +1649,9 @@ def message_worker(worker_id: str, message: str, _context: dict | None = None) -
       * CANCELLING → rejected with a clear error; the user must re-prompt
         after cancel completes.
     """
+    worker_id, _id_err = _resolve_worker_id(worker_id, _context)
+    if _id_err:
+        return _id_err
     from sessions import state_v2 as sv2
     from sessions.manager import get_manager
 
@@ -1537,6 +1796,9 @@ def _age_note(worker_id: str) -> str:
 
 def cancel_worker(worker_id: str, _context: dict | None = None) -> str:
     """Cancel a running worker."""
+    worker_id, _id_err = _resolve_worker_id(worker_id, _context)
+    if _id_err:
+        return _id_err
     from sessions.manager import get_manager
 
     # Cancellation is the parent explicitly giving up on this task, which is
@@ -1576,6 +1838,9 @@ def pause_worker(worker_id: str, _context: dict | None = None) -> str:
     before blocking on `await session.pause_event.wait()`. Pause does not
     interrupt a tool already in flight.
     """
+    worker_id, _id_err = _resolve_worker_id(worker_id, _context)
+    if _id_err:
+        return _id_err
     from core.events import call_on_loop
     from sessions.manager import get_manager
 
@@ -1612,6 +1877,9 @@ def resume_worker(
     /resume API endpoint routes through here, and reviving an idle NORMAL
     session would start an unrequested turn.
     """
+    worker_id, _id_err = _resolve_worker_id(worker_id, _context)
+    if _id_err:
+        return _id_err
     from sessions import state_v2 as sv2
     from sessions.manager import get_manager
 
@@ -1846,7 +2114,7 @@ def cross_pollinate(_context: dict | None = None) -> str:
         # run of a resumed worker is not a licence to broadcast this run's
         # findings to its siblings.
         reflect, _stale, _seq = _report.run_scoped_reflect(cwid)
-        if not reflect or reflect.get("verdict") != "pass":
+        if not reflect or reflect.get("verdict") not in ("pass", "unchecked"):
             logger.info(
                 "Skipping cross-pollination from worker %s — reflect verdict=%s " "(only 'pass' is propagated)",
                 cwid[:8],

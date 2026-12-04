@@ -58,10 +58,14 @@ class ModelRegistry:
             whitelists = self._remote_whitelists()
 
             ollama_models: list[ModelInfo] = []
-            try:
-                ollama_models = await ollama_provider.list_models()
-            except Exception as e:
-                logger.warning("Failed to fetch Ollama models for registry: %s", e)
+            if not getattr(settings, "ollama_chat_enabled", True):
+                # An embeddings-only Ollama: its chat models are not offered.
+                logger.info("Ollama chat is off (ollama_chat_enabled=false): its models stay out of the registry")
+            else:
+                try:
+                    ollama_models = await ollama_provider.list_models()
+                except Exception as e:
+                    logger.warning("Failed to fetch Ollama models for registry: %s", e)
 
             for provider in remote_providers:
                 if not getattr(provider, "available", False):
@@ -72,6 +76,15 @@ class ModelRegistry:
                     logger.warning("Failed to fetch %s models for registry: %s", provider.name, e)
                     continue
                 whitelist = whitelists.get(provider.name, set())
+                if not remote_models:
+                    # An available provider with nothing to offer is how a
+                    # self-hosted model went missing without a trace: every
+                    # lookup then fell back to the manual budgets.
+                    logger.warning(
+                        "%s is configured but listed no models for the registry%s",
+                        provider.name,
+                        f" (whitelist: {', '.join(sorted(whitelist))})" if whitelist else "",
+                    )
                 for m in remote_models:
                     # A model whitelisted for THIS provider always wins the
                     # slot; otherwise first remote to claim it keeps it.

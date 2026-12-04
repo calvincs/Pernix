@@ -33,14 +33,23 @@ async def create_session(body: dict = {}):
     space_id = body.get("space_id") or None
     if space_id and not db.get_space(space_id):
         raise HTTPException(404, detail=f"Space {space_id} not found")
+    incognito = body.get("incognito") is True
+    if incognito:
+        # An incognito session is a chat the user starts. It is never in a
+        # space: a space shares a folder, a kernel and a memory route.
+        if space_id:
+            raise HTTPException(400, detail="An incognito session cannot be in a space")
+        if session_type != "normal" or body.get("parent_session_id"):
+            raise HTTPException(400, detail="Only an ordinary chat session can be incognito")
     sid = manager.create_session(
         title=body.get("title", "New session"),
         system_prompt=body.get("system_prompt", ""),
         session_type=session_type,
         parent_session_id=body.get("parent_session_id"),
         space_id=space_id,
+        incognito=incognito,
     )
-    return {"session_id": sid}
+    return {"session_id": sid, "incognito": incognito}
 
 
 @router.get("/api/sessions")
@@ -99,7 +108,15 @@ async def list_sessions(
     wanted = [t.strip() for t in (exclude_types or "").split(",")]
     excluded = [t for t in dict.fromkeys(wanted) if t in db.SESSION_TYPE_NAMES]
 
-    rows = await _asyncio.to_thread(db.list_sessions_enriched, limit, offset, archived=archived, exclude_types=excluded)
+    # The sidebar is the one list that shows the user's incognito sessions.
+    rows = await _asyncio.to_thread(
+        db.list_sessions_enriched,
+        limit,
+        offset,
+        archived=archived,
+        exclude_types=excluded,
+        include_incognito=True,
+    )
     sessions = [annotate_read_only(s) for s in rows]
     # The sidebar never reads a session's system prompt, and on one install it
     # was 250 KB of a 425 KB page (59%) that every open tab re-downloaded and
@@ -559,6 +576,11 @@ async def patch_session(session_id: str, body: dict = {}):
                          record across restarts,
                          and unlike agent-initiated switch_model it is NOT
                          reverted at turn end.
+      * reasoning_effort — one of none/minimal/low/medium/high/xhigh/max
+                         sets this session's reasoning effort; "" or null
+                         clears it (the Primary setting applies again).
+                         Applies from the next turn. Sent only to a
+                         self-hosted OpenAI-compatible server.
 
     Nothing here bumps updated_at (set_session_meta's contract): recency
     ordering is what the sidebar's buckets and the idle horizon are computed
@@ -582,6 +604,15 @@ async def patch_session(session_id: str, body: dict = {}):
         await _asyncio.to_thread(db.set_session_meta, session_id, title=title)
         result["title"] = title
         get_manager().emit(session_id, {"type": "session.title", "title": title})
+
+    if body.get("pinned") or body.get("archived") or body.get("space_id"):
+        # An incognito session is kept until it is deleted and then it is
+        # gone. It has no archive to go to, and nothing to be pinned against:
+        # no sweep ever removes it. It is never in a space: a space brings
+        # its own folder and its own notes, which are kept.
+        if await _asyncio.to_thread(db.incognito_root_of, session_id):
+            what = "moved to a space" if body.get("space_id") else "pinned or archived"
+            raise HTTPException(400, detail=f"An incognito session cannot be {what}. Delete it to remove it.")
 
     if "pinned" in body:
         pinned = bool(body["pinned"])
@@ -641,6 +672,22 @@ async def patch_session(session_id: str, body: dict = {}):
         if override is None:
             session.context_budget_override = None
         result["model_override"] = override
+
+    if "reasoning_effort" in body:
+        from core.llm.reasoning import REASONING_EFFORTS
+
+        effort = body["reasoning_effort"]
+        if effort is not None and not isinstance(effort, str):
+            raise HTTPException(400, detail="reasoning_effort must be a string or null")
+        effort = (effort or "").strip().lower() or None
+        # Sent verbatim to the model server, which 400s on a value it does
+        # not know, so a bad value is refused here.
+        if effort is not None and effort not in REASONING_EFFORTS:
+            raise HTTPException(400, detail=f"reasoning_effort must be one of: {', '.join(REASONING_EFFORTS)}")
+        session = get_manager().get_or_create(session_id)
+        await _asyncio.to_thread(db.set_session_reasoning_effort, session_id, effort)
+        session.reasoning_effort = effort
+        result["reasoning_effort"] = effort
 
     return result
 

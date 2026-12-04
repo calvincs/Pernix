@@ -42,12 +42,23 @@ def read_session_summary(session_id: str, recent: int = 5, _context: dict | None
         else:
             return f"Session '{session_id}' not found."
 
+    # An incognito session does not exist for any other session.
+    from core import incognito
+
+    if not incognito.may_read(session_id):
+        return f"Session '{session_id}' not found."
+
     usage = db.get_session_usage(session_id)
     messages = db.get_messages(session_id)
 
     # --- Metadata block ---
     created = (session.get("created_at") or "")[:19]
-    updated = (session.get("updated_at") or "")[:19]
+    # sessions.updated_at is not bumped while a long turn runs, so on its own
+    # it read "last active 1h47m ago" for a session writing messages every
+    # minute (2026-11-07, 937fd96364ba) and the caller cancelled a live turn
+    # as stuck. The newest message is the real activity clock.
+    _last_msg_at = max((m.get("created_at") or "" for m in messages), default="")
+    updated = max(session.get("updated_at") or "", _last_msg_at)[:19]
     parent = session.get("parent_session_id") or ""
     subtitle = session.get("subtitle") or ""
     state = session.get("state_v2") or session.get("state") or "unknown"
@@ -59,8 +70,13 @@ def read_session_summary(session_id: str, recent: int = 5, _context: dict | None
         lines.append(f"Subtitle: {subtitle}")
     lines += [
         f"Type: {session['session_type']}  |  State: {state}",
-        f"Started: {created}  |  Last active: {updated}",
+        f"Started: {created}  |  Last active: {updated} (UTC, newest message)",
     ]
+    if state in ("processing", "scouting", "compacting", "awaiting_workers"):
+        lines.append(
+            "A turn is running. A long tool call (a sleep, a build) writes nothing until it returns, "
+            "so a quiet stretch is not proof the session is stuck."
+        )
     if parent:
         lines.append(f"Parent session: {parent[:8]}")
 
@@ -113,7 +129,8 @@ def agent_state(_context: dict | None = None) -> str:
         try:
             marks = ",".join("?" for _ in busy_states)
             rows = conn.execute(
-                f"SELECT session_type, COUNT(*) c FROM sessions WHERE state_v2 IN ({marks}) GROUP BY session_type",
+                f"SELECT session_type, COUNT(*) c FROM sessions WHERE state_v2 IN ({marks}) "
+                "AND incognito_root IS NULL GROUP BY session_type",
                 busy_states,
             ).fetchall()
             busy = {r["session_type"]: r["c"] for r in rows}

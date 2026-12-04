@@ -9,10 +9,12 @@ session's SSE for the duration if done inline.
 from __future__ import annotations
 
 import asyncio
+import dataclasses
 import logging
 import re
 import time
 from dataclasses import dataclass, field
+from pathlib import Path
 from typing import Any
 
 from config import settings
@@ -54,6 +56,13 @@ async def run_post_task_hooks(session_id: str, emit=None, session_obj=None) -> N
         emit: Optional callback(event_dict) to emit SSE events.
         session_obj: Optional AgentSession for Reflect state tracking.
     """
+    # The work below is for this one session: carry its incognito mark (or
+    # the lack of one) into every task started from here. Set, not assumed:
+    # the caller's context may hold another session's value.
+    from core import incognito as _incognito
+
+    _incognito.set_turn(_incognito.root_of(session_id))
+
     session = await asyncio.to_thread(db.get_session, session_id)
     if not session:
         return
@@ -78,6 +87,11 @@ async def run_post_task_hooks(session_id: str, emit=None, session_obj=None) -> N
     if settings.gates_enabled and session_obj:
         gate_results = await _run_turn_gates(session_id, session, session_obj, emit=emit)
 
+    # Deterministic worker checks: they fill the result header the parent
+    # reads, and a missing named deliverable joins the gates as a failure.
+    if session_obj and settings.worker_checks_enabled and session.get("session_type") == "worker":
+        gate_results = await _run_worker_checks(session_id, session_obj, gate_results)
+
     # Reflect: post-execution verification. For interactive sessions this may
     # only schedule the grade (see _reflect_is_deferred) — the gates above are
     # then the sole synchronous verification this turn gets.
@@ -85,6 +99,99 @@ async def run_post_task_hooks(session_id: str, emit=None, session_obj=None) -> N
         await _maybe_reflect(session_id, session, emit=emit, session_obj=session_obj, gate_results=gate_results)
     elif gate_results and session_obj:
         _apply_gate_retry_fallback(session_id, session, session_obj, gate_results, emit=emit)
+
+
+def _worker_task_text(session_id: str, tail: list[dict], turn_msg_id: int | None) -> str:
+    """The spawn task (the worker's first user row) plus this turn's own user
+    row when it differs (a resume_worker follow-up). Blocking DB read."""
+    parts: list[str] = []
+    try:
+        with db.connect_sessions() as conn:
+            row = conn.execute(
+                "SELECT content FROM messages WHERE session_id = ? AND role = 'user' ORDER BY id LIMIT 1",
+                (session_id,),
+            ).fetchone()
+        if row and row[0]:
+            parts.append(row[0])
+    except Exception as e:
+        logger.debug("worker task lookup failed for %s: %s", session_id, e)
+    cur = next((m for m in tail if m.get("id") == turn_msg_id and m.get("role") == "user"), None)
+    if cur and cur.get("content") and cur["content"] not in parts:
+        parts.append(cur["content"])
+    return "\n\n".join(parts)
+
+
+async def _run_worker_checks(session_id: str, session_obj, gate_results: list) -> list:
+    """Run core.worker_checks for this turn, record the result, and return the
+    gate list — plus a synthetic failing gate when a named deliverable is
+    missing on the first attempt (one automatic retry, never more)."""
+    from core import worker_checks as wc
+    from core.reflect import _effective_workspace, _messages_since_attempt_start
+
+    try:
+        messages = await asyncio.to_thread(db.get_messages, session_id, last=REFLECT_TAIL_MESSAGES)
+        turn_msg_id = getattr(session_obj, "current_turn_user_msg_id", None)
+        task = await asyncio.to_thread(_worker_task_text, session_id, messages, turn_msg_id)
+        final_reply = next(
+            (m["content"] for m in reversed(messages) if m["role"] == "assistant" and m.get("content")), ""
+        )
+        attempt_msgs = _messages_since_attempt_start(messages, turn_msg_id)
+        ws, _ = _effective_workspace(session_id)
+        checks = await asyncio.to_thread(
+            wc.run_checks,
+            session_id,
+            task=task,
+            final_reply=final_reply,
+            attempt_msgs=attempt_msgs,
+            workspace=Path(ws),
+            gate_results=gate_results,
+        )
+    except Exception as e:
+        logger.warning("Worker checks failed for %s: %s", session_id, e)
+        return gate_results
+    gates = list(gate_results or [])
+    if checks["deliverables_missing"] and settings.worker_deliverable_retry and session_obj.turn.reflect_count == 0:
+        gates.append(wc.missing_deliverable_gate(checks["deliverables_missing"]))
+    row = wc.checks_row(checks)
+    try:
+        await asyncio.to_thread(db.add_message, session_id, "reflect", wc.dumps(row))
+    except Exception as e:
+        logger.debug("Worker checks row insert failed for %s: %s", session_id, e)
+    logger.info("Worker checks for %s: %s (%s)", session_id, row["verdict"], row["reasoning"][:200])
+    return gates
+
+
+async def _run_detached_debrief(session_id: str, session_obj, snap: dict) -> None:
+    """Observe-only debrief for a non-interactive turn, off the critical path.
+
+    Nothing waits on it and nothing reads its verdict for control flow: the
+    worker header comes from deterministic checks, retries from gates. What it
+    produces is the record — post-mortem, lessons, user observations."""
+    import json as _json
+
+    from core.reflect import reflect_on_session
+
+    session_obj.add_background_ref()
+    try:
+        result = await reflect_on_session(session_id, reflect_mode="debrief", **snap)
+        row = {
+            "verdict": result.verdict,
+            "outcome": getattr(result, "outcome", ""),
+            "reasoning": result.reasoning,
+            "what_worked": result.what_worked,
+            "what_failed": result.what_failed,
+            "failure_cause": result.failure_cause,
+            "confidence": result.confidence,
+            "lessons": getattr(result, "lessons", []),
+            "latency_ms": result.reflect_latency_ms,
+            "reflect_model": result.reflect_model,
+            "reflect_mode": "debrief",
+        }
+        await asyncio.to_thread(db.add_message, session_id, "reflect", _json.dumps(row))
+    except Exception as e:
+        logger.warning("Detached debrief failed for %s: %s", session_id, e)
+    finally:
+        session_obj.remove_background_ref()
 
 
 async def _cleanup_stale_questions(session_id: str, session_obj=None) -> None:
@@ -161,17 +268,19 @@ async def _auto_title(session_id: str, emit=None) -> None:
             "SUBTITLE: <subtitle>"
         )
 
+        from core.llm import reasoning as reasoning_mod
         from core.llm.client import chat_with_backup
 
-        response = await chat_with_backup(
-            client,
-            messages=[
-                {"role": "system", "content": system_prompt},
-                {"role": "user", "content": context},
-            ],
-            model=model,
-            max_tokens=300,
-        )
+        with reasoning_mod.background_work():
+            response = await chat_with_backup(
+                client,
+                messages=[
+                    {"role": "system", "content": system_prompt},
+                    {"role": "user", "content": context},
+                ],
+                model=model,
+                max_tokens=300,
+            )
         raw = _strip_thinking(response.content)
         title = ""
         subtitle = ""
@@ -248,6 +357,11 @@ async def _maybe_distill(session_id: str, session: dict) -> None:
     # runs — reads stay (recall quality is part of what canaries measure).
     if session.get("session_type") == "canary":
         return
+    # Incognito: nothing from the session becomes memory.
+    from core import incognito
+
+    if session.get("incognito_root") or incognito.is_incognito(session_id):
+        return
 
     # Full read: distill_session summarizes the whole session. Off-loop.
     messages = await asyncio.to_thread(db.get_messages, session_id)
@@ -289,6 +403,9 @@ def _broadcast_reflect_notification(
     Canary/worker sessions record nothing: the registry drops them (the Canary
     tab records each outcome; a worker reports to its orchestrator).
     """
+    if not settings.reflect_notify:
+        logger.info("Reflect notice suppressed (reflect_notify off) for %s: %s", session_id, title)
+        return
     from core import notices
 
     session_title = session.get("title", "")
@@ -471,7 +588,9 @@ async def _recall_lesson_evidence(session_id: str, messages: list) -> str:
         store = get_memory_store()
         if not store:
             return ""
-        lessons = await asyncio.to_thread(store.search_lessons, last_user_msg, limit=3)
+        # _track_hits=False: a grader read is not exposure — hit counts on
+        # lessons must mean the agent was shown one (2026-11-06).
+        lessons = await asyncio.to_thread(store.search_lessons, last_user_msg, limit=3, _track_hits=False)
         if not lessons:
             return ""
         import time as _t
@@ -662,17 +781,116 @@ async def _await_deferred_grade(session_obj, snap: _DeferredGrade) -> str:
     if not settings.reflect_next_turn_grading:
         await asyncio.sleep(delay)
         return ""
-    deadline = time.monotonic() + delay
+    started = time.monotonic()
+    deadline = started + delay
     while True:
         remaining = deadline - time.monotonic()
         if remaining <= 0 or _real_turn_started(session_obj, snap):
             break
         await asyncio.sleep(min(_GRADE_POLL_S, remaining))
+    # The quiet period ran out, but the harness is still finishing this task
+    # by itself. Hold the grade until that work settles: grading now judges a
+    # half-built answer, and the observe-only "retry" it produces becomes a
+    # false bell notification and a false lesson (session c8152c896a11: the
+    # partial turn was graded "retry" at 300s while the resume turn was four
+    # minutes into the work that finished it). Bounded, so a worker that never
+    # ends cannot hold the grade forever.
+    while not _real_turn_started(session_obj, snap):
+        if time.monotonic() - started >= _RESUME_CHAIN_MAX_WAIT_S:
+            break
+        if not await asyncio.to_thread(_resume_chain_live, session_obj):
+            break
+        await asyncio.sleep(_RESUME_CHAIN_POLL_S)
     return await asyncio.to_thread(_next_user_message, snap)
 
 
-async def _schedule_deferred_reflect(session_id: str, session: dict, session_obj, gate_results, emit=None) -> None:
-    """Hand this turn's grade to a background task and return immediately."""
+# How long a pending grade waits on a live resume chain before grading anyway,
+# and how often it looks. A resume chain is workers plus the turns they wake.
+_RESUME_CHAIN_MAX_WAIT_S = 3600
+_RESUME_CHAIN_POLL_S = 10.0
+
+
+def _resume_chain_live(session_obj) -> bool:
+    """True while the harness itself will carry this task further: a
+    worker-resume turn is running, or this session has workers still working
+    (a worker that finishes while the parent is idle wakes it — the Gap-1
+    resume in sessions/manager.py). Runs in a thread (DB read)."""
+    from sessions import state_v2 as sv2
+
+    try:
+        synthetic = getattr(session_obj, "_synthetic_turn_ids", None) or set()
+        state = sv2._current_state(session_obj)
+        if getattr(session_obj, "_turn_id", 0) in synthetic and state is not sv2.SessionStateV2.IDLE_READY:
+            return True
+        if getattr(session_obj, "_watched_worker_ids", None):
+            return True
+        from core.extensions.orchestration import _worker_is_mid_turn
+        from sessions.manager import get_manager
+
+        manager = get_manager()
+        return any(_worker_is_mid_turn(manager.get(wid)) for wid in manager.worker_inventory(session_obj))
+    except Exception as e:
+        logger.debug("resume-chain check failed for %s: %s", getattr(session_obj, "session_id", "?"), e)
+        return False
+
+
+def _extend_to_resume_chain(session_obj, snap: _DeferredGrade) -> _DeferredGrade:
+    """The snapshot with its window stretched over the resume turns that
+    finished its work, when only harness resume turns ran since it was taken.
+
+    The resume turn is skipped as a grade of its own (it would cancel this
+    one), so this grade is the only one that can see the reply the user
+    actually got. The user request stays the turn's real one — a resume turn's
+    own "user" row is the harness talking to itself."""
+    live_turn = getattr(session_obj, "_turn_id", 0)
+    if live_turn == snap.turn_id or _real_turn_started(session_obj, snap):
+        return snap
+    try:
+        last_id = db.last_message_id(snap.session_id)
+    except Exception as e:
+        logger.debug("resume-chain window read failed for %s: %s", snap.session_id, e)
+        return snap
+    if last_id is None or (snap.turn_last_msg_id is not None and last_id <= snap.turn_last_msg_id):
+        return snap
+    # The transcript reflect shows is the resume turn's (it slices from the
+    # latest scout marker), so the tool record must be that turn's too. Keeping
+    # the first turn's summary (3x spawn_worker) beside a transcript of 3x
+    # get_worker_result read to the grader as the user re-sending the request:
+    # a false "escalate" and a false bell (session 4b432ce67064).
+    turn = getattr(session_obj, "turn", None)
+    return dataclasses.replace(
+        snap,
+        turn_last_msg_id=last_id,
+        termination_reason=getattr(session_obj, "termination_reason", None) or snap.termination_reason,
+        tool_summary=dict(getattr(turn, "tool_summary", None) or {}) or snap.tool_summary,
+        tool_summary_attempts=[dict(a) for a in (getattr(turn, "tool_summary_attempts", None) or [])]
+        or snap.tool_summary_attempts,
+        scout_report=getattr(session_obj, "last_scout_report", None) or snap.scout_report,
+    )
+
+
+def _last_real_user_msg_id(session_id: str) -> int | None:
+    """Id of the newest user row that is not a harness worker-resume message."""
+    from sessions.manager import _WORKER_RESUME_PREFIX
+
+    try:
+        rows = db.get_messages(session_id, last=REFLECT_TAIL_MESSAGES)
+    except Exception as e:
+        logger.debug("real-user-message lookup failed for %s: %s", session_id, e)
+        return None
+    for row in reversed(rows):
+        if row.get("role") == "user" and not str(row.get("content") or "").startswith(_WORKER_RESUME_PREFIX):
+            return row.get("id")
+    return None
+
+
+async def _schedule_deferred_reflect(
+    session_id: str, session: dict, session_obj, gate_results, emit=None, user_msg_id: int | None = None
+) -> None:
+    """Hand this turn's grade to a background task and return immediately.
+
+    user_msg_id overrides the turn's own user row — a worker-resume turn's
+    "user" row is the harness talking to itself, not the request to grade."""
     from sessions.manager import get_manager
 
     try:
@@ -694,7 +912,7 @@ async def _schedule_deferred_reflect(session_id: str, session: dict, session_obj
         session_id=session_id,
         ticket=session_obj._deferred_reflect_seq,
         turn_id=getattr(session_obj, "_turn_id", 0),
-        turn_user_msg_id=getattr(session_obj, "current_turn_user_msg_id", None),
+        turn_user_msg_id=user_msg_id or getattr(session_obj, "current_turn_user_msg_id", None),
         attempt=session_obj.turn.reflect_count + 1,
         tool_summary=dict(session_obj.turn.tool_summary or {}),
         tool_summary_attempts=[dict(a) for a in (session_obj.turn.tool_summary_attempts or [])],
@@ -705,6 +923,7 @@ async def _schedule_deferred_reflect(session_id: str, session: dict, session_obj
         turn_last_msg_id=turn_last_msg_id,
     )
 
+    session_obj._deferred_grade_pending = snap.ticket
     delay = max(0, int(settings.reflect_defer_idle_s))
     # Fire-and-forget by design: if the process dies before the grade runs the
     # turn is simply ungraded. _spawn_detached only supplies the strong task
@@ -731,6 +950,14 @@ async def _deferred_reflect_task(session_obj, snap: _DeferredGrade) -> None:
     a rapid-fire burst costs one reflect call at a time rather than one per
     turn simultaneously.
     """
+    try:
+        await _deferred_reflect_body(session_obj, snap)
+    finally:
+        if getattr(session_obj, "_deferred_grade_pending", 0) == snap.ticket:
+            session_obj._deferred_grade_pending = 0
+
+
+async def _deferred_reflect_body(session_obj, snap: _DeferredGrade) -> None:
     next_user_message = await _await_deferred_grade(session_obj, snap)
 
     async with _grade_lock(session_obj):
@@ -757,6 +984,7 @@ async def _deferred_reflect_task(session_obj, snap: _DeferredGrade) -> None:
                 " with the user's next message as evidence" if next_user_message else "",
             )
 
+        snap = await asyncio.to_thread(_extend_to_resume_chain, session_obj, snap)
         await _run_deferred_reflect(session_obj, snap, next_user_message=next_user_message)
 
 
@@ -915,8 +1143,9 @@ async def _maybe_reflect(session_id: str, session: dict, emit=None, session_obj=
         settings.reflect_max_retries_worker if session.get("session_type") == "worker" else settings.reflect_max_retries
     )
 
-    # Skip if already at max retries
-    if session_obj.turn.reflect_count >= max_retries:
+    # Skip if already at max retries. In debrief mode the debrief still runs:
+    # it re-runs nothing, and the last attempt is the one worth recording.
+    if settings.reflect_llm_retry and session_obj.turn.reflect_count >= max_retries:
         if emit:
             # Notify user that reflect retries are exhausted
             last_reflect = None
@@ -1029,15 +1258,63 @@ async def _maybe_reflect(session_id: str, session: dict, emit=None, session_obj=
         # A worker-resume turn synthesizes results the graded turn produced.
         # Grading it would bump _deferred_reflect_seq and cancel the pending
         # grade of the turn that did the work (session 3dc5a307d751).
+        # When no grade is waiting (the turn that started the work suspended
+        # on await_workers, which schedules none), the resume turn is the only
+        # place the task can be graded — against the user's real request.
+        user_msg_id = None
         if getattr(session_obj, "_turn_id", 0) in (getattr(session_obj, "_synthetic_turn_ids", None) or set()):
-            logger.info("Deferred reflect skipped for %s: synthetic worker-resume turn", session_id)
-            return
-        await _schedule_deferred_reflect(session_id, session, session_obj, gate_results, emit=emit)
+            if getattr(session_obj, "_deferred_grade_pending", 0):
+                logger.info("Deferred reflect skipped for %s: synthetic worker-resume turn", session_id)
+                return
+            user_msg_id = await asyncio.to_thread(_last_real_user_msg_id, session_id)
+            logger.info(
+                "Deferred reflect for %s: resume turn with no pending grade — grading the task from user msg %s",
+                session_id,
+                user_msg_id,
+            )
+        await _schedule_deferred_reflect(
+            session_id, session, session_obj, gate_results, emit=emit, user_msg_id=user_msg_id
+        )
         return
 
     # Pre-reflect enrichment: lessons recall. extra_evidence is appended to
     # reflect's prompt context, never written into SKILL.md.
     extra_evidence = await _recall_lesson_evidence(session_id, messages) or ""
+
+    # Debrief mode (reflect_llm_retry off): gates are the only retry trigger,
+    # and the debrief runs detached — the turn finalizes without waiting on it.
+    if not settings.reflect_llm_retry:
+        if gate_results:
+            _apply_gate_retry_fallback(session_id, session, session_obj, gate_results, emit=emit)
+        termination_history: list[str] = []
+        try:
+            termination_history = await asyncio.to_thread(db.recent_termination_reasons, session_id, limit=3)
+        except Exception as e:
+            logger.debug("Failed to fetch termination history for %s: %s", session_id, e)
+        snap = {
+            "attempt": session_obj.turn.reflect_count + 1,
+            "tool_summary": dict(session_obj.turn.tool_summary or {}) or None,
+            "scout_report": session_obj.last_scout_report,
+            "extra_evidence": extra_evidence,
+            "turn_user_msg_id": session_obj.current_turn_user_msg_id,
+            "termination_reason": getattr(session_obj, "termination_reason", None),
+            "prior_termination_reasons": termination_history[1:] if termination_history else [],
+            "gate_results": list(gate_results or []),
+            "tool_summary_attempts": [dict(a) for a in (session_obj.turn.tool_summary_attempts or [])] or None,
+        }
+        try:
+            last_id = await asyncio.to_thread(db.last_message_id, session_id)
+        except Exception:
+            last_id = None
+        snap["turn_msg_id_range"] = (snap["turn_user_msg_id"], last_id)
+        from sessions.manager import get_manager
+
+        get_manager()._spawn_detached(
+            _run_detached_debrief(session_id, session_obj, snap),
+            f"debrief:{session_id[:12]}",
+        )
+        logger.info("Reflect debrief scheduled for %s (detached, observe-only)", session_id)
+        return
 
     try:
         from core.reflect import build_retry_context, reflect_on_session

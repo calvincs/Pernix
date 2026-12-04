@@ -14,6 +14,10 @@ so the UI renders policy instead of re-deriving it.
 # the life of the session, and this one has a button.
 ARCHIVED_REASON = "Archived — restore it to continue"
 
+# An incognito session whose delete has started. It takes no more messages:
+# anything written now would land after its files were removed.
+PURGING_REASON = "This chat is being deleted."
+
 _READ_ONLY_REASONS = {
     # Dream journals: Pernix narrates them during snooze; user messages would
     # interleave into the narration and be destroyed by journal retention.
@@ -28,6 +32,8 @@ _READ_ONLY_REASONS = {
 def read_only_reason(session_row: dict | None) -> str | None:
     """Why this session rejects new messages, or None if it accepts them."""
     row = session_row or {}
+    if row.get("purging_at"):
+        return PURGING_REASON
     if row.get("archived_at"):
         return ARCHIVED_REASON
     return _READ_ONLY_REASONS.get((row.get("session_type")) or "")

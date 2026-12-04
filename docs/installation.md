@@ -132,7 +132,7 @@ Then enable in Settings: `browser_enabled = true`.
 
 Without the browser binary, `browse_web` is unavailable. The `search_web` and `http_get` tools still work.
 
-### ffmpeg — Non-WAV Audio Attachments
+### ffmpeg — Audio Attachments and Video Previews
 
 Ollama's audio-capable models (gemma4, nemotron3, …) only ingest WAV. When a user attaches `.mp3`, `.m4a`, `.ogg`, `.flac`, `.aac`, `.opus`, or `.webm`, Pernix transcodes it once at ingest into a `<filename>.wav` sidecar (16kHz mono PCM s16le — the format the encoder resamples to internally) and rewrites the chat reference to point at the sidecar. WAV uploads pass through untouched.
 
@@ -145,6 +145,8 @@ brew install ffmpeg
 ```
 
 Without ffmpeg the original `.mp3` (or other non-WAV) attachment marker stays in place and the agent gets a hint telling it to install ffmpeg. Image, PDF, and `.wav` attachments are unaffected.
+
+The Explorer also uses ffmpeg for video thumbnails and to make an H.264 copy of a video the browser cannot play. Without it, a video shows an icon instead of a thumbnail.
 
 ### tiktoken — Accurate Token Counting
 

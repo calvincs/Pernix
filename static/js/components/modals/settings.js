@@ -67,6 +67,23 @@ const RESTART_ROUTER = 'Sizes a provider semaphore when the LLM router is built.
 const RESTART_TOOLS = 'Tool registration happens at startup. The runtime checks honour this '
     + 'immediately, but the agent-facing tools only appear or disappear after a restart.';
 
+// Sent as `reasoning_effort` to a self-hosted OpenAI-compatible server only
+// (vLLM serving a reasoning model). The server enforces the same list.
+const REASONING_EFFORT_OPTIONS = [
+    { value: '', label: 'Model default' },
+    { value: 'none', label: 'none' },
+    { value: 'minimal', label: 'minimal' },
+    { value: 'low', label: 'low' },
+    { value: 'medium', label: 'medium' },
+    { value: 'high', label: 'high' },
+    { value: 'xhigh', label: 'xhigh' },
+    { value: 'max', label: 'max' },
+];
+const REASONING_EFFORT_HINT = 'For a reasoning model on vLLM (or another OpenAI-compatible server that is not '
+    + 'api.openai.com). Model default omits the field — Inkling 2 Mini then runs at high. Higher effort costs '
+    + 'latency and output tokens; Pernix adds matching output headroom so the thinking cannot eat the answer. '
+    + 'Never sent to api.openai.com or OpenRouter.';
+
 const NETWORK_FIELDS = [
     { key: 'network_enabled', label: 'Network Access', type: 'bool', risk: 'security', restart: 'Changes the bind address and TLS setup — applied at startup.' },
     { key: 'ssl_mode', label: 'SSL Certificate', type: 'select', options: ['self_signed', 'custom'], restart: 'Applied at startup.' },
@@ -91,6 +108,7 @@ const SECTIONS = [
         fields: [
             { key: 'llm_base_url', label: 'Ollama Base URL', type: 'text' },
             { key: 'llm_max_concurrent', label: 'Ollama Max Concurrent', type: 'number', min: 1, max: 20, restart: RESTART_ROUTER },
+            { key: 'ollama_chat_enabled', label: 'Ollama Serves Chat Models', type: 'bool', hint: 'Turn off when Ollama is for embeddings only. Its chat models are then not offered to the agent or listed here.' },
             { key: 'ollama_think', label: 'Ollama Reasoning — Primary', type: 'bool' },
             { key: 'ollama_think_background', label: 'Ollama Reasoning — Background', type: 'bool' },
             { key: 'openrouter_base_url', label: 'OpenRouter URL', type: 'text' },
@@ -98,6 +116,8 @@ const SECTIONS = [
             { key: 'openrouter_cache_control', label: 'Anthropic Cache Breakpoints (via OpenRouter)', type: 'bool' },
             { key: 'openai_base_url', label: 'OpenAI URL (or any OpenAI-compatible server)', type: 'text' },
             { key: 'openai_max_concurrent', label: 'OpenAI Max Concurrent', type: 'number', min: 1, restart: RESTART_ROUTER },
+            { key: 'reasoning_effort', label: 'Reasoning Effort — Primary (self-hosted OpenAI-compatible)', type: 'select', options: REASONING_EFFORT_OPTIONS, hint: REASONING_EFFORT_HINT },
+            { key: 'reasoning_effort_background', label: 'Reasoning Effort — Background (self-hosted OpenAI-compatible)', type: 'select', options: REASONING_EFFORT_OPTIONS, hint: REASONING_EFFORT_HINT },
             { key: 'llm_session_timeout', label: 'Session LLM Timeout (seconds)', type: 'number', min: 0, restart: RESTART_ROUTER },
             {
                 key: 'fallback_burn_alert_share',
@@ -464,6 +484,21 @@ const SECTIONS = [
                 hint: '0 disables scheduled backups entirely. Values are clamped to 0–90 when the backup runs. '
                     + 'It applies to each backup directory on its own — a legacy data/.backups, if this '
                     + 'instance has one, keeps its own newest N rather than sharing the count.',
+            },
+        ],
+    },
+    {
+        title: 'Scratch folder',
+        tab: 'storage',
+        description: 'The agent keeps throwaway files in tmp/ inside the workspace (its TMPDIR for bash, jobs, terminals and gates) rather than the system /tmp. The workspace survives rebuilds, so the idle sweep deletes each top-level entry of data/workspace/tmp once nothing inside it has changed for this many days.',
+        fields: [
+            {
+                key: 'workspace_tmp_retention_days',
+                label: 'Delete scratch untouched for (days)',
+                type: 'number',
+                min: 0,
+                max: 365,
+                hint: '0 never sweeps. Symlinks are removed as links; nothing outside the folder is touched.',
             },
         ],
     },

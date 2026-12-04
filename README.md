@@ -1,6 +1,6 @@
 # Pernix
 
-**A self-hosted AI agent server with persistent memory, tool execution, and a built-in web UI — runs locally with Ollama or in the cloud via OpenRouter.**
+**A self-hosted AI agent that learns while it's idle. Persistent memory, skills and scheduled work, on your own hardware with local or cloud models.**
 
 > ⚠️ **Use at your own risk. This is NOT production software.** Pernix executes shell commands and writes files on the host machine. Run it in an environment you are comfortable having an AI agent modify — a dedicated VM or container is strongly recommended. See [docs/security.md](docs/security.md) for the full security model.
 
@@ -22,11 +22,11 @@ It is **not** a polished commercial product. It is a working personal tool with 
 
 ---
 
-## Version 3.2
+## Version 3.5
 
-Version **3.4.2** is available on `main`, tagged as `v3.4.2`.
-Read the [change summary](docs/changelog.md#v320--2026-10-04),
-[upgrade checklist](docs/upgrade.md#upgrading-to-32), and
+Version **3.5.0** is available on `main`, tagged as `v3.5.0`.
+Read the [change summary](docs/changelog.md#v350--2026-12-04),
+[upgrade notes](docs/upgrade.md#upgrading-to-350), and
 [operations guide](docs/operations.md) before upgrading an existing installation.
 
 ## Features
@@ -43,16 +43,17 @@ Read the [change summary](docs/changelog.md#v320--2026-10-04),
 - **Persistent memory** — the agent remembers facts, decisions, and lessons across sessions using a full-text-searchable collection of markdown files
 - **Semantic recall** — set an Ollama embedding model and memory search becomes hybrid BM25 + vector (with `[[wiki-links]]` between entries expanded at recall); leave it unset for pure lexical search
 - **Web search** — Tavily (with AI summaries, requires API key at tavily.com)
-- **Headless browser** — Playwright renders JavaScript-heavy pages, SPAs, and dynamic content
+- **Headless browser** — `browse_web` uses Playwright to read JavaScript-heavy pages, SPAs, and dynamic content in one call
 - **Workspace** — sandboxed file area the agent can read, write, and organize
 - **Worker orchestration** — spawn parallel sub-agents running on different models for complex multi-part work
 - **Skills system** — installable capability packs that teach the agent domain-specific procedures
 - **MCP client** ([docs](docs/mcp.md)) — plug in any Model Context Protocol server, local (stdio) or remote (Streamable HTTP); its tools register as first-class Pernix tools, found with `lookup` and run with `use_tool`, with the safety gate, and health metrics, managed from the Explorer → Capabilities → Servers (MCP) tab with paste-compatible Claude Code / Cursor configs
 - **Cron scheduling** — run agents on a schedule for recurring tasks
-- **Reflect & retry** — model review checks responses against task evidence; ordinary chats are reviewed in the background by default, while worker and scheduled turns can use bounded retries. Unsupported factual corrections are withheld; model review is not proof of correctness
+- **Reflect debrief** — after each turn a model reviews the work against the tool evidence and records lessons and observations; it does not re-run the turn. Deterministic gates are the automatic retry, and a worker that skipped a named output file gets one more try. Model review is not proof of correctness
 - **Session kernel** — an optional persistent per-session Python REPL (`repl` tool) whose variables survive turns, compaction, and restarts; huge tool results auto-bind as variables instead of flooding context
 - **Spaces** ([guide](docs/guides/spaces.md)) — named, colored groups of long-lived sessions that share directives, memory, workspace, and kernel; Pernix can also *suggest* one for work you keep coming back to (off by default) — a suggestion is a row you accept or decline, nothing is created without your click
 - **Background jobs** — detached long-running compute via `job_start` / `job_status` / `job_tail` / `job_kill`: output captured to a log, completion durable across server restarts, wall-clock caps, whole-group kill
+- **Interactive terminal and browser** — `terminal` holds a program open on a real pseudo-terminal (ssh, REPLs, installers, full-screen text UIs) and returns its screen as text; `browser` holds a web page open to click, type, take screenshots and run script, including pages drawn on a canvas
 - **Vision on demand** — `view_image` lets the agent look at images it has rendered or downloaded (vision models), instead of reasoning blind about its own plots and screenshots
 - **Long-running autonomy** — deterministic gates (shell checks Reflect can't overrule), and persistent goals with budgets and auto-continuations — composing into unattended multi-hour tasks ([docs](docs/internals/autonomy.md))
 
@@ -62,7 +63,8 @@ Read the [change summary](docs/changelog.md#v320--2026-10-04),
 - **Canary suite** ([docs](docs/internals/canary.md)) — four generated golden tasks with deterministic gates (instruction following, a JSON transform, reading a served link, a YouTube caption digest) run headlessly in isolated, tool-allowlisted workspaces **after a deploy, after a model swap, or when you press Run** — never on a schedule; create, edit and retire them from the Explorer → Self-tuning → Self-checks (Canary) tab
 
 ### Access & UI
-- **Built-in web UI** — PWA with real-time streaming, a Monaco code editor, file explorer, a light/dark/system theme, accessibility as a floor (keyboard-operable, screen-reader announcements, visible focus), a real phone-and-tablet layout tier, and a resizable sidebar
+- **Built-in web UI** — PWA with real-time streaming, a Monaco code editor, a file explorer with thumbnails, a grid view and multi-select zip/move/archive/delete, a light/dark/system theme, accessibility as a floor (keyboard-operable, screen-reader announcements, visible focus), a real phone-and-tablet layout tier, and a resizable sidebar
+- **Incognito sessions** — a chat with read-only memory and its own folder, left out of search, backups and background learning; deleting it removes its transcript, files and records from this machine ([limits](docs/security.md#incognito-sessions))
 - **Archive, not delete** — a chat idle for a while archives itself instead of vanishing (restore it anytime); Settings → Storage shows database size, backup rotation, and a one-click compact
 - **State timeline** — every turn as a Lane row, the Story behind the one you pick told in the agent's own words, and a Map of the state machine, updating live as the turn runs
 - **REST API + SSE streaming** — build integrations, scripts, or custom clients using the same API the UI uses

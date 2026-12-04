@@ -159,7 +159,11 @@ class OllamaProvider:
         model: str = "",
         max_tokens: int = 4096,
         temperature: float | None = None,
+        response_format: dict | None = None,
+        tool_choice: dict | str | None = None,
     ) -> ChatResponse:
+        # response_format and tool_choice are accepted for interface parity and not forwarded:
+        # Ollama serves embeddings only on this deployment.
         # Always use native /api/chat — it supports think=False to suppress
         # reasoning chains from thinking models, and handles all message types.
         return await self._chat_native(
@@ -234,6 +238,7 @@ class OllamaProvider:
             model=model,
             provider=self.name,
             finish_reason="tool_calls" if tool_calls else "stop",
+            reasoning=msg.get("thinking") or "",
         )
 
     # ------------------------------------------------------------------
@@ -341,14 +346,14 @@ class OllamaProvider:
                         _tc_seq += len(raw_tcs)
                         yield StreamEvent(type=StreamEventType.TOOL_CALL, tool_calls=tool_calls)
 
-                    # Reasoning deltas (think=true). Not surfaced as tokens —
-                    # the reasoning chain is not the answer and the OpenRouter
-                    # adapter drops it the same way — but data keeps flowing
-                    # on the socket, so the read timeout stays quiet while the
-                    # model thinks.
+                    # Reasoning deltas (think=true). Never tokens — the
+                    # reasoning chain is not the answer — but surfaced as
+                    # REASONING so the transcript can show it folded away.
+                    # Data keeps flowing on the socket either way, so the read
+                    # timeout stays quiet while the model thinks.
                     thinking = msg.get("thinking")
                     if thinking:
-                        logger.debug("Ollama reasoning delta (%d chars) model=%s", len(thinking), model)
+                        yield StreamEvent(type=StreamEventType.REASONING, reasoning=thinking)
 
                     # Content
                     content = msg.get("content", "")

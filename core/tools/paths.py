@@ -86,6 +86,43 @@ def workspace_home() -> Path:
     return workspace()
 
 
+WORKSPACE_TMP_DIRNAME = "tmp"
+
+# Longest scratch path that is still exported as TMPDIR. Programs the agent
+# runs put unix sockets under TMPDIR (Python's multiprocessing forkserver and
+# managers use <TMPDIR>/pymp-XXXXXXXX/listener-XXXXXXXX, 33 more bytes), and a
+# socket path past ~100 bytes fails bind(). A deeper workspace keeps the
+# inherited TMPDIR instead of breaking those programs.
+_TMPDIR_MAX_LEN = 60
+
+
+def workspace_tmp(root: Path | None = None) -> Path:
+    """The agent's scratch folder, `<workspace>/tmp`, created on demand.
+
+    Inside the workspace on purpose: the workspace stays the harness's single
+    root, `rm -rf tmp/<dir>` passes the bash rm exemption, and the snooze
+    sweep ages old entries out. `root` defaults to workspace(), so a sandbox
+    override gets its own scratch folder; callers that run outside the
+    per-call ContextVar window pass the containment root explicitly.
+    """
+    base = workspace() if root is None else Path(root).resolve()
+    tmp = base / WORKSPACE_TMP_DIRNAME
+    try:
+        tmp.mkdir(parents=True, exist_ok=True)
+    except OSError as e:
+        logger.debug("workspace tmp %s unavailable: %s", tmp, e)
+    return tmp
+
+
+def scratch_tmpdir(root: Path | None = None) -> str | None:
+    """workspace_tmp() as a TMPDIR value for an agent-run child, or None when
+    it is not a usable directory or too deep for socket paths (see above)."""
+    tmp = workspace_tmp(root)
+    if tmp.is_symlink() or not tmp.is_dir() or len(str(tmp).encode()) > _TMPDIR_MAX_LEN:
+        return None
+    return str(tmp)
+
+
 def roots_for_context(workspace_override: str | None, workspace_home_dir: str | None) -> tuple[Path, Path]:
     """(containment root, default cwd) for a caller that runs OUTSIDE the
     per-call ContextVar window, computed from values handed to it explicitly.
@@ -189,6 +226,13 @@ def root_mismatch_hint(path: str) -> str:
     )
 
 
+def _incognito_root() -> str | None:
+    """The incognito root of the running tool call, or None."""
+    from core import incognito
+
+    return incognito.active_root()
+
+
 def kernel_state_root() -> Path | None:
     """Root of the session kernels' state trees (data/kernels), or None when
     the kernel is off. Read-only by intent: bound tool results are spilled to
@@ -197,6 +241,14 @@ def kernel_state_root() -> Path | None:
     dead on arrival. Never a write root."""
     if not getattr(settings, "session_kernel_enabled", False):
         return None
+    # An incognito session keeps kernel state in its own folder, and reads
+    # only that: the shared tree holds other sessions' payloads, and its own
+    # must not sit where they can read it.
+    _root = _incognito_root()
+    if _root:
+        from core import incognito
+
+        return incognito.kernels_dir(_root)
     try:
         from core.kernel import KERNEL_STATE_ROOT  # module attr: tests repoint it
 
@@ -215,9 +267,9 @@ def tool_output_root() -> Path:
     resolves to a path that never exists — every drill-in from bash, grep and
     rlm_process dies with "File not found". Never a write root.
     """
-    from core.tools.truncation import TOOL_OUTPUT_DIR  # module attr: tests repoint it
+    from core.tools.truncation import output_dir
 
-    return Path(TOOL_OUTPUT_DIR).resolve()
+    return output_dir().resolve()
 
 
 def allowed_read_roots() -> list[Path]:
@@ -470,6 +522,25 @@ def safe_write_path(path: str) -> Path:
     return _resolve_within(path, allowed_write_roots(), create_roots=True)
 
 
+def _share_packages_with(venv_dir: Path) -> None:
+    """Let an incognito session's own venv import what the shared one has.
+
+    The session gets a venv in its folder, so a `pip install` it runs is
+    removed with the session. An empty venv would lose every package the
+    user already installed; a .pth file adds the shared site-packages to the
+    end of the path, read-only in effect.
+    """
+    if _incognito_root() is None:
+        return
+    try:
+        shared = sorted((Path(settings.workspace_dir).resolve() / ".venv" / "lib").glob("python*/site-packages"))
+        own = sorted((venv_dir / "lib").glob("python*/site-packages"))
+        if shared and own:
+            (own[0] / "_shared_workspace.pth").write_text(str(shared[0]) + "\n", encoding="utf-8")
+    except OSError as e:
+        logger.debug("shared packages link failed for %s: %s", venv_dir, e)
+
+
 def build_shell_env(workspace_root: Path | None = None, run_dir: Path | None = None) -> dict[str, str]:
     """Environment for a shell the agent launches — the bash tool and the
     background-job runner alike.
@@ -492,6 +563,7 @@ def build_shell_env(workspace_root: Path | None = None, run_dir: Path | None = N
     venv_dir = ws / ".venv"
     if not (venv_dir / "bin" / "python").exists():
         subprocess.run([sys.executable, "-m", "venv", str(venv_dir)], capture_output=True, timeout=60)
+        _share_packages_with(venv_dir)
 
     # Build environment based on configured mode
     if settings.shell_env_mode == "passthrough":
@@ -504,7 +576,11 @@ def build_shell_env(workspace_root: Path | None = None, run_dir: Path | None = N
         env = {k: v for k, v in os.environ.items() if k in allowed}
     # Always override PATH and HOME for sandbox
     # Prepend workspace venv bin so pip/python resolve to venv, not system
-    env["PATH"] = f"{venv_dir / 'bin'}:/usr/local/bin:/usr/bin:/bin"
+    # The shared workspace .local/bin holds tools the agent installed itself
+    # (deno, yt-dlp shims). HOME follows a space's folder, so `~/.local/bin`
+    # does not reach it from a space session: 2026-11-07 a Publisher-space
+    # session could not find tools a plain session had just installed.
+    env["PATH"] = f"{venv_dir / 'bin'}:{ws / '.local' / 'bin'}:/usr/local/bin:/usr/bin:/bin"
     env["HOME"] = str(home)
     env["VIRTUAL_ENV"] = str(venv_dir)
     # Python block-buffers stdout when it isn't a tty, so a long-running
@@ -513,4 +589,11 @@ def build_shell_env(workspace_root: Path | None = None, run_dir: Path | None = N
     # it matters most (field case c93232a0521b: a 30-minute search printed
     # progress the whole way and the timeout returned none of it).
     env["PYTHONUNBUFFERED"] = "1"
+    # Scratch goes to <workspace>/tmp, not /tmp: mktemp, tempfile and most
+    # tools honour TMPDIR, and the workspace copy is swept by age. Always the
+    # containment root's folder (never the space home), so every session
+    # shares one scratch tree. The server's own TMPDIR is untouched.
+    scratch = scratch_tmpdir(ws)
+    if scratch:
+        env["TMPDIR"] = scratch
     return env

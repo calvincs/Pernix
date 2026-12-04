@@ -51,9 +51,23 @@ CLEANUP_MAX_AGE_SECS = 86_400  # 24 hours
 META_SUFFIX = ".meta.json"
 
 
-def _ensure_output_dir() -> Path:
-    TOOL_OUTPUT_DIR.mkdir(parents=True, exist_ok=True)
+def output_dir() -> Path:
+    """Where a cut-short output is kept: the shared spill tree, or the
+    session's own folder when the running call belongs to an incognito
+    session. The shared tree is readable by every session and is swept by
+    age, not by session, so an incognito output there would outlive it."""
+    from core import incognito
+
+    root = incognito.active_root()
+    if root:
+        return incognito.spill_dir(root)
     return TOOL_OUTPUT_DIR
+
+
+def _ensure_output_dir() -> Path:
+    d = output_dir()
+    d.mkdir(parents=True, exist_ok=True)
+    return d
 
 
 def _cleanup_stale_files() -> None:

@@ -6,6 +6,67 @@ For the full list of changes by date, see [changelog.md](changelog.md). For DB s
 
 ---
 
+## Upgrading to 3.5.0
+
+Minor release, tagged as `v3.5.0`. Back up `data/` first, then update `main`
+(or check out `v3.5.0`) and install the new dependencies:
+`pip install -r requirements.txt` (adds `Pillow` and `pyte`). For Docker,
+rebuild the image: `docker compose up -d --build pernix` (the image adds
+`tesseract-ocr`). Open tabs pick up the new service worker on their next reload.
+
+- **Migrations v46–v48** run on startup. v46 adds `messages.reasoning`, v47
+  adds `sessions.reasoning_effort`, v48 adds `sessions.incognito_root` and
+  `sessions.purging_at`. The memory database gains a `memory_moves` table.
+- **Reflect no longer re-runs turns.** With `reflect_llm_retry` off (the
+  default) reflect is a debrief in every session type, cron, worker and
+  canary included: it records lessons and observations, and no verdict
+  re-runs a turn. Gates still retry, and a worker that never wrote a named
+  output file gets one retry. Set `reflect_llm_retry` to `true` for the old
+  behavior. Reflect bell notifications are off too (`reflect_notify`).
+- **`llm_session_timeout` now defaults to `0` (no cap).** A
+  `data/settings.json` that already stores `1800` keeps it. Set it to `0`
+  there or in Settings to let long batch turns run.
+- **Opening Pernix by a DNS name.** The server now checks the Host header.
+  In localhost mode a name other than `localhost` or an IP address gets a
+  403 until you add its origin to `cors_origins` (for example
+  `https://pernix.example.com:8090`). In network mode, loopback requests skip
+  the token only for `localhost`, IP addresses and `cors_origins` hosts.
+- **The agent's web tools reach less.** `http_get`, `browse_web` and
+  `browser` reach this server only under `/workspace/`, in both modes. Every
+  address that is not globally routable stays refused, now including
+  100.64.0.0/10. A skill or prompt that fetched the local API or a LAN service
+  with these tools should use `bash` (`curl`) instead.
+- **Stricter shell checks.** The denylist now checks every command in a
+  line, so a chained `ls; reboot` is refused. `rm -rf /tmp/<dir>` is
+  refused: scratch files go to `data/workspace/tmp/` (the new `TMPDIR` for
+  bash, jobs, terminals and gates), where entries untouched for
+  `workspace_tmp_retention_days` (default 3) are deleted.
+- **Workspace HTML pages** now redirect to a `/wsview/<grant>/…` link that
+  expires after 1 hour. Bookmark the `/workspace/…` address, not the view
+  link.
+- **Two new tools, both `dangerous`:** `terminal` and `browser`. Turn them
+  off with `terminal_enabled=false` (restart required) or
+  `browser_enabled=false`.
+- **ffmpeg** now also makes video thumbnails and H.264 copies in the
+  Explorer. Without it a video shows an icon.
+- **Embeddings-only Ollama?** Set `ollama_chat_enabled` to `false` so its
+  chat models stay out of the model list.
+- **New settings:** `reasoning_effort`, `reasoning_effort_background`,
+  `image_max_edge`, `image_max_per_prompt`, `ollama_chat_enabled`,
+  `shell_user_interrupt_after_s`, `terminal_enabled`,
+  `terminal_max_per_session`, `terminal_idle_timeout_s`,
+  `terminal_max_lifetime_s`, `browser_max_sessions`, `browser_session_idle_s`,
+  `workspace_tmp_retention_days`, `reflect_llm_retry`, `reflect_notify`,
+  `reflect_json_mode`, `reflect_max_lessons`, `worker_checks_enabled`,
+  `worker_deliverable_retry`, `memory_move_cooldown_days`,
+  `memory_move_breaker`, `memory_reroute_high_cap`,
+  `memory_compact_files_per_cycle`, `lesson_hints_enabled`,
+  `lesson_pitfalls_enabled`, `capability_map_enabled`, `profile_daily_cap`,
+  `profile_gate_cosine`, `profile_cluster_cosine`,
+  `profile_consolidation_enabled`, `profile_alert_entries`.
+
+---
+
 ## Upgrading to 3.4.2
 
 Patch release, tagged as `v3.4.2`. No migrations, settings or dependency

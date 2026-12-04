@@ -13,7 +13,7 @@ SETTINGS_PATH = DATA_DIR / "settings.json"
 ENV_PATH = Path(".env")
 
 # Single source of truth for the release version (health endpoints, FastAPI docs).
-APP_VERSION = "3.4.2"
+APP_VERSION = "3.5.0"
 
 # Fields that are machine-specific and should not be persisted
 _NO_PERSIST = {
@@ -90,7 +90,12 @@ class Settings:
     embedding_fallback_after_minutes: int = 30
     embedding_fallback_recover_minutes: int = 60
     llm_max_concurrent: int = 1  # Max concurrent Ollama requests (semaphore slots)
-    llm_session_timeout: int = 1800  # Max seconds any session may hold LLM slots (0 = unlimited)
+    # Wall-clock cap on one turn's LLM use (0 = unlimited, the default). It
+    # was 1800, which cut long jobs mid-item (a 319-video ingest stopped at
+    # video 20 and sat idle for 100 minutes): the clock counts the whole turn,
+    # and slots are taken one call at a time, so it never protected other
+    # sessions. The stuck detector, max_tool_rounds and Stop are the guards.
+    llm_session_timeout: int = 0
     # After a provider rejects a call for exhausted quota (daily key cap,
     # billing hard limit), the stream ladder refuses to fail over TO that
     # model for this many seconds. Each failover attempt otherwise pays one
@@ -129,6 +134,17 @@ class Settings:
     openai_models: list = field(default_factory=list)
     # Force supports_vision=True for models where auto-detection misses multimodal capability.
     vision_model_overrides: list = field(default_factory=list)
+    # Longest edge, in pixels, of a picture sent to a vision model. A larger
+    # picture is scaled down first (the file on disk is not changed). A
+    # self-hosted server rejects a picture above its per-image token limit, and
+    # a rejected call fails over to the backup model. 2048 fits the 2,704-token
+    # limit of Inkling 2 Mini on vLLM (one token per 40x40 pixels). 0 = off.
+    image_max_edge: int = 2048
+    # Most pictures sent in one prompt. The first N of a message go in and the
+    # model is told the names of the rest, which it can open with view_image.
+    # Set it to the server's own limit (vLLM --limit-mm-per-prompt); one
+    # picture over that limit is a 400 and a failover. 0 = no limit.
+    image_max_per_prompt: int = 0
     # Force supports_audio=True for models where auto-detection misses audio capability.
     # Audio-capable Ollama models (gemma4, nemotron3, …) accept WAV bytes via the
     # same `images[]` field; the server dispatches by RIFF/WAVE magic bytes.
@@ -142,8 +158,29 @@ class Settings:
     # tokens, which is worth it for agent turns and rarely worth it for
     # scout/titles/dream. Off everywhere preserves the old behavior.
     # Models with no reasoning mode ignore the flag.
+    # Whether Ollama serves chat models. Set False when the Ollama server is
+    # there for embeddings only (for example a CPU-only instance beside a
+    # GPU server that hosts the chat model). Its models then stay out of the
+    # model registry, so the agent cannot pick one for a worker, call_model
+    # or a model switch, and the UI does not list them. A large chat model on
+    # such a server takes minutes per reply and its calls time out.
+    # Embeddings are not affected.
+    ollama_chat_enabled: bool = True
     ollama_think: bool = False  # Primary (llm_model) — agent turns
     ollama_think_background: bool = False  # Background (background_model)
+    # Reasoning effort for a self-hosted OpenAI-compatible server (vLLM),
+    # sent as the top-level `reasoning_effort` field: none | minimal | low |
+    # medium | high | xhigh | max. "" omits the field and leaves the model's
+    # own default in force (Inkling 2 Mini: high). Reasoning models cannot
+    # switch reasoning off entirely, so this trades depth for latency and
+    # output tokens; the output request grows with it (core/llm/reasoning.py).
+    # Never sent to api.openai.com or OpenRouter. Background applies to the
+    # snooze cycle (memory merges, dream), distill and titles, whichever model
+    # they run on, and to any call on a separate background_model. At the
+    # default (high) a memory merge can spend its whole output on reasoning
+    # and return nothing; "low" is the value to use for Background.
+    reasoning_effort: str = ""  # Primary (llm_model) — agent turns
+    reasoning_effort_background: str = ""  # Background (background_model)
 
     # --- Context ---
     # Context-auto (2026-08): the harness derives per-model limits from live
@@ -236,6 +273,12 @@ class Settings:
     # --- Tools / Shell ---
     tool_timeout: int = 300
     shell_timeout: int = 30
+    # A user message sent mid-turn stops a bash command that has already run
+    # this long, so the agent reads it now instead of after the command ends.
+    # 2026-11-07 (937fd96364ba): a request to pause waited 8 minutes behind a
+    # `sleep 1800`, and a later message was lost when the turn was cancelled
+    # during a `sleep 600`. 0 disables. Short commands are left to finish.
+    shell_user_interrupt_after_s: int = 15
     # Threads for ordinary tool calls. Tools run on their own pool so they can
     # never occupy asyncio's default executor, which every API route needs for
     # its DB reads — see the pool comments in core/tools/executor.py. Sized
@@ -268,6 +311,14 @@ class Settings:
     jobs_max_concurrent: int = 3  # running jobs per session
     jobs_default_timeout_s: int = 7200  # wall-clock cap via coreutils timeout
     jobs_max_timeout_s: int = 21600  # ceiling for caller-supplied caps
+    # --- Interactive terminal (the `terminal` tool) ---
+    # A program on a real pseudo-terminal that stays open between tool calls:
+    # ssh sessions, REPLs, installers, full-screen text UIs. Shares bash's
+    # command policy, environment and rlimit knobs above.
+    terminal_enabled: bool = True
+    terminal_max_per_session: int = 4  # open terminals per session
+    terminal_idle_timeout_s: int = 1800  # closed after this long without a tool call. 0 = never
+    terminal_max_lifetime_s: int = 21600  # hard cap on one terminal's life. 0 = none
     # Max bytes for file_write / file_edit / multiedit per call. 0 = no cap.
     max_file_write_size: int = 100 * 1024 * 1024  # 100 MB
     # Max file size for file_edit's whole-file fuzzy-match path. Above this the
@@ -501,6 +552,28 @@ class Settings:
     snooze_dedup_interval_days: int = 7  # Days between dedup sweeps per file
     snooze_consolidation_interval_hours: int = 24  # Hours between consolidation scans
     snooze_consolidation_cluster_threshold: float = 0.55  # Min pair score to cluster
+    # Move ledger (2026-11-06): every sweep move goes through
+    # store.relocate_entries, which refuses a body moved within the cooldown,
+    # a move that reverses the body's last move, and a body already moved
+    # `memory_move_breaker` times in 30 days. Stops split<->reroute and
+    # split<->consolidate oscillation (143 MB store, 9 MB live).
+    memory_move_cooldown_days: int = 7
+    memory_move_breaker: int = 3
+    memory_reroute_high_cap: int = 50  # high-confidence reroutes per cycle
+    memory_compact_files_per_cycle: int = 25  # compaction rung budget
+    # Lessons at the moment of need (core/lessons.py, 2026-11-06)
+    lesson_hints_enabled: bool = True  # past-lesson hint on a matching tool error
+    lesson_pitfalls_enabled: bool = True  # [KNOWN PITFALLS] block in scout reports
+    capability_map_enabled: bool = True  # missing commands / blocked hosts from tool results
+    # User profile lifecycle (core/memory/profile.py, 2026-11-06)
+    profile_daily_cap: int = 15  # automatic profile facts written per 24 h (reflect + snooze)
+    # Calibrated for nomic task-prefixed vectors (2026-11-06): the prefix lifts
+    # every cosine, so the old 0.88 / 0.85 lines moved to the values that keep
+    # the same number of profile pairs above them (38 and 79 of 1.95M).
+    profile_gate_cosine: float = 0.92  # skip a fact this close to a stored one
+    profile_cluster_cosine: float = 0.89  # near-duplicates merged by the snooze pass
+    profile_consolidation_enabled: bool = True
+    profile_alert_entries: int = 2500  # churn notice when live profile entries exceed this
 
     # --- Session Queuing ---
     max_pending_messages: int = 10  # Max queued messages per session (backpressure)
@@ -523,6 +596,11 @@ class Settings:
     # default, and deliberately: the archive is what "not delete" means, so
     # a horizon on it is the user opting back in to losing transcripts.
     session_delete_archived_days: int = 0
+    # The agent's scratch folder, <workspace>/tmp (its TMPDIR), lives in the
+    # bind-mounted data dir and survives rebuilds, so snooze deletes its
+    # top-level entries once nothing in them has changed for this many days.
+    # 0 disables the sweep.
+    workspace_tmp_retention_days: int = 3
 
     # --- Space suggestions ---
     # Pernix scans the last N days of ordinary chats at idle and offers to
@@ -550,6 +628,10 @@ class Settings:
     browser_enabled: bool = True  # browse_web tool only registered when True
     browser_headless: bool = True  # False = headed mode (for login flows, debugging)
     browser_timeout: int = 30  # Page load timeout in seconds
+    # Interactive pages (the `browser` tool): a page that stays open between
+    # tool calls so the agent can click, type, take screenshots and run script.
+    browser_max_sessions: int = 2  # open pages per session
+    browser_session_idle_s: int = 900  # a page is closed after this long without a tool call
 
     # --- Voice Input (STT) ---
     # How the mic button turns speech into chat input. Each engine has a
@@ -611,6 +693,33 @@ class Settings:
     # interaction cost. Deterministic gates still run (and still clamp)
     # in-line — they're cheap and material by construction.
     reflect_deferred_normal: bool = True
+    # 2026-11-05 review (three reviewers, live data): an LLM verdict no longer
+    # re-runs a turn. 52 hand-classified retries: 42% fixed something real,
+    # 58% were cosmetic, wasted or wrong; canaries 0 wins; the FP8 grader
+    # contradicts itself on identical evidence. Off = reflect is a "debrief"
+    # everywhere: observe-only, off the critical path, extracting lessons and
+    # user observations. Deterministic gates (and the worker deliverable
+    # check) remain the only automatic retry trigger. On restores the old
+    # synchronous grade-and-retry for cron/worker/canary.
+    reflect_llm_retry: bool = False
+    # Bell notifications driven by reflect (non-pass verdicts, retries
+    # exhausted, budget/circuit breaker). 45 ever sent, 41 bulk-dismissed, 0
+    # acted on, 22 were parse-failure noise. Off by default.
+    reflect_notify: bool = False
+    # Ask the provider for JSON-constrained decoding on reflect calls. Plain
+    # replies parsed 5/12 under load in the 2026-11-05 probe; JSON mode 11/12.
+    reflect_json_mode: bool = True
+    # Debrief lessons (tool/process/environment/domain) written to memory as
+    # entry_type="lesson", through the store's duplicate gate. 0 disables.
+    reflect_max_lessons: int = 3
+    # Deterministic worker checks (core/worker_checks.py): named deliverable
+    # files exist, deterministic gates, grounding of cited ids. They fill the
+    # worker result header the parent reads, in place of the LLM verdict.
+    worker_checks_enabled: bool = True
+    # A worker whose task names an output file it never wrote gets ONE
+    # automatic retry (through the gate-retry path). The class of worker retry
+    # that actually paid in the review: "named deliverable never written".
+    worker_deliverable_retry: bool = True
     # A deferred grade used to be DROPPED the moment the user replied inside
     # the quiet window — the "only the latest turn gets graded" rule. On the
     # box that silently ungraded roughly a quarter of all turns, and it threw

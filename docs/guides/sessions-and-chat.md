@@ -15,7 +15,7 @@ When you send a message, it goes through five phases:
 1. **Session accepts** — your message lands on the session queue. If a turn is already running, your message queues behind it (up to `max_pending_messages`, default 10).
 2. **Scout** plans the approach: searches memory, picks the skill, drafts a plan. By default the scout model runs only on the first real message of a session; later turns get a quick memory search instead. Runs on the Background role (`background_model`, small/fast). Visible in the State timeline as the `SCOUTING` phase of the turn, and readable in full under **Plan** in that turn's story.
 3. **Agent loop** executes the plan, streaming response tokens and tool calls. Runs on `llm_model` (your primary). Visible as `PROCESSING`.
-4. **Reflect** checks whether the agent fulfilled your intent. If not, it triggers up to 2 retries (`reflect_max_retries`). Reuses the same `turn_id` with a higher `retry_index`.
+4. **Reflect** reviews the turn and records lessons for next time. It does not re-run the turn unless `reflect_llm_retry` is on; then it triggers up to 2 retries (`reflect_max_retries`), reusing the same `turn_id` with a higher `retry_index`.
 5. **Post-hooks** run in the background: auto-titling, distillation into long-term memory, worker cleanup. Visible as `FINALIZING`.
 
 The whole sequence emits SSE events the UI streams in real time. You can also subscribe to the event stream programmatically — see [../api.md](../api.md).
@@ -62,6 +62,16 @@ Left to right that row holds **Stop** (red, and only while a turn is running), *
 On a phone or tablet the targets are 44px and the text is 16px (anything smaller and iOS zooms the page the moment you focus it). An empty composer you have not tapped yet folds its control row back onto the text line — attach, text, send, one row — and unfolds the moment it has focus or a character in it, because a phone with the keyboard up has roughly 260px of height to spend and a composer should not take half of it before you have typed anything.
 
 Drafts are kept per session in your browser and survive a reload or a switch, and **↑** in an empty composer walks back through what you have sent before.
+
+---
+
+## Pictures in the transcript
+
+When the agent makes or edits a picture it shows it with ordinary markdown, `![a dog on a beach](generated_images/dog.png)`, and the chat renders it as a thumbnail. Several pictures in a row form a grid of small square tiles (two across for 2 or 4 pictures, three across otherwise); the tile is cropped, the viewer shows the whole picture. Click a thumbnail (or press Enter on it) for the full-size viewer: the left and right arrow keys step through the pictures of that message, the two icons open the file in a new tab or download it, and Escape closes it.
+
+The path is a workspace path. `generated_images/dog.png`, `/workspace/generated_images/dog.png` and `/app/data/workspace/generated_images/dog.png` all point at the same file. Only PNG, JPEG, GIF, WebP and BMP files inside the workspace become thumbnails; a remote image is never loaded (the page's content security policy refuses it), and a picture whose file has been deleted shows as "image not found".
+
+An image you attach to a message appears under it the same way, so you can check what you sent.
 
 ---
 
@@ -213,3 +223,14 @@ If the queue fills, further submissions get rejected immediately with a `session
 Some tools require human input. The most common is `ask_user`: the agent describes a question or a proposed dangerous action; the session enters `AWAITING_USER` and stops consuming LLM time. As soon as you answer (in the UI or via `POST /api/questions/{id}/answer`), a new turn begins from Scout.
 
 The `ask_user` flow is what gates dangerous tools — see [../faq.md](../faq.md#why-does-the-agent-ask-me-to-confirm-things-like-web-searches).
+
+## Incognito sessions
+
+Use an incognito session for a chat that must leave nothing behind.
+
+- **Start:** the eye-off button beside "+ new", `/incognito`, or the command palette.
+- **While it is open:** the agent reads memory but cannot write it. Files go to the chat's own folder, which is what the Explorer shows. Background learning does not read the chat.
+- **Notices:** a line appears in the chat when text leaves this machine, and when a tool leaves something that stays after delete. The header chip counts them. "Details" lists where each model runs.
+- **End:** delete the chat. The transcript, the files and every record of it are removed at once. There is no undo.
+
+It is only as private as the place your model runs. Read [the limits](../security.md#incognito-sessions) before you rely on it.

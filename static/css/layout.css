@@ -156,6 +156,34 @@ body.sidebar-resizing {
     background: var(--accent-glow);
 }
 
+/* "+ new" and its incognito twin. The pair sits where "+ new" sat alone, at
+   the same 24px height, so the header row does not move. */
+.sidebar-new {
+    display: inline-flex;
+    align-items: center;
+    gap: var(--sp-1);
+}
+#sidebar header #new-incognito-btn {
+    height: 24px;
+    width: 24px;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    padding: 0;
+    background: none;
+    border: 1px solid var(--border);
+    border-radius: var(--radius);
+    color: var(--text-dim);
+    cursor: pointer;
+    transition: var(--transition);
+}
+#sidebar header #new-incognito-btn:hover,
+#sidebar header #new-incognito-btn:focus-visible {
+    border-color: var(--incognito);
+    color: var(--incognito);
+    background: var(--incognito-subtle);
+}
+
 #session-list {
     flex: 1;
     overflow-y: auto;
@@ -1231,6 +1259,136 @@ body.sidebar-resizing {
     flex-shrink: 0;
 }
 
+/* ── Incognito ──────────────────────────────────────────────────────────
+   The bar above the composer, the header chip, the sidebar mark and the
+   first-screen card. One colour, --incognito, for all of them. */
+.composer-incognito {
+    display: flex;
+    align-items: center;
+    gap: var(--sp-2);
+    margin-bottom: var(--sp-2);
+    padding: var(--sp-1) var(--sp-2) var(--sp-1) var(--sp-3);
+    border: 1px solid color-mix(in srgb, var(--incognito) 45%, var(--border));
+    border-radius: 6px;
+    background: var(--incognito-subtle);
+    color: var(--incognito);
+}
+.composer-incognito > .pxi { flex: none; }
+.composer-incognito-text {
+    flex: 1;
+    min-width: 0;
+    font-size: var(--text-xs);
+    color: var(--text-dim);
+    line-height: 1.4;
+}
+.composer-incognito-text strong {
+    color: var(--incognito);
+    font-weight: 600;
+}
+#composer-incognito-btn { flex: none; }
+
+.incognito-chip {
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+    flex: none;
+    padding: 0 6px;
+    min-height: 20px;
+    border-radius: 3px;
+    border: 1px solid var(--incognito);
+    background: var(--incognito-subtle);
+    color: var(--incognito);
+    font-family: var(--mono);
+    font-size: var(--text-xxs);
+    white-space: nowrap;
+    cursor: pointer;
+}
+.incognito-chip:hover { background: color-mix(in srgb, var(--incognito) 20%, transparent); }
+.incognito-chip:focus-visible {
+    outline: 2px solid var(--incognito);
+    outline-offset: 1px;
+}
+
+.session-incognito-mark {
+    display: inline-flex;
+    align-items: center;
+    flex: none;
+    color: var(--incognito);
+    margin-right: 2px;
+}
+
+.incognito-card {
+    width: 100%;
+    max-width: 520px;
+    text-align: left;
+    padding: var(--sp-4);
+    border: 1px solid color-mix(in srgb, var(--incognito) 45%, var(--border));
+    border-radius: var(--radius-lg);
+    background: var(--incognito-subtle);
+    color: var(--text);
+    font-size: var(--text-sm);
+    line-height: 1.55;
+}
+.incognito-card-title {
+    display: flex;
+    align-items: center;
+    gap: var(--sp-2);
+    margin: 0 0 var(--sp-2);
+    font-family: var(--serif);
+    font-size: var(--text-xl);
+    font-weight: 500;
+    color: var(--incognito);
+}
+.incognito-summary {
+    margin: 0 0 var(--sp-3);
+    color: var(--text-bright);
+}
+.incognito-subhead {
+    margin: var(--sp-3) 0 var(--sp-1);
+    font-size: var(--text-xs);
+    font-weight: 600;
+    letter-spacing: 0.04em;
+    text-transform: uppercase;
+    color: var(--incognito);
+}
+.incognito-list {
+    margin: 0;
+    padding-left: 1.2em;
+    color: var(--text-dim);
+}
+.incognito-list li + li { margin-top: 2px; }
+.incognito-endpoint-role { color: var(--text); }
+.incognito-endpoint-name { font-family: var(--mono); font-size: var(--text-xs); }
+.incognito-endpoint.is-internet .incognito-endpoint-where { color: var(--warning); font-weight: 600; }
+.incognito-endpoint.is-unknown .incognito-endpoint-where { color: var(--text-faint); }
+
+/* The first screen of an empty incognito chat: a smaller sigil, then the
+   card. Taller than the hero, so it grows downwards instead of centring
+   off the top of the pane. */
+.empty-state--incognito {
+    height: auto;
+    min-height: 100%;
+    padding: var(--sp-6) var(--sp-4);
+}
+.empty-state--incognito .empty-state-figure {
+    width: 150px;
+    height: 150px;
+    margin-bottom: var(--sp-3);
+}
+.empty-state--incognito .empty-state-title { font-size: 34px; }
+
+/* The Details dialog reuses the sheet card; the card inside it sits flat. */
+.incognito-details .incognito-card {
+    border: none;
+    background: none;
+    padding: 0 var(--sp-3) var(--sp-3);
+    max-width: none;
+}
+.incognito-details {
+    max-height: 85vh;
+    overflow-y: auto;
+}
+
 /* Optimistic user bubble whose POST was rejected — not actually sent */
 .message.rejected {
     opacity: 0.55;
@@ -1496,6 +1654,61 @@ body.sidebar-resizing {
     animation: pulse var(--pulse-fast) ease-in-out infinite;
 }
 
+/* Pictures in a message. A workspace image is a thumbnail button (render.js)
+   that opens the viewer (components/lightbox.js). The cap is on HEIGHT so a
+   tall render and a wide one take a similar amount of the transcript, and a
+   picture is never wider than the column whatever its pixel size. */
+.chat-image-btn {
+    display: inline-block;
+    vertical-align: top;
+    max-width: 100%;
+    margin: var(--sp-1) 0;
+    padding: 0;
+    border: 1px solid var(--border);
+    border-radius: var(--radius);
+    background: var(--bg-surface);
+    overflow: hidden;
+    line-height: 0;
+    cursor: zoom-in;
+}
+.chat-image-btn:hover { border-color: var(--border-focus); }
+.chat-image-btn:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+.chat-image {
+    display: block;
+    max-width: min(240px, 70vw);
+    max-height: 160px;
+    width: auto;
+    height: auto;
+}
+/* Two or more pictures: a contact sheet of small square tiles, cropped to
+   fill. Two across for 2 or 4 pictures, three across otherwise. The viewer
+   shows the whole picture; the tile is only for picking one. */
+.chat-image-row {
+    display: grid;
+    grid-template-columns: repeat(3, minmax(0, 132px));
+    gap: var(--sp-2);
+    max-width: 100%;
+}
+.chat-image-row.chat-image-cols-2 { grid-template-columns: repeat(2, minmax(0, 132px)); }
+.chat-image-row .chat-image-btn { display: block; margin: 0; width: 100%; aspect-ratio: 1; }
+.chat-image-row .chat-image {
+    width: 100%;
+    height: 100%;
+    max-width: none;
+    max-height: none;
+    object-fit: cover;
+}
+.chat-image-row .chat-image-btn.chat-image-missing { aspect-ratio: auto; }
+.message.user .content .chat-attachments { margin-top: var(--sp-2); }
+.chat-image-btn.chat-image-missing {
+    padding: var(--sp-2) var(--sp-3);
+    line-height: 1.4;
+    font-family: var(--mono);
+    font-size: var(--text-xs);
+    color: var(--text-faint);
+    cursor: default;
+}
+
 .message.assistant .content p { margin-bottom: 0.75em; }
 .message.assistant .content p:last-child { margin-bottom: 0; }
 .message.assistant .content ul,
@@ -1700,6 +1913,63 @@ body.sidebar-resizing {
     flex: none;
     display: flex;
     gap: var(--sp-1);
+}
+
+/* Thinking — a reasoning model's chain of thought (stream.reasoning, and the
+   row's `reasoning` on reload). A native <details>, folded by default and
+   deliberately quieter than a tool group: one faint line in the transcript,
+   the text behind it only for a reader who opens it. Plain text, not
+   markdown — it is the model's scratch work, not an answer. */
+.thinking {
+    margin: var(--sp-1) 0 var(--sp-2);
+    max-width: 72ch;
+    font-family: var(--mono);
+    color: var(--text-faint);
+}
+.thinking > summary {
+    display: inline-flex;
+    align-items: center;
+    gap: var(--sp-1);
+    padding: 2px;
+    cursor: pointer;
+    user-select: none;
+    list-style: none;
+    font-size: var(--text-xxs);
+    text-transform: uppercase;
+    letter-spacing: 0.05em;
+    transition: color var(--transition);
+}
+.thinking > summary::-webkit-details-marker { display: none; }
+.thinking > summary::before {
+    content: '\25b8';
+    display: inline-block;
+    transition: transform var(--transition);
+}
+.thinking[open] > summary::before { transform: rotate(90deg); }
+.thinking > summary:hover { color: var(--accent-dim); }
+.thinking > summary:focus-visible {
+    outline: 2px solid var(--accent);
+    outline-offset: 2px;
+    border-radius: var(--radius-sm);
+}
+/* Live: the label breathes while the model is still thinking, the same
+   pulse the empty answer bubble uses (cut to a stop under reduced motion). */
+.thinking.thinking-live > summary {
+    --pulse-peak: 0.45;
+    --pulse-dip: 1;
+    animation: pulse var(--pulse-fast) ease-in-out infinite;
+}
+.thinking-body {
+    margin-top: var(--sp-1);
+    padding: var(--sp-1) var(--sp-3);
+    border-left: 2px solid var(--border);
+    font-size: var(--text-xs);
+    line-height: 1.55;
+    color: var(--text-dim);
+    white-space: pre-wrap;
+    overflow-wrap: anywhere;
+    max-height: 24rem;
+    overflow-y: auto;
 }
 
 /* Tool call groups */
@@ -4194,7 +4464,8 @@ mark.ts-mark.current {
     letter-spacing: 0.06em;
     padding: var(--sp-1) var(--sp-3) var(--sp-2);
 }
-.model-menu-list { max-height: 40vh; overflow-y: auto; }
+.model-menu-list { max-height: 60vh; overflow-y: auto; }
+.model-session-effort { color: var(--accent); }
 .model-menu-group {
     font-size: var(--text-xxs);
     color: var(--text-faint);
@@ -5246,4 +5517,13 @@ mark.ts-mark.current {
    the buttons to nothing. */
 @media (max-width: 620px) {
     .compose-editor-hint { flex-basis: 100%; }
+}
+
+/* The one-line text dialog (modals/prompt.js). Same card as confirm; the field
+   reuses .msg-note-input (16px on touch, so iOS does not zoom). */
+.prompt-card .msg-note-label { margin: 0; }
+.prompt-error {
+    margin: var(--sp-2) 0 0;
+    color: var(--error);
+    font-size: var(--text-sm);
 }

@@ -136,6 +136,9 @@ class StreamOutcome:
 
     content: str = ""
     tool_calls: list[dict] = field(default_factory=list)
+    # The model's reasoning for this attempt, kept apart from `content`: it is
+    # stored beside the answer and shown folded, never read as the answer.
+    reasoning: str = ""
     error: str | None = None
     finish_reason: str | None = None
     # The model that served the last attempt — the fallback, if the ladder
@@ -196,6 +199,16 @@ def _quota_block_remaining(model: str) -> float:
     return remaining
 
 
+def _note_egress(session_id: str, model: str, provider: str, *, failover: bool = False) -> None:
+    """Incognito egress notice for one model call. Never raises into the ladder."""
+    try:
+        from core import egress
+
+        egress.note_model_call(session_id, model, provider, failover=failover)
+    except Exception as e:
+        logger.debug("egress notice skipped: %s", type(e).__name__)
+
+
 async def stream_with_failover(
     *,
     client,
@@ -215,8 +228,15 @@ async def stream_with_failover(
     failure_reason: str | None = None,
     surface_context_overflow: bool = False,
     label: str = "LLM stream",
+    on_activity=None,
 ) -> StreamOutcome:
     """Stream one response, retrying and failing over as needed.
+
+    on_activity    — called on every provider event. A long generation is
+                     work: a worker streaming a 130 s file_write call emitted
+                     no event at all (tool-call deltas are not forwarded), so
+                     await_workers read it as idle > 120 s and gave up on it
+                     (field case, session 0e6c653fae70).
 
     messages       — what to send now (already normalized for the provider).
     base_messages  — the compiled, un-normalized messages. Re-normalized for
@@ -247,11 +267,16 @@ async def stream_with_failover(
 
     while True:
         content = ""
+        reasoning = ""
         tool_calls: list[dict] = []
         err: str | None = None
         finish_reason: str | None = None
         attempt_failure_reason = "provider_stream_error"
         started_at = time.monotonic()
+
+        # Incognito: say where this attempt's model runs when it is not this
+        # machine. A notice only; the model is never changed for it.
+        _note_egress(session_id, current_model, serving_provider(client, current_model))
 
         if not client.has_capacity(current_model):
             emit({"type": "session.waiting_llm"})
@@ -270,9 +295,17 @@ async def stream_with_failover(
                 session_created_at=sched_created_at,
                 session_priority=sched_priority,
             ):
+                if on_activity is not None:
+                    on_activity()
                 if event.type == StreamEventType.TOKEN and event.content:
                     content += event.content
                     emit({"type": "stream.token", "content": event.content})
+
+                elif event.type == StreamEventType.REASONING and event.reasoning:
+                    # Its own event type, so no client can paint thinking into
+                    # the answer. stream.reset clears it with the partial.
+                    reasoning += event.reasoning
+                    emit({"type": "stream.reasoning", "content": event.reasoning})
 
                 elif event.type == StreamEventType.TOOL_CALL and event.tool_calls:
                     _merge_tool_call_deltas(tool_calls, event.tool_calls)
@@ -338,6 +371,7 @@ async def stream_with_failover(
         outcome = StreamOutcome(
             content=content,
             tool_calls=tool_calls,
+            reasoning=reasoning,
             error=err,
             finish_reason=finish_reason,
             model=current_model,
@@ -415,6 +449,9 @@ async def stream_with_failover(
             )
             emit({"type": "stream.reset", "discard_partial": True, "reason": "fallback"})
             emit({"type": "stream.fallback", "model": fallback})
+            # Always shown in an incognito session, wherever the backup runs:
+            # the turn is now on a model the user did not pick.
+            _note_egress(session_id, fallback, serving_provider(client, fallback), failover=True)
             fb_provider = client.resolve_provider(fallback)
             if fb_provider in OPENAI_FORMAT_PROVIDERS:
                 current_messages = normalize_for_openrouter(base_messages)

@@ -8,6 +8,7 @@ import { openSpaceModal, openSpaceDeleteDialog, openSuggestionSheet } from './mo
 import { confirmDanger } from './modals/confirm.js';
 import { actionSheet } from './modals/sheet.js';
 import { notify } from '../feedback.js';
+import { isIncognito } from '../incognito.js';
 
 // ---------------------------------------------------------------------------
 // Session type definitions
@@ -47,8 +48,11 @@ const CHILD_TYPES = new Set(['worker', 'rlm']);
 // user learns "Older", not two that could drift into disagreeing about what
 // the word means.
 const GROUP_ORDER = ['Pinned', 'Today', 'Yesterday', 'This Week', 'This Month', 'Older'];
+// Every open of the UI starts with Today open and everything else folded —
+// spaces and Archived included. The one exception is the group that holds the
+// session the page lands on, which opens so its row is in view.
 const DEFAULT_COLLAPSED = {
-    Pinned: false, Today: false, Yesterday: false,
+    Pinned: true, Today: false, Yesterday: true,
     'This Week': true, 'This Month': true, Older: true,
 };
 
@@ -345,10 +349,11 @@ function _initResizer() {
 
     let dragging = false;
     handle.addEventListener('pointerdown', (e) => {
-        // The handle is display:none on the other two tiers, so this only
-        // ever fires under a mouse. The guard is here for the reason
-        // file-panel.js has the same one: a stylesheet is not a contract.
-        if (isTouch() || isCompact() || e.button !== 0) return;
+        // The compact tier has a drawer, not an edge. A docked tablet gets
+        // the same drag with a finger: touch.css widens the strip to 24px
+        // and turns off the browser's own touch gestures on it.
+        if (isCompact() || (e.pointerType === 'mouse' && e.button !== 0)) return;
+        e.preventDefault();
         dragging = true;
         // Capture, so a pointer that outruns a 6px strip — which it will —
         // keeps sending its moves here instead of to whatever it flew over.
@@ -376,6 +381,7 @@ function _initResizer() {
     };
     handle.addEventListener('pointerup', endDrag);
     handle.addEventListener('pointercancel', endDrag);
+    handle.addEventListener('touchmove', (e) => { if (dragging) e.preventDefault(); }, { passive: false });
 
     // Double-click puts the width back to whatever the stylesheets say, which
     // is not one number: 270 on a desktop, 220 under the 1024px rule.
@@ -723,12 +729,24 @@ export function renderSessionList(sessions, activeSid, spaces = []) {
     // this is the second line rather than the first: it catches a payload
     // fetched before the toggle, and a legacy cron session typed 'normal',
     // which the server's column-keyed clause cannot see as a cron session.
-    const topLevel = allTopLevel.filter(s => !hidden[_getTypeKey(s)]);
-    const children = allChildren.filter(s => !hidden[_getTypeKey(s)]);
+    const visibleChildren = allChildren.filter(s => !hidden[_getTypeKey(s)]);
+
+    // A child whose parent is not in this payload at all (archived before
+    // archiving took children along, deleted, or past the page horizon) has
+    // nowhere to nest. It used to be drawn loose after the last group, where
+    // it looked like part of that group but never folded with it. Now it is
+    // an ordinary row, bucketed by its own time like any other, and anything
+    // it owns still nests under it. A child whose parent IS in the payload
+    // stays with that parent — hidden with it, folded with it, capped with it.
+    const payloadIds = new Set(sessions.map(s => s.id));
+    const isStray = c => !c.parent_session_id || !payloadIds.has(c.parent_session_id);
+    const topLevel = allTopLevel.filter(s => !hidden[_getTypeKey(s)])
+        .concat(visibleChildren.filter(isStray));
+    const children = visibleChildren.filter(c => !isStray(c));
 
     const childrenByParent = {};
     for (const c of children) {
-        const pid = c.parent_session_id || '_orphan';
+        const pid = c.parent_session_id;
         if (!childrenByParent[pid]) childrenByParent[pid] = [];
         childrenByParent[pid].push(c);
     }
@@ -873,16 +891,6 @@ export function renderSessionList(sessions, activeSid, spaces = []) {
 
     _renderListEnd(list, sessions.length);
 
-    // Orphaned children (parent filtered out or missing)
-    const renderedParents = new Set(topLevel.map(s => s.id));
-    for (const [pid, ws] of Object.entries(childrenByParent)) {
-        if (pid === '_orphan' || !renderedParents.has(pid)) {
-            for (const w of ws) {
-                _renderSessionItem(w, list, activeSid, true);
-            }
-        }
-    }
-
     // Empty states. "Nothing here" is only useful with the next action
     // attached to it — and the two ways of ending up with an empty list want
     // different next actions.
@@ -929,7 +937,7 @@ export function renderSessionList(sessions, activeSid, spaces = []) {
 function _renderArchivedGroup(list, activeSid, sidebarState) {
     if (!_showArchived()) return;
 
-    const collapsed = sidebarState.collapsed?.[ARCHIVED_GROUP] ?? false;
+    const collapsed = sidebarState.collapsed?.[ARCHIVED_GROUP] ?? true;
     const header = el('div', {
         class: 'session-group-header archived-group-header' + (collapsed ? ' collapsed' : ''),
         'data-group': ARCHIVED_GROUP,
@@ -1121,7 +1129,7 @@ function _renderSpaceGroup(space, group, list, activeSid, childrenByParent, side
         (childrenByParent[s.id] || []).some(w => w.id === activeSid ||
             (childrenByParent[w.id] || []).some(g => g.id === activeSid)));
     const savedCollapsed = sidebarState.collapsed?.[collapseKey];
-    const collapsed = savedCollapsed !== undefined ? savedCollapsed : (hasActive ? false : false);
+    const collapsed = savedCollapsed !== undefined ? savedCollapsed : !hasActive;
 
     // The disclosure control is an inner role=button, not the whole header:
     // the header also holds three real buttons, and an interactive element
@@ -1392,6 +1400,37 @@ function _getTypeKey(session) {
     return 'chat';
 }
 
+// Session kinds that run on their own schedule. A running one is never what a
+// person opening the UI came to watch, so it never takes the first view.
+const BACKGROUND_TYPES = new Set(['cron', 'snooze', 'canary']);
+
+/**
+ * The session a fresh load should open: the most recently updated running
+ * conversation, or null when nothing is running.
+ *
+ * A running worker or RLM run counts as the session that owns it — that is
+ * where its progress shows — so the walk climbs parent links to the top.
+ * A child whose parent is not in the list stands for itself.
+ */
+export function pickLandingSession(sessions, isBusy) {
+    const byId = new Map((sessions || []).map(s => [s.id, s]));
+    let best = null;
+    let bestAt = '';
+    for (const s of byId.values()) {
+        if (!isBusy(s)) continue;
+        let root = s;
+        for (let hops = 0; hops < 8 && CHILD_TYPES.has(root.session_type); hops++) {
+            const parent = byId.get(root.parent_session_id);
+            if (!parent) break;
+            root = parent;
+        }
+        if (BACKGROUND_TYPES.has(_getTypeKey(root))) continue;
+        const at = String(s.updated_at || '');
+        if (!best || at > bestAt) { best = root; bestAt = at; }
+    }
+    return best ? best.id : null;
+}
+
 // ---------------------------------------------------------------------------
 // Rendering helpers
 // ---------------------------------------------------------------------------
@@ -1557,6 +1596,21 @@ function _sessionActions(session, titleText) {
         move(anchor) { _openMoveMenu(session, anchor); },
         copyId(btn) { return _copySessionId(btn, session.id); },
         async remove() {
+            // An incognito chat is gone the moment you confirm. Holding it for
+            // an undo window would keep a "deleted" chat on the server.
+            if (isIncognito(session.id)) {
+                const ok = await confirmDanger({
+                    title: 'Delete this incognito chat?',
+                    body: [
+                        `“${titleText}”`,
+                        'Deletes the transcript and every file this chat made. This cannot be undone.',
+                    ],
+                    verb: 'Delete',
+                    cancelLabel: 'Keep',
+                });
+                if (ok) _deleteNow(session.id, titleText);
+                return;
+            }
             const n = session.message_count;
             const what = n == null ? '' : ` and its ${n} message${n === 1 ? '' : 's'}`;
             const ok = await confirmDanger({
@@ -1669,16 +1723,21 @@ async function _openSessionSheet(session, { anchor = null } = {}) {
     const act = _sessionActions(session, titleText);
 
     const archived = !!session.archived_at;
+    // The server refuses pin, archive and spaces for an incognito chat: it
+    // is meant to be deleted, not kept. Rename and delete stay.
+    const incognito = isIncognito(session.id);
     const items = [];
     if (!isChild) {
-        items.push({ id: 'pin', label: session.pinned ? 'Unpin' : 'Pin to top', icon: 'pin' });
+        if (!incognito) items.push({ id: 'pin', label: session.pinned ? 'Unpin' : 'Pin to top', icon: 'pin' });
         items.push({ id: 'rename', label: 'Rename', icon: 'edit' });
-        if (_spaces.length) items.push({ id: 'move', label: 'Move to space…', icon: 'move' });
+        if (_spaces.length && !incognito) items.push({ id: 'move', label: 'Move to space…', icon: 'move' });
         // Above Delete on purpose: it is the answer to the question Delete
         // was being asked, and the safe one.
-        items.push(archived
-            ? { id: 'restore', label: 'Restore', icon: 'unarchive' }
-            : { id: 'archive', label: 'Archive', icon: 'archive' });
+        if (!incognito) {
+            items.push(archived
+                ? { id: 'restore', label: 'Restore', icon: 'unarchive' }
+                : { id: 'archive', label: 'Archive', icon: 'archive' });
+        }
     }
     items.push({ id: 'copy', label: 'Copy session id', icon: 'copy' });
     items.push({ id: 'delete', label: 'Delete', icon: 'trash', danger: true });
@@ -1700,6 +1759,7 @@ function _renderSessionItem(session, container, activeSid, isWorker, depth = 1) 
     const typeDef = SESSION_TYPES[typeKey];
     const titleText = _displayTitle(session, typeKey);
     const act = _sessionActions(session, titleText);
+    const incognito = isIncognito(session.id);
 
     const meta = [];
 
@@ -1751,7 +1811,7 @@ function _renderSessionItem(session, container, activeSid, isWorker, depth = 1) 
         // archive, copy id and delete are all in it, reachable by mouse and
         // by keyboard — and Delete is no longer something a mis-aimed click
         // can reach at all. (L02)
-        if (!isWorker) {
+        if (!isWorker && !incognito) {
             // Pin toggle — pinned sessions live in their own group at the top.
             actions.push(el('button', {
                 class: `session-pin${session.pinned ? ' pinned' : ''}`,
@@ -1802,6 +1862,7 @@ function _renderSessionItem(session, container, activeSid, isWorker, depth = 1) 
     if (typeKey === 'cron') classes.push('cron-session');
     if (typeKey === 'snooze') classes.push('snooze-session');
     if (typeKey === 'rlm') classes.push('rlm-session');
+    if (incognito) classes.push('incognito-session');
 
     // Title with colored dot prefix
     const titleChildren = [];
@@ -1811,6 +1872,13 @@ function _renderSessionItem(session, container, activeSid, isWorker, depth = 1) 
     const isActive = _isBusy(session);
     const dotCls = `session-dot ${typeDef.cls}${isActive ? ' active-pulse' : ''}`;
     titleChildren.push(el('span', { class: dotCls, 'aria-hidden': 'true' }));
+    if (incognito) {
+        titleChildren.push(el('span', {
+            class: 'session-incognito-mark',
+            'aria-hidden': 'true',
+            title: 'Incognito — nothing is kept after you delete it',
+        }, [icon('incognito', { size: 12 })]));
+    }
     titleChildren.push(el('span', { class: 'session-title-text' }, [text(titleText)]));
 
     const attn = _attentionBadge(session);
@@ -1835,6 +1903,7 @@ function _renderSessionItem(session, container, activeSid, isWorker, depth = 1) 
     // the dot, the ticker text and those buttons out of what gets read.
     const nameParts = [titleText];
     if (typeKey !== 'chat') nameParts.push(typeDef.label);
+    if (incognito) nameParts.push('incognito');
     const attentionKind = _attentionOf(session);
     if (attentionKind === 'input') nameParts.push('waiting for your input');
     else if (attentionKind === 'done') nameParts.push('finished while you were away');
@@ -1938,6 +2007,26 @@ function _deleteWithUndo(sessionId, titleText) {
                 _repaint();
             });
     }, UNDO_MS);
+}
+
+/** Delete at once, with no undo window. Used for incognito chats. */
+function _deleteNow(sessionId, titleText) {
+    _deferredDeletes.add(sessionId);
+    _repaint();
+    Promise.resolve(_onDelete ? _onDelete(sessionId) : null)
+        .then(() => {
+            _deletedForGood.add(sessionId);
+            _archived = _archived.filter(x => x.id !== sessionId);
+            announce(`Deleted ${titleText}`);
+            notify('info', `Deleted “${titleText}” and its files`);
+        })
+        .catch((err) => {
+            notify('error', `Could not delete “${titleText}” — ${_reason(err)}.`);
+        })
+        .finally(() => {
+            _deferredDeletes.delete(sessionId);
+            _repaint();
+        });
 }
 
 function _repaint() {
@@ -2147,9 +2236,11 @@ function _updateArchivedLegend() {
 function _toggleArchived() {
     const state = _loadState();
     state.showArchived = !state.showArchived;
-    localStorage.setItem(STORAGE_KEY, JSON.stringify(state));
+    _writeState(state);
     _updateArchivedLegend();
     if (state.showArchived) {
+        // Asked for just now, so it opens; it only starts folded on a fresh load.
+        _saveCollapsed(ARCHIVED_GROUP, false);
         _loadArchived();
         announce('Showing archived sessions');
     } else {
@@ -2164,7 +2255,7 @@ function _toggleType(typeKey) {
     const state = _loadState();
     if (!state.hiddenTypes) state.hiddenTypes = {};
     state.hiddenTypes[typeKey] = !state.hiddenTypes[typeKey];
-    localStorage.setItem(STORAGE_KEY, JSON.stringify(state));
+    _writeState(state);
 
     // Update legend UI
     const btn = document.querySelector(`.legend-item[data-type="${typeKey}"]`);
@@ -2461,9 +2552,14 @@ function _flushVisited() {
             .slice(0, ids.length - VISITED_MAX)
             .forEach(id => delete seen[id]);
     }
+    // An incognito chat's stamp stays in memory for this page view only.
+    const out = {};
+    for (const [id, t] of Object.entries(seen)) {
+        if (!isIncognito(id)) out[id] = t;
+    }
     const state = _loadState();
-    state.lastVisited = seen;
-    localStorage.setItem(STORAGE_KEY, JSON.stringify(state));
+    state.lastVisited = out;
+    _writeState(state);
     _visitedDirty = false;
     _visitedFlushAt = Date.now();
 }
@@ -2497,23 +2593,53 @@ function _finishedWhileAway(session) {
 // localStorage persistence
 // ---------------------------------------------------------------------------
 
+// Folds (time groups, spaces, a space's buckets, a session's worker list)
+// live in memory only. Every open of the UI starts from the same shape —
+// Today open, everything else folded — and a fold the user makes holds until
+// the page reloads. They used to sit in localStorage, so one group opened in
+// March stayed open on every load after it.
+const _VIEW_KEYS = ['collapsed', 'parentCollapsed'];
+const _view = { collapsed: {}, parentCollapsed: {} };
+
 function _loadState() {
-    try { return JSON.parse(localStorage.getItem(STORAGE_KEY) || '{}'); }
-    catch { return {}; }
+    let stored = {};
+    try { stored = JSON.parse(localStorage.getItem(STORAGE_KEY) || '{}') || {}; }
+    catch { stored = {}; }
+    for (const k of _VIEW_KEYS) stored[k] = _view[k];
+    return stored;
+}
+
+/** Persist the durable part of the sidebar state; folds never reach storage. */
+function _writeState(state) {
+    const out = { ...state };
+    for (const k of _VIEW_KEYS) delete out[k];
+    try { localStorage.setItem(STORAGE_KEY, JSON.stringify(out)); } catch { /* storage blocked */ }
 }
 
 function _saveCollapsed(label, isCollapsed) {
-    const state = _loadState();
-    if (!state.collapsed) state.collapsed = {};
-    state.collapsed[label] = isCollapsed;
-    localStorage.setItem(STORAGE_KEY, JSON.stringify(state));
+    _view.collapsed[label] = isCollapsed;
 }
 
 function _saveParentCollapsed(orchId, isCollapsed) {
-    const state = _loadState();
-    if (!state.parentCollapsed) state.parentCollapsed = {};
-    state.parentCollapsed[orchId] = isCollapsed;
-    localStorage.setItem(STORAGE_KEY, JSON.stringify(state));
+    _view.parentCollapsed[orchId] = isCollapsed;
+}
+
+/**
+ * Drop what this browser remembers about a deleted session: its visit stamp
+ * and its worker fold. app.js calls this after every delete.
+ */
+export function forgetSession(sid) {
+    if (!sid) return;
+    delete _view.parentCollapsed[sid];
+    const seen = _visitedMap();
+    if (sid in seen) {
+        delete seen[sid];
+        _visitedDirty = true;
+    }
+    // Also clear a stamp written before this page loaded.
+    const stored = _loadState();
+    if (stored.lastVisited && sid in stored.lastVisited) _visitedDirty = true;
+    _flushVisited();
 }
 
 /** "Show all N" for one space — the same shape as parentCollapsed. */
@@ -2521,7 +2647,7 @@ function _saveSpaceShowAll(spaceId, on) {
     const state = _loadState();
     if (!state.spaceShowAll) state.spaceShowAll = {};
     state.spaceShowAll[spaceId] = !!on;
-    localStorage.setItem(STORAGE_KEY, JSON.stringify(state));
+    _writeState(state);
 }
 
 /** "Show all N" for one time group. */
@@ -2529,7 +2655,7 @@ function _saveTimeShowAll(label, on) {
     const state = _loadState();
     if (!state.timeShowAll) state.timeShowAll = {};
     state.timeShowAll[label] = !!on;
-    localStorage.setItem(STORAGE_KEY, JSON.stringify(state));
+    _writeState(state);
 }
 
 /**
@@ -2547,7 +2673,7 @@ function _clearSpaceBucketFolds(spaceId) {
     for (const key of Object.keys(state.collapsed)) {
         if (key.startsWith(prefix)) delete state.collapsed[key];
     }
-    localStorage.setItem(STORAGE_KEY, JSON.stringify(state));
+    _writeState(state);
 }
 
 // ---------------------------------------------------------------------------

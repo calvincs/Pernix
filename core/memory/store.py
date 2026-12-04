@@ -309,6 +309,17 @@ class MemoryStore:
 
         content = sanitize_entry_content(content)
 
+        # Every lesson writer passes one filter (2026-11-06): a stored
+        # "route the write through a privileged shell (root/sudo)" lesson
+        # would otherwise be quoted back to the agent at the moment of need.
+        if entry_type == "lesson":
+            from core.lessons import rejection
+
+            why = rejection(content)
+            if why:
+                logger.info("Lesson rejected (%s): %.80s", why, content)
+                return f"Error: lesson rejected ({why})"
+
         # Only dedup substantive entries — short strings (< 60 chars) have
         # unreliable similarity scores and are allowed through unconditionally.
         if not skip_dedup and len(content) >= 60:
@@ -342,10 +353,15 @@ class MemoryStore:
             revived = False
             raw = md_path.read_text(encoding="utf-8")
             if is_file_archived(raw):
-                raw = raw.replace("\n<!-- @archived: true -->", "", 1)
+                # Reopen with every old entry archived. Stripping only the
+                # header marker brought back every entry a merge had already
+                # moved out — a live copy in two files for each of them.
+                from core.memory.format import reopen_archived_file
+
+                raw = reopen_archived_file(raw)
                 md_path.write_text(raw, encoding="utf-8")
                 revived = True
-                logger.info("Revived archived memory file on append: %s", file_name)
+                logger.info("Revived archived memory file on append (old entries stay archived): %s", file_name)
 
             # File lock + DB commit must be atomic to prevent index/markdown drift.
             # Keep fcntl lock held until DB commit completes.
@@ -394,6 +410,10 @@ class MemoryStore:
                 finally:
                     fcntl.flock(f.fileno(), fcntl.LOCK_UN)
 
+        if entry_type == "lesson":
+            from core.lessons import index_lesson
+
+            index_lesson(file_name, epoch, content)
         return f"Saved to {file_name} (epoch={epoch})"
 
     def add_or_supersede_entry(
@@ -1016,6 +1036,39 @@ class MemoryStore:
         logger.info("Updated memory entry epoch=%d in '%s'", epoch, file_name)
         return f"Updated entry epoch={epoch} in '{file_name}'"
 
+    def retype_entry(self, file_name: str, epoch: int, new_type: str) -> bool:
+        """Change one entry's @type in markdown and the index. True on change."""
+        file_name = self._validate_name(file_name)
+        if not re.fullmatch(r"[a-z_]{2,20}", new_type or ""):
+            raise ValueError(f"Invalid entry type: {new_type}")
+        marker = f"<!-- @epoch: {epoch} -->"
+        changed = {"n": 0}
+
+        def transform(raw: str) -> str | None:
+            sections = raw.split("\n---\n")
+            out = []
+            for sec in sections:
+                if marker in sec and "<!-- @archived: true -->" not in sec:
+                    new = re.sub(r"<!-- @type:\s*\w+\s*-->", f"<!-- @type: {new_type} -->", sec, count=1)
+                    if new != sec:
+                        changed["n"] += 1
+                        sec = new
+                out.append(sec)
+            return "\n---\n".join(out) if changed["n"] == 1 else None
+
+        if not self.rewrite_file(file_name, transform):
+            return False
+        conn = self._connect()
+        try:
+            conn.execute(
+                "UPDATE memory_fts SET entry_type = ? WHERE file_name = ? AND epoch = ?",
+                (new_type, file_name, str(epoch)),
+            )
+            conn.commit()
+        finally:
+            conn.close()
+        return True
+
     def delete_entry(self, file_name: str, epoch: int) -> str:
         """Remove an entry (identified by epoch) from its file and FTS5 index.
 
@@ -1262,6 +1315,127 @@ class MemoryStore:
         logger.info("Moved %d entries from %s to %s", moved, source_file, target_file)
         return moved
 
+    def relocate_entries(
+        self,
+        source_file: str,
+        target_file: str,
+        epochs: list[int],
+        *,
+        reason: str,
+        enforce_ledger: bool = True,
+    ) -> dict:
+        """Move live entries to another file: the one path every sweep uses.
+
+        Copy, retire the source, and record the move, in one synchronous call.
+        Callers dispatch it with asyncio.to_thread, which cannot be cancelled,
+        so a snooze rung timeout can no longer land between the copy and the
+        archive (the race that left 283 bodies live in two files).
+
+        Per entry:
+          * refused  — the move ledger says no (core.memory.moves): moved
+                       within the cooldown, a reversal, or the breaker;
+          * deduped  — the target already holds the same body live: no copy,
+                       the source copy is retired and its hits are summed in;
+          * moved    — copied to the target and the source retired.
+        The retired source section is archived, and the compaction rung
+        removes it once its body is live elsewhere — the move leaves no
+        permanent tombstone.
+
+        enforce_ledger=False is for explicit user/agent moves only.
+        Returns {"moved": int, "deduped": int, "refused": [(epoch, why)],
+                 "retired": set[int]}.
+        """
+        from core.memory import moves as _moves
+
+        source_file = self._validate_name(source_file)
+        target_file = self._validate_name(target_file)
+        result: dict = {"moved": 0, "deduped": 0, "refused": [], "retired": set()}
+        if source_file == target_file or not epochs:
+            return result
+
+        md_content = self.read_file(source_file)
+        if not md_content:
+            return result
+        epoch_set = set(epochs)
+        entries = [e for e in parse_entries_from_markdown(source_file, md_content) if e.epoch in epoch_set]
+        if not entries:
+            return result
+
+        keys = {e.epoch: _moves.body_key(e.content) for e in entries}
+        to_move: list = []
+        twins: list[tuple] = []
+        conn = self._connect()
+        try:
+            history = _moves.load_history(conn, list(keys.values())) if enforce_ledger else {}
+            for e in entries:
+                why = (
+                    _moves.refusal(history.get(keys[e.epoch]), source_file, target_file, entry_type=e.entry_type)
+                    if enforce_ledger
+                    else ""
+                )
+                if why:
+                    result["refused"].append((e.epoch, why))
+                    continue
+                twin = conn.execute(
+                    "SELECT epoch FROM memory_fts WHERE file_name = ? AND content = ? LIMIT 1",
+                    (target_file, e.content),
+                ).fetchone()
+                if twin:
+                    twins.append((e, int(twin[0])))
+                else:
+                    to_move.append(e)
+
+            # Twins: the body is already live in the target. Sum the hits in.
+            for e, twin_epoch in twins:
+                hit_row = conn.execute(
+                    "SELECT hit_count, last_hit_at FROM memory_hits WHERE file_name = ? AND epoch = ?",
+                    (source_file, str(e.epoch)),
+                ).fetchone()
+                if hit_row:
+                    conn.execute(
+                        "INSERT INTO memory_hits (file_name, epoch, hit_count, last_hit_at) VALUES (?, ?, ?, ?) "
+                        "ON CONFLICT(file_name, epoch) DO UPDATE SET "
+                        "hit_count = hit_count + ?, last_hit_at = MAX(last_hit_at, ?)",
+                        (
+                            target_file,
+                            str(twin_epoch),
+                            hit_row["hit_count"],
+                            hit_row["last_hit_at"],
+                            hit_row["hit_count"],
+                            hit_row["last_hit_at"],
+                        ),
+                    )
+            conn.commit()
+        finally:
+            conn.close()
+
+        moved = self.move_entries(source_file, target_file, [e.epoch for e in to_move]) if to_move else 0
+        retired = {e.epoch for e, _ in twins}
+        if moved:
+            retired |= {e.epoch for e in to_move}
+        if retired:
+            from core.memory.sweeps import archive_entries
+
+            archive_entries(self, source_file, retired)
+            done = [e for e, _ in twins] + (to_move if moved else [])
+            conn = self._connect()
+            try:
+                _moves.record(conn, [(keys[e.epoch], source_file, target_file, reason) for e in done])
+                conn.commit()
+            finally:
+                conn.close()
+        result.update(moved=moved, deduped=len(twins), retired=retired)
+        if result["refused"]:
+            logger.debug(
+                "Relocate %s → %s (%s): refused %d (%s)",
+                source_file,
+                target_file,
+                reason,
+                len(result["refused"]),
+                ",".join(sorted({w for _, w in result["refused"]})),
+            )
+        return result
+
     # ------------------------------------------------------------------
     # Search operations
     # ------------------------------------------------------------------
@@ -1348,6 +1522,11 @@ class MemoryStore:
 
     def _record_hits(self, results: list[SearchResult]) -> None:
         """Record usage hits for search results. Non-blocking, never raises."""
+        from core import incognito
+
+        if incognito.is_active():
+            # A search from an incognito session leaves no mark on what it found.
+            return
         try:
             now = int(time.time())
             conn = self._connect()
@@ -1367,7 +1546,13 @@ class MemoryStore:
             logger.debug("Failed to record memory hits: %s", e)
 
     def search_lessons(
-        self, query: str, limit: int = 10, _track_hits: bool = True, space_slug: str | None = None
+        self,
+        query: str,
+        limit: int = 10,
+        _track_hits: bool = True,
+        space_slug: str | None = None,
+        *,
+        lexical_only: bool = False,
     ) -> list[SearchResult]:
         """Search lesson-type memory entries with age-based decay.
 
@@ -1382,15 +1567,44 @@ class MemoryStore:
         beyond). Lessons that survive after decay still show up — they're
         just outranked by anything fresher and roughly comparable.
         """
-        results = self.search(query, mode="hybrid", limit=limit * 4, _track_hits=False, space_slug=space_slug)
-        lessons = [r for r in results if r.entry.entry_type == "lesson"]
+        # Lesson rows queried directly (2026-11-06): the hybrid top-k over all
+        # 13.7k entries, filtered afterwards, returned no lesson at all for
+        # "MX and TXT records for <domain>" — skills and profiles filled it.
+        # The hybrid pass stays for its semantic matches; both channels score
+        # on the BM25 scale, so the union keeps the higher score per entry.
+        from core.memory.search import search_bm25
+
+        conn = self._connect()
+        try:
+            direct = search_bm25(conn, query, limit=limit * 2, entry_type="lesson")
+        finally:
+            conn.close()
+        merged: dict[tuple, SearchResult] = {}
+        hybrid = (
+            []
+            if lexical_only
+            else self.search(query, mode="hybrid", limit=limit * 4, _track_hits=False, space_slug=space_slug)
+        )
+        for r in [*direct, *(h for h in hybrid if h.entry.entry_type == "lesson")]:
+            key = (r.entry.file_name, r.entry.epoch)
+            if key not in merged or r.score > merged[key].score:
+                merged[key] = r
+        lessons = list(merged.values())
         if not lessons:
             return []
 
         now_ts = int(time.time())
+        # Use refreshes a lesson (2026-11-06): age runs from the later of when
+        # it was written and when it last helped (shown, error did not come
+        # back). A lesson shown >= 3 times that never helped sinks by half.
+        from core.lessons import activity
+
+        act = activity([(r.entry.file_name, r.entry.epoch) for r in lessons])
         decayed: list[SearchResult] = []
         for r in lessons:
-            age_days = max(0, (now_ts - int(r.entry.epoch or now_ts)) / 86400.0)
+            a = act.get((r.entry.file_name, int(r.entry.epoch)), {})
+            since = max(int(r.entry.epoch or now_ts), int(a.get("last_helped", 0)))
+            age_days = max(0, (now_ts - since) / 86400.0)
             if age_days < 14:
                 factor = 1.0
             elif age_days < 60:
@@ -1399,6 +1613,8 @@ class MemoryStore:
                 factor = 0.25
             else:
                 factor = 0.05
+            if a.get("recurred", 0) >= 3 and not a.get("helped", 0):
+                factor *= 0.5
             # SearchResult is a dataclass — replace the score field.
             from dataclasses import replace as _replace
 
@@ -1484,9 +1700,10 @@ class MemoryStore:
         """Entries whose vector is missing, model-mismatched, or content-stale.
 
         Staleness is judged in Python against the stored content_hash — the
-        markdown is truth and the vector must describe the current text.
+        markdown is truth and the vector must describe the current text, in
+        the current embed format (embeddings.document_text).
         """
-        from core.llm.embeddings import active_model
+        from core.llm.embeddings import active_model, document_text
         from core.llm.embeddings import content_hash as _hash
 
         model = active_model()
@@ -1500,9 +1717,12 @@ class MemoryStore:
                     for r in conn.execute("SELECT file_name, epoch, model, content_hash FROM vectors")
                 }
                 pending: list[dict] = []
-                for row in conn.execute("SELECT file_name, epoch, content FROM memory_fts"):
+                for row in conn.execute("SELECT file_name, epoch, entry_type, content FROM memory_fts"):
                     key = (row["file_name"], str(row["epoch"]))
-                    h = _hash(row["content"])
+                    # Hash the text as embedded, not the bare content: a
+                    # format change (prefix, header) re-embeds the corpus.
+                    text = document_text(row["content"], row["file_name"], row["entry_type"] or "")
+                    h = _hash(text)
                     have = existing.get(key)
                     if have is not None and have[0] == model and have[1] == h:
                         continue
@@ -1511,6 +1731,7 @@ class MemoryStore:
                             "file_name": row["file_name"],
                             "epoch": str(row["epoch"]),
                             "content": row["content"],
+                            "text": text,
                             "content_hash": h,
                         }
                     )
@@ -1781,10 +2002,17 @@ class MemoryStore:
 
         md_count = 0
         collisions = 0
+        total_bytes = 0
+        archived_sections = 0
+        bloated: list[str] = []
         for md_path in self._dir.glob("*.md"):
             if not _NAME_RE.match(md_path.stem):
                 continue  # not indexable (see reindex) — not a drift signal either
-            if md_path.stat().st_size > 50 * 1024 * 1024:
+            size = md_path.stat().st_size
+            total_bytes += size
+            if size > 5 * 1024 * 1024:
+                bloated.append(md_path.stem)
+            if size > 50 * 1024 * 1024:
                 # reindex skips these too; counting them made in_sync False
                 # forever and every reconcile a full rebuild.
                 continue
@@ -1794,6 +2022,10 @@ class MemoryStore:
                 logger.warning("Skipping unreadable memory file %s: %s", md_path.name, e)
                 continue
             entries = parse_entries_from_markdown(md_path.stem, raw)
+            archived = raw.count("<!-- @archived: true -->")
+            archived_sections += archived
+            if archived > 1000 and md_path.stem not in bloated:
+                bloated.append(md_path.stem)
             md_count += len(entries)
             epochs = [e.epoch for e in entries]
             collisions += len(epochs) - len(set(epochs))
@@ -1804,7 +2036,34 @@ class MemoryStore:
             "in_sync": indexed == md_count,
             "epoch_collisions": collisions,
             "files": len(list(self._dir.glob("*.md"))),
+            # Churn signals (2026-11-06): the store reached 143 MB with 9 MB
+            # live and nothing reported it for three months.
+            "store_mb": round(total_bytes / 1e6, 1),
+            "archived_sections": archived_sections,
+            "bloated_files": sorted(bloated)[:10],
+            "profile_entries": self._profile_count(),
+            **self._move_stats(),
         }
+
+    def _profile_count(self) -> int:
+        conn = self._connect()
+        try:
+            return conn.execute("SELECT COUNT(*) FROM memory_fts WHERE entry_type = 'profile'").fetchone()[0]
+        except Exception:
+            return 0
+        finally:
+            conn.close()
+
+    def _move_stats(self) -> dict:
+        from core.memory import moves
+
+        conn = self._connect()
+        try:
+            return moves.stats(conn)
+        except Exception:
+            return {}
+        finally:
+            conn.close()
 
     def repair_archived_with_live_rows(self) -> int:
         """Reopen archived files that still have rows in the index.
@@ -1928,6 +2187,49 @@ class MemoryStore:
 # ---------------------------------------------------------------------------
 # Module singleton
 # ---------------------------------------------------------------------------
+
+# ---------------------------------------------------------------------------
+# Incognito: memory is read-only
+# ---------------------------------------------------------------------------
+# Every method that changes the corpus refuses while the running work belongs
+# to an incognito session. The callers (tools, distill, grading) check the
+# session first; this is the second lock, at the place the data would land,
+# for the caller nobody remembered to change.
+
+_INCOGNITO_READ_ONLY = (
+    "add_entry",
+    "add_or_supersede_entry",
+    "rewrite_file",
+    "write_file",
+    "update_entry",
+    "retype_entry",
+    "delete_entry",
+    "archive_file",
+    "delete_file",
+    "move_entries",
+    "relocate_entries",
+    "_write_locked",
+    "_ensure_file",
+)
+
+
+def _refuse_in_incognito(method):
+    import functools
+
+    @functools.wraps(method)
+    def guarded(self, *args, **kwargs):
+        from core import incognito
+
+        incognito.refuse_if_active(f"memory {method.__name__}")
+        return method(self, *args, **kwargs)
+
+    return guarded
+
+
+for _name in _INCOGNITO_READ_ONLY:
+    setattr(MemoryStore, _name, _refuse_in_incognito(getattr(MemoryStore, _name)))
+del _name
+
 
 _store: MemoryStore | None = None
 _store_lock = threading.Lock()

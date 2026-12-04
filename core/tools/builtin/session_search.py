@@ -113,6 +113,11 @@ def session_read(msg_id: int, _context: dict | None = None) -> str:
         return f"No message found with msg_id={mid}"
 
     sid = row.get("session_id") or ""
+    # A message of an incognito session does not exist for any other session.
+    from core import incognito
+
+    if not incognito.may_read(sid):
+        return f"No message found with msg_id={mid}"
     role = row.get("role") or "?"
     created = (row.get("created_at") or "")[:19]
     tool_call_id = row.get("tool_call_id") or ""

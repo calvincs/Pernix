@@ -98,6 +98,14 @@ _FED_PER_SOURCE = 3
 _FED_SNIPPET_CHARS = 160
 
 
+def _incognito_viewer() -> str:
+    """The incognito root of the caller, or "" — the only root whose
+    transcripts a transcript search may return."""
+    from core import incognito
+
+    return incognito.active_root() or ""
+
+
 def _federated_sections(query: str) -> str:
     q = " ".join(query.split()).lower()
     if not q:
@@ -129,9 +137,11 @@ def _federated_sections(query: str) -> str:
         fts_q = '"' + q.replace('"', " ") + '"'
         with connect_sessions() as conn:
             rows = conn.execute(
-                "SELECT session_id, snippet(messages_fts, 2, '', '', '…', 14) sn "
-                f"FROM messages_fts WHERE messages_fts MATCH ? LIMIT {_FED_PER_SOURCE}",
-                (fts_q,),
+                "SELECT f.session_id, snippet(messages_fts, 2, '', '', '…', 14) sn "
+                "FROM messages_fts f LEFT JOIN sessions s ON s.id = f.session_id "
+                "WHERE messages_fts MATCH ? AND (s.incognito_root IS NULL OR s.incognito_root = ?) "
+                f"LIMIT {_FED_PER_SOURCE}",
+                (fts_q, _incognito_viewer()),
             ).fetchall()
         for r in rows:
             sections.append(f"[session {str(r['session_id'])[:12]}] …{' '.join(str(r['sn']).split())}…")
@@ -444,6 +454,7 @@ def recall(
     top: int = 5,
     file: str = "",
     include_seen: bool = False,
+    type: str = "",
     _context: dict | None = None,
 ) -> str:
     """Fast FTS5 memory search. Returns scored results (score > 3.0 = strong,
@@ -465,11 +476,12 @@ def recall(
         from core.spaces import space_slug_for_session
 
         fetch = top * 2 if file else top
-        results = store.search(
-            query,
-            limit=fetch,
-            space_slug=space_slug_for_session((_context or {}).get("session_id", "")),
-        )
+        _space = space_slug_for_session((_context or {}).get("session_id", ""))
+        if (type or "").strip().lower() == "lesson":
+            # Lesson rows directly — past workarounds for a tool error.
+            results = store.search_lessons(query, limit=fetch, space_slug=_space)
+        else:
+            results = store.search(query, limit=fetch, space_slug=_space)
         if file:
             results = [r for r in results if r.entry.file_name.lower() == file.lower()][:top]
         if not results:
@@ -766,6 +778,13 @@ def register(reg) -> None:
                 "file": {
                     "type": "string",
                     "description": "Optional: restrict search to one memory file by name (e.g. pernix.lessons)",
+                },
+                "type": {
+                    "type": "string",
+                    "description": (
+                        "Optional: 'lesson' searches only past lessons (workarounds learned from tool "
+                        "failures). Use it with the error text after a tool fails."
+                    ),
                 },
                 "include_seen": {
                     "type": "boolean",

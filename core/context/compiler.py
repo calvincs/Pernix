@@ -17,6 +17,7 @@ from pathlib import Path
 from config import settings
 from core.context.compaction import apply_view_pruning, exclude_orphans
 from core.context.tokens import get_estimator
+from core.llm import reasoning as reasoning_mod
 from core.llm.types import extract_tool_call_fields
 from db import models as db
 
@@ -93,6 +94,54 @@ MAX_INLINE_ATTACH_BYTES = 32 * 1024 * 1024
 _attach_block_cache: dict[tuple, dict] = {}
 _ATTACH_CACHE_MAX = 8
 
+_PIL_SAVE_FORMAT = {".jpg": "JPEG", ".jpeg": "JPEG", ".png": "PNG", ".webp": "WEBP"}
+
+
+def _fit_image(data: bytes, ext: str, max_edge: int) -> tuple[bytes, str | None]:
+    """Shrink a picture so its longer edge is at most `max_edge` pixels.
+
+    A phone photo is 12 megapixels or more. A vision model turns pixels into
+    tokens, and a self-hosted server sets a hard token limit for one picture:
+    it answers 400 for a larger one, and the turn then leaves the selected
+    model. No task here needs the full size, so the picture is fitted before
+    it is sent.
+
+    The stored orientation tag is applied to the pixels first. A re-encoded
+    file carries no tag, so without this step a portrait photo arrives on its
+    side.
+
+    Returns (bytes, mime). mime is None when the bytes are the original ones:
+    the picture already fits, the limit is 0 (off), the file is animated, or
+    it cannot be decoded.
+    """
+    if max_edge <= 0:
+        return data, None
+    try:
+        import io
+
+        from PIL import Image, ImageOps
+
+        with Image.open(io.BytesIO(data)) as img:
+            if max(img.size) <= max_edge or getattr(img, "is_animated", False):
+                return data, None
+            if img.format == "JPEG":
+                # Decode at a reduced scale: several times faster on a large photo.
+                img.draft(img.mode, (max_edge, max_edge))
+            img = ImageOps.exif_transpose(img)
+            img.thumbnail((max_edge, max_edge), Image.LANCZOS)
+            fmt = _PIL_SAVE_FORMAT.get(ext, "PNG")
+            if fmt == "JPEG" and img.mode not in ("RGB", "L"):
+                img = img.convert("RGB")
+            out = io.BytesIO()
+            if fmt == "JPEG":
+                img.save(out, fmt, quality=90)
+            else:
+                img.save(out, fmt)
+            return out.getvalue(), f"image/{fmt.lower()}"
+    except Exception as e:  # noqa: BLE001 — a bad file is sent as it is
+        logger.warning("could not fit image to %d px (%s); sending the original", max_edge, e)
+        return data, None
+
 
 def _extract_attached_filenames(text: str) -> list[str]:
     """Return the filenames referenced by [attached: ...] markers in text."""
@@ -127,9 +176,18 @@ def _expand_user_message_with_attachments(text: str, budget: int) -> tuple[list[
 
     blocks: list[dict] = [{"type": "text", "text": text}]
     spent = 0
+    # A self-hosted server can limit the pictures in one prompt and answers
+    # 400 for one more, which sends the turn to the backup model. The first
+    # N go in; the model is told the names of the rest.
+    max_images = int(getattr(settings, "image_max_per_prompt", 0) or 0)
+    images_in = 0
+    images_left_out: list[str] = []
     for fname in filenames:
         ext = Path(fname).suffix.lower()
         if ext not in _IMAGE_EXTENSIONS and ext not in _AUDIO_EXTENSIONS:
+            continue
+        if max_images and ext in _IMAGE_EXTENSIONS and images_in >= max_images:
+            images_left_out.append(fname)
             continue
         # Reject path traversal — `[attached: ../../etc/some.jpg]` must not
         # read outside the allowed roots even if the extension gate passes.
@@ -149,7 +207,7 @@ def _expand_user_message_with_attachments(text: str, budget: int) -> tuple[list[
         # — without memoization a 19MB WAV is re-read and re-base64'd (~25MB
         # of string churn on the event loop) once per round for the whole
         # turn. Key on (path, mtime, size) so an edited file re-encodes.
-        cache_key = (str(src), st.st_mtime_ns, st.st_size)
+        cache_key = (str(src), st.st_mtime_ns, st.st_size, getattr(settings, "image_max_edge", 0))
         block = _attach_block_cache.get(cache_key)
         if block is None:
             # ~33% overhead for base64. Check against remaining budget.
@@ -168,8 +226,11 @@ def _expand_user_message_with_attachments(text: str, budget: int) -> tuple[list[
             except OSError as e:
                 logger.warning("attachment read failed for %s: %s", src, e)
                 continue
-            b64 = base64.b64encode(data).decode()
             mime = _MIME_MAP.get(ext, "image/jpeg")
+            if ext in _IMAGE_EXTENSIONS:
+                data, fitted_mime = _fit_image(data, ext, int(getattr(settings, "image_max_edge", 0) or 0))
+                mime = fitted_mime or mime
+            b64 = base64.b64encode(data).decode()
             block = {
                 "type": "image_url",
                 "image_url": {"url": f"data:{mime};base64,{b64}"},
@@ -190,6 +251,16 @@ def _expand_user_message_with_attachments(text: str, budget: int) -> tuple[list[
             continue
         blocks.append(block)
         spent += block["_b64_len"]
+        if block.get("_kind") == "image":
+            images_in += 1
+    if images_left_out:
+        blocks[0] = {
+            "type": "text",
+            "text": text
+            + f"\n[Only the first {max_images} picture(s) are shown here: the model server takes at most "
+            + f"{max_images} per prompt. Not shown: {', '.join(images_left_out)}. "
+            + "Use view_image to look at one of them.]",
+        }
     return blocks, spent
 
 
@@ -287,6 +358,8 @@ All files go in the workspace, organized by project folder.
 - file_read/file_write/file_edit: paths relative to workspace root (e.g. "myproject/app.html")
 - glob: find files by pattern (e.g. "**/*.html")
 - bash: CWD is already the workspace root — use "myproject/file" not "workspace/myproject/file"
+- Scratch: throwaway files go in tmp/ in the workspace, not /tmp ($TMPDIR points there, so mktemp
+  uses it); clean up with rm -rf tmp/<dir>. Old entries are swept automatically.
 
 IMPORTANT: Tool output may be TRUNCATED if it exceeds the size limit. When you see
 "⚠ TRUNCATED" or "⚠ N lines remaining", you are missing data.
@@ -478,9 +551,9 @@ def _build_server_context() -> str:
             f"Base URL: {base_url}",
             f"Workspace files are served at: {base_url}/workspace/{{path}}",
             "",
-            'When you create a file in the workspace (e.g. "myproject/app.html"), you',
-            f"can open or examine it in a browser at: {base_url}/workspace/myproject/app.html",
-            "Substitute the actual relative path for any artifact you want to verify or share.",
+            f"To VIEW a file yourself (e.g. myproject/app.html): {base_url}/workspace/myproject/app.html",
+            "To SHARE one with the user, write a relative link: [Frog pond](frog-pond/frog-pond.html).",
+            "Never share localhost, /app/... or file:// links: they do not work on the user's device.",
             "",
             "SELF-INSPECTION — questions about Pernix's own state (notifications, reflect",
             "verdicts, cron runs, dream, canaries, other sessions):",
@@ -488,6 +561,8 @@ def _build_server_context() -> str:
             "  schema, data layout, API routes, and context blocks. Read it BEFORE guessing a",
             "  table name, path, or endpoint — it is regenerated every boot and cannot drift.",
             f"- The store is the SQLite file {db_path} (python3 sqlite3 from bash or repl) and this API.",
+            "- Reach this API from bash (curl) or repl. http_get, browse_web and browser are refused",
+            "  everywhere on this address except /workspace/ paths.",
             f"- GET {base_url}/openapi.json lists every route with its query params and their DEFAULTS.",
             "  Read it before guessing an endpoint. A list route that defaults to one status hides the",
             f"  rest: e.g. {base_url}/api/notifications?view=log for every row, not just what the bell shows.",
@@ -646,6 +721,9 @@ def _build_space_block(session_id: str) -> str:
         space = get_session_space(session_id)
         if not space:
             return ""
+        # Absolute: bash runs in the space folder, so a relative tmp/ would
+        # name the wrong folder, and the rm exemption refuses `$TMPDIR/...`.
+        scratch = Path(settings.workspace_dir).resolve() / "tmp"
         return (
             f"[SPACE]\n"
             f"This session belongs to the space \"{space['label']}\" (slug: {space['slug']}).\n"
@@ -654,12 +732,76 @@ def _build_space_block(session_id: str) -> str:
             f"files in it.\n"
             f"- It is NOT a sandbox: the rest of the workspace stays readable and writable "
             f"(existing files resolve wherever they live).\n"
+            f"- Scratch ($TMPDIR) is the shared {scratch}/, not a tmp/ in this folder: "
+            f"remove a scratch dir with rm -rf {scratch}/<dir>.\n"
             f"- Route memories for this space's work to {space_memory_prefix(space)}* files; "
             f"they are surfaced first in this space's searches."
         )
     except Exception as e:
         logger.debug("space block unavailable for %s: %s", session_id[:12], e)
         return ""
+
+
+def _build_incognito_block(session_id: str) -> str:
+    """[INCOGNITO SESSION] — tells the model what kind of session it is in.
+
+    The harness enforces the rules that can be enforced (memory writes are
+    refused, the file tools see one folder). This block covers the rest: the
+    model is the only one who knows, before it acts, that a step will send
+    the user's words somewhere or leave a file behind, so it is asked to say
+    so first. Constant for the life of the session, so it sits in the fixed
+    prefix. Empty for an ordinary session.
+
+    A lookup error is raised, not swallowed: an incognito session that ran
+    without this block would behave like an ordinary one.
+    """
+    from core import incognito
+
+    root = incognito.root_of(session_id)
+    if not root:
+        return ""
+    folder = incognito.workspace_dir(root)
+    scheme = "https" if settings.network_enabled else "http"
+    base_url = f"{scheme}://localhost:{settings.port}"
+    refused = ", ".join(incognito.denied_tool_names())
+    kept = ", ".join(sorted(n for n, p in incognito.TOOL_POLICY.items() if p == "warn"))
+    return "\n".join(
+        [
+            "[INCOGNITO SESSION]",
+            "This is an incognito session. The user chose it so that nothing from this chat is kept.",
+            "When the chat is deleted, its transcript and every file in its folder are removed.",
+            "",
+            "What the harness does for you:",
+            f"- Memory is read-only. You can recall. These tools are refused: {refused}.",
+            "  If the user asks you to remember something, say you cannot in this chat, and that",
+            "  an ordinary chat can.",
+            f"- Your only folder is {folder}. bash starts there, and the file tools read and",
+            "  write only there. The shared workspace and /tmp are not available to the file tools.",
+            f"- To view a file in this folder yourself, use {base_url}/workspace/<path>?session_id={root}",
+            "  (the plain /workspace/<path> address shows the shared workspace, not this folder).",
+            "  To share one with the user, write a relative link like [Report](report.html): the",
+            "  chat scopes it to this folder. Never share localhost, /app/... or file:// links.",
+            "- Workers you start are incognito too and share this folder.",
+            "- The user sees a notice after data leaves this machine.",
+            "",
+            "What you must do, because only you know before it happens:",
+            "- BEFORE a step that sends anything off this machine, say so in one short line: what",
+            "  will be sent, and to where. This covers a web search, opening a page, the browser,",
+            "  a remote tool server, a call to another model, and a network command in bash",
+            "  (curl, wget, git, ssh, pip, npm and the like). Then do the step. Do not ask for",
+            "  permission unless the user told you to ask.",
+            "- BEFORE you write a file outside your folder with bash, say that the file will stay",
+            "  after the chat is deleted. Prefer the folder.",
+            f"- These tools work, but what they save stays after the chat is deleted: {kept}.",
+            "  Say that before you use one, and keep this chat's content out of what they save",
+            "  unless the user wants it there.",
+            "- Do not copy this chat's content into another session, a scheduled job, or any",
+            "  service, unless the user asked for exactly that.",
+            "- If the user asks how private this chat is: it is only as private as the place the",
+            "  model runs. The model server sees the whole conversation. Web sites, search",
+            "  services and tool servers see what is sent to them.",
+        ]
+    )
 
 
 def _build_temporal_context() -> str:
@@ -994,19 +1136,32 @@ _text_token_cache: dict[int, int] = {}
 _TEXT_TOKEN_CACHE_MAX = 64
 
 
+def _count_with_reasoning(msg: dict, estimator) -> int:
+    # Echoed reasoning is prompt like any other: a reasoning model's turn can
+    # carry more thinking than answer, and a budget that skipped it would
+    # overflow the window it thought it had balanced. Only entries that will
+    # actually be sent carry the key (see compile_context).
+    reasoning = msg.get(reasoning_mod.REASONING_KEY)
+    extra = estimator.count(reasoning) if isinstance(reasoning, str) and reasoning else 0
+    return estimator.count_message(msg) + extra
+
+
 def _count_message_cached(msg: dict, estimator) -> int:
     db_id = msg.get("_db_id")
     content = msg.get("content")
     if db_id is None or not isinstance(content, str):
-        return estimator.count_message(msg)
+        return _count_with_reasoning(msg, estimator)
     # Include content/tool-call hashes in the key: message ids restart when
     # the DB is rebuilt (and across test databases), so id alone could alias
     # two different rows. str hashing is ~100x cheaper than a tiktoken encode.
+    # The reasoning hash is there because trim sheds it from a row that is
+    # otherwise unchanged.
     tc = msg.get("tool_calls")
-    key = (db_id, hash(content), hash(str(tc)) if tc else 0)
+    reasoning = msg.get(reasoning_mod.REASONING_KEY)
+    key = (db_id, hash(content), hash(str(tc)) if tc else 0, hash(reasoning) if reasoning else 0)
     cached = _msg_token_cache.get(key)
     if cached is None:
-        cached = estimator.count_message(msg)
+        cached = _count_with_reasoning(msg, estimator)
         if len(_msg_token_cache) >= _MSG_TOKEN_CACHE_MAX:
             _msg_token_cache.clear()
         _msg_token_cache[key] = cached
@@ -1102,6 +1257,11 @@ def compile_context(
     space_block = _build_space_block(session_id)
     if space_block:
         system_parts.append(space_block)
+
+    # Incognito: per-session-constant too, so it is in the fixed prefix.
+    incognito_block = _build_incognito_block(session_id)
+    if incognito_block:
+        system_parts.append(incognito_block)
 
     # Agent directives (SOUL/RULES/SESSIONS) — deterministic, byte-stable, and
     # delivered whole. Lives in the fixed prefix, not the scout section, so the
@@ -1277,7 +1437,12 @@ def compile_context(
         m
         for m in raw_messages
         if m["role"] not in ("compaction", "scout", "notice", "reflect", "model_divider", "eval")
-        and (m["id"] > compacted_up_to or _delivery_pending(m))
+        and (
+            m["id"] > compacted_up_to
+            or _delivery_pending(m)
+            # The live turn's ask survives compaction of its own rounds.
+            or (turn_user_msg_id is not None and m["id"] == turn_user_msg_id and m["role"] == "user")
+        )
         and not (
             turn_user_msg_id is not None and m["role"] == "user" and m["id"] > turn_user_msg_id and not _is_injected(m)
         )
@@ -1372,6 +1537,12 @@ def compile_context(
 
     attach_budget = int(settings.max_inline_attach_bytes or MAX_INLINE_ATTACH_BYTES)
 
+    # Stored reasoning rides along only where the provider will send it back
+    # (a self-hosted OpenAI-compatible server) and only for the model that
+    # produced it. Decided once here so that what is attached is exactly what
+    # is counted against the budget.
+    echo_reasoning = reasoning_mod.echo_enabled(model_name)
+
     # Convert DB rows to chat format
     for idx, msg in enumerate(history):
         raw_content = msg["content"] or ""
@@ -1429,6 +1600,13 @@ def compile_context(
                     tool_names = None
             except (json.JSONDecodeError, TypeError):
                 pass
+
+        if echo_reasoning and msg["role"] == "assistant" and msg.get("reasoning"):
+            meta = _delivery_meta(msg)
+            source = meta.get("reasoning_model") or meta.get("model")
+            if source and source == model_name:
+                entry[reasoning_mod.REASONING_KEY] = msg["reasoning"]
+                entry[reasoning_mod.REASONING_MODEL_KEY] = source
 
         # Internal metadata used by trim-notice generation and pin protection.
         # These keys are stripped before LLM dispatch (see _strip_private_fields).
@@ -1561,6 +1739,7 @@ def _trim_history(
     the agent can recover via session_read(msg_id) / search_sessions.
 
     Phase A: Prune old tool results (view transform — already done by caller)
+    Phase R: Shed echoed reasoning oldest-first (messages stay, thinking goes)
     Phase B: Drop assistant+tool groups oldest-first (skip pinned, prefer middle)
     Phase C: Last resort — drop pinned oldest-first
     """
@@ -1569,6 +1748,25 @@ def _trim_history(
 
     def _total():
         return sum(_count_message_cached(m, estimator) for m in messages[1:])
+
+    # Phase R: an old turn's reasoning is the cheapest thing in the window to
+    # lose — the answer and the tool calls it led to stay, and the model can
+    # think again. Shed it before any message is dropped, oldest first.
+    if _total() > budget:
+        shed = 0
+        for i in range(1, len(messages)):
+            m = messages[i]
+            if m.get("role") == "assistant" and m.get(reasoning_mod.REASONING_KEY):
+                if _total() <= budget:
+                    break
+                messages[i] = {
+                    k: v
+                    for k, v in m.items()
+                    if k not in (reasoning_mod.REASONING_KEY, reasoning_mod.REASONING_MODEL_KEY)
+                }
+                shed += 1
+        if shed:
+            logger.info("Context trim shed the reasoning of %d assistant message(s) before dropping any", shed)
 
     def _snapshot(msg: dict, preview_limit: int = 80) -> dict:
         content = msg.get("content") or ""

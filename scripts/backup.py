@@ -218,7 +218,41 @@ def _snapshot_db(dest: Path) -> Path:
             conn.execute("VACUUM INTO ?", (str(dest),))
         finally:
             conn.close()
+    _scrub_incognito(dest)
     return dest
+
+
+def _scrub_incognito(snapshot: Path) -> int:
+    """Remove incognito sessions from a snapshot before it is kept.
+
+    A backup is a copy that outlives the delete button: a session removed
+    today would still be readable in last night's file. The live database is
+    not touched; the rows are taken out of the copy, and the copy is rebuilt
+    so the removed pages are not left in it.
+
+    Raises on failure. The caller treats that as a failed backup and
+    publishes nothing, which is the right answer when the copy may still
+    hold what it must not.
+    """
+    from db.models import purge_session_rows_on
+
+    conn = sqlite3.connect(str(snapshot), isolation_level=None)
+    conn.row_factory = sqlite3.Row
+    try:
+        cols = {r["name"] for r in conn.execute("PRAGMA table_info(sessions)")}
+        if "incognito_root" not in cols:
+            return 0  # a database from before the feature
+        ids = [r["id"] for r in conn.execute("SELECT id FROM sessions WHERE incognito_root IS NOT NULL")]
+        if not ids:
+            return 0
+        conn.execute("PRAGMA foreign_keys=ON")
+        conn.execute("BEGIN")
+        purge_session_rows_on(conn, ids)
+        conn.execute("COMMIT")
+        conn.execute("VACUUM")
+        return len(ids)
+    finally:
+        conn.close()
 
 
 # The 16 bytes every SQLite file starts with. A truncated or zero-length

@@ -59,6 +59,10 @@
     --rlm-subtle: color-mix(in srgb, var(--rlm) 10%, transparent);
     --canary: #c9a35a;
     --canary-subtle: color-mix(in srgb, var(--canary) 10%, transparent);
+    /* Incognito sessions: a cool silver, so it reads as "out of sight"
+       rather than as any of the session-type colours above. */
+    --incognito: #9fb0c8;
+    --incognito-subtle: color-mix(in srgb, var(--incognito) 12%, transparent);
     /* The three live literal fallbacks (#e8a020, #c9a35a, #d4a142) were three
        different ambers for one meaning. 8.51:1 on --bg. */
     --warning: #e0a03a;
@@ -247,6 +251,7 @@
     --dream: #5c3ba3;
     --rlm: #992f5e;
     --canary: #7d5a12;
+    --incognito: #3b4b66;
     --warning: #7d5500;
 
     /* Paper takes a far lighter shadow than a black page does; the dark
@@ -299,6 +304,7 @@
     --dream: #5c3ba3;
     --rlm: #992f5e;
     --canary: #7d5a12;
+    --incognito: #3b4b66;
     --warning: #7d5500;
 
     /* Paper takes a far lighter shadow than a black page does; the dark

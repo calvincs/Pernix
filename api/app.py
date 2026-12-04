@@ -136,6 +136,16 @@ async def lifespan(app: FastAPI):
     except Exception as e:
         logger.warning("RLM orphan sweep failed: %s", e)
 
+    # 2.9 Incognito sweep — finish any delete a crash interrupted, and remove
+    # any incognito folder whose session rows are already gone. Before the
+    # sessions are reconciled, so a half-deleted one is never brought back.
+    try:
+        from core import incognito as _incognito
+
+        await asyncio.to_thread(_incognito.sweep_at_startup)
+    except Exception as e:
+        logger.error("Incognito startup sweep failed: %s", type(e).__name__)
+
     # 2.4 Token estimator — built lazily on the first compile, which put a
     # cold tiktoken load (a 1.7MB CDN download when the cache is empty) on
     # the first turn after every deploy. Warm it here instead, off the
@@ -497,7 +507,8 @@ from urllib.parse import parse_qs as _parse_qs
 
 from starlette.types import ASGIApp, Receive, Scope, Send
 
-_PUBLIC_PREFIXES = ("/static/", "/favicon.ico")
+# /wsview/ carries its own signed grant (api/routers/workspace.py).
+_PUBLIC_PREFIXES = ("/static/", "/favicon.ico", "/wsview/")
 _PUBLIC_EXACT = {"/", "/api/health", "/sw.js"}
 
 
@@ -533,6 +544,98 @@ def _extract_token(scope: Scope) -> str | None:
     return None
 
 
+# DNS rebinding. A page on a hostile domain can point its own name at
+# 127.0.0.1; the browser then treats this server as that page's own origin and
+# lets its scripts read every response. The tell is the Host header, which
+# still carries the hostile name. A literal IP address or `localhost` cannot be
+# rebound, and a name the operator listed in cors_origins is one they chose, so
+# only those are trusted. Under HTTP/2 the ASGI server hands :authority over
+# as an ordinary `host` header, so this one check covers both protocols.
+# Tests add the placeholder host their HTTP client sends to this set.
+_EXTRA_TRUSTED_HOSTS: set[str] = set()
+
+
+def _host_name(scope: Scope) -> str | None:
+    """Host part of the Host header: port stripped, lower-cased, no trailing
+    dot. None when the header is missing or cannot be read."""
+    raw = None
+    for name, value in scope.get("headers", []):
+        if name == b"host":
+            raw = value.decode("latin-1").strip()
+            break
+    if not raw:
+        return None
+    if raw.startswith("["):
+        end = raw.find("]")
+        if end == -1:
+            return None
+        host = raw[1:end]
+    elif raw.count(":") > 1:
+        # Bare IPv6 with no brackets. Not valid in a Host header, but there
+        # is no port to strip, and the IP check below decides.
+        host = raw
+    else:
+        host = raw.partition(":")[0]
+    host = host.lower().rstrip(".")
+    return host or None
+
+
+def _is_ip_literal(host: str) -> bool:
+    import ipaddress
+
+    try:
+        ipaddress.ip_address(host)
+    except ValueError:
+        return False
+    return True
+
+
+def _cors_hosts() -> set[str]:
+    from urllib.parse import urlsplit
+
+    hosts = set()
+    for origin in settings.cors_origins or []:
+        origin = str(origin).strip()
+        if not origin or origin == "*":
+            continue
+        # An origin is "scheme://host[:port]"; a bare host name is accepted
+        # too, since that is an easy thing to type into settings.
+        parsed = urlsplit(origin if "://" in origin else f"//{origin}")
+        if parsed.hostname:
+            hosts.add(parsed.hostname.lower().rstrip("."))
+    return hosts
+
+
+def _host_is_trusted(scope: Scope) -> bool:
+    host = _host_name(scope)
+    if host is None:
+        return False
+    if host == "localhost" or host in _EXTRA_TRUSTED_HOSTS or _is_ip_literal(host):
+        return True
+    return host in _cors_hosts()
+
+
+async def _send_403_host(send: Send, scope: Scope) -> None:
+    """Refuse a request whose Host is a name this server was not told about."""
+    host = _host_name(scope) or "(missing)"
+    body = _json.dumps(
+        {
+            "detail": f"Host '{host}' is not allowed. Add its origin to cors_origins in settings to allow it.",
+        }
+    ).encode("utf-8")
+    await send(
+        {
+            "type": "http.response.start",
+            "status": 403,
+            "headers": [
+                (b"content-type", b"application/json"),
+                (b"content-length", str(len(body)).encode()),
+            ],
+        }
+    )
+    await send({"type": "http.response.body", "body": body, "more_body": False})
+
+
 async def _send_401(send: Send) -> None:
     """Send a 401 Unauthorized JSON response via raw ASGI."""
     body = _json.dumps({"detail": "Unauthorized"}).encode("utf-8")
@@ -549,6 +652,55 @@ async def _send_401(send: Send) -> None:
     await send({"type": "http.response.body", "body": body, "more_body": False})
 
 
+def _is_page_navigation(scope: Scope) -> bool:
+    """A browser loading a page into a tab, as opposed to a script's fetch.
+
+    Sec-Fetch-Mode is the reliable signal and every current browser sends it:
+    `navigate` for a page load, `cors`/`same-origin`/`no-cors` for a fetch or
+    a subresource. Only when it is missing does an Accept that asks for HTML
+    stand in for it."""
+    if scope.get("method") not in ("GET", "HEAD"):
+        return False
+    mode = accept = None
+    for name, value in scope.get("headers", []):
+        if name == b"sec-fetch-mode":
+            mode = value.decode("latin-1").strip().lower()
+        elif name == b"accept":
+            accept = value.decode("latin-1").lower()
+    if mode is not None:
+        return mode == "navigate"
+    return bool(accept and "text/html" in accept)
+
+
+async def _send_login_redirect(send: Send, scope: Scope) -> None:
+    """Send a logged-out page load of a workspace file to the login screen.
+
+    The file's own path (and an incognito session_id, nothing else: never a
+    token) rides along as `?open=`, so the app can open it once the user has
+    signed in. A raw JSON 401 in a browser tab is a dead end."""
+    from urllib.parse import quote, urlencode
+
+    raw = scope.get("raw_path")
+    path = raw.decode("latin-1") if raw else quote(scope.get("path", ""))
+    query = _parse_qs(scope.get("query_string", b"").decode("latin-1"))
+    sid = (query.get("session_id") or [""])[0]
+    if sid:
+        path += "?" + urlencode({"session_id": sid})
+    location = "/?open=" + quote(path, safe="")
+    await send(
+        {
+            "type": "http.response.start",
+            "status": 302,
+            "headers": [
+                (b"location", location.encode("latin-1")),
+                (b"cache-control", b"no-store"),
+                (b"content-length", b"0"),
+            ],
+        }
+    )
+    await send({"type": "http.response.body", "body": b"", "more_body": False})
+
+
 class _AuthMiddleware:
     def __init__(self, app: ASGIApp) -> None:
         self.app = app
@@ -559,6 +711,13 @@ class _AuthMiddleware:
             return
 
         if not settings.network_enabled or not settings.auth_token:
+            # No token is in force, so the Host check is the only thing
+            # between a rebinding page and the API. It covers every path and
+            # method: refusing the page itself stops the attack before any of
+            # its scripts load.
+            if not _host_is_trusted(scope):
+                await _send_403_host(send, scope)
+                return
             await self.app(scope, receive, send)
             return
 
@@ -571,10 +730,13 @@ class _AuthMiddleware:
         # reverse proxy terminates TLS locally: every proxied request then
         # arrives from 127.0.0.1 and skips auth entirely. Operators in that
         # topology set trust_local_requests = false.
+        # A rebound page also arrives from loopback, so the bypass needs a
+        # trusted Host too. An untrusted one is not refused: it simply has to
+        # show the token like any remote caller.
         client = scope.get("client")
         from api.routers.health import is_local_client
 
-        if settings.trust_local_requests and client and is_local_client(client[0]):
+        if settings.trust_local_requests and client and is_local_client(client[0]) and _host_is_trusted(scope):
             await self.app(scope, receive, send)
             return
 
@@ -587,6 +749,9 @@ class _AuthMiddleware:
         # comparison timing.
         presented = _extract_token(scope)
         if presented is None or not secrets.compare_digest(presented, settings.auth_token):
+            if (path == "/workspace" or path.startswith("/workspace/")) and _is_page_navigation(scope):
+                await _send_login_redirect(send, scope)
+                return
             await _send_401(send)
             return
 
@@ -605,6 +770,7 @@ from api.routers import (
     mcp,
     memory,
     models,
+    privacy,
     push,
     questions,
     rlm,
@@ -621,6 +787,7 @@ from api.routers import (
 app.include_router(health.router)
 app.include_router(canary.router)
 app.include_router(sessions.router)
+app.include_router(privacy.router)
 app.include_router(spaces.router)
 app.include_router(chat.router)
 app.include_router(tools.router)
@@ -653,6 +820,14 @@ async def root():
             headers={
                 "Cross-Origin-Opener-Policy": "same-origin",
                 "Cross-Origin-Embedder-Policy": "credentialless",
+                # Clickjacking: another site must not be able to load the app
+                # in a hidden frame and steer clicks into it. index.html's
+                # meta CSP cannot say this (browsers ignore frame-ancestors
+                # there), so it has to be a header. Only this page gets it;
+                # files under /workspace/ keep their own headers.
+                "X-Frame-Options": "DENY",
+                "Content-Security-Policy": "frame-ancestors 'none'",
+                "X-Content-Type-Options": "nosniff",
             },
         )
     return JSONResponse({"message": "Pernix API", "docs": "/docs"})

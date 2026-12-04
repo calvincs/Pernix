@@ -43,6 +43,7 @@ from datetime import datetime, timedelta, timezone
 
 from config import settings
 from core import notices
+from core.llm import reasoning as reasoning_mod
 from core.pools import run_background
 
 logger = logging.getLogger("pernix.snooze")
@@ -54,7 +55,13 @@ SKILL_SWEEP_MAX_PENDING = 30
 
 # Captured by child tasks and worker contexts; a new cycle cannot revive old work.
 _CANCEL_SCOPES = contextvars.ContextVar("snooze_cancel_scopes", default=())
-RUNG_TIMEOUTS = {"consolidate_files": 240, "dedup_sweep": 60, "reroute_misplaced_entries": 60, "split_file": 120}
+RUNG_TIMEOUTS = {
+    "compact_memory_files": 120,
+    "consolidate_files": 240,
+    "dedup_sweep": 60,
+    "reroute_misplaced_entries": 60,
+    "split_file": 120,
+}
 
 
 # Session types snooze looks straight through (plan §5, pass-3 F3): they
@@ -476,9 +483,11 @@ class SnoozeRunner:
         self._stats["active_rung"] = label
         logger.info("Snooze activity %s starting", label)
         try:
-            if label in RUNG_TIMEOUTS:
-                return await asyncio.wait_for(coro, timeout=RUNG_TIMEOUTS[label])
-            return await coro
+            # Every snooze activity is background work for the model.
+            with reasoning_mod.background_work():
+                if label in RUNG_TIMEOUTS:
+                    return await asyncio.wait_for(coro, timeout=RUNG_TIMEOUTS[label])
+                return await coro
         except asyncio.CancelledError:
             raise
         except Exception as e:
@@ -501,6 +510,13 @@ class SnoozeRunner:
 
     async def _do_cycle(self) -> None:
         """Execute activities in priority order."""
+        # A cycle is nobody's turn. If it was started from inside a session's
+        # context, it must not carry that session's incognito mark: the mark
+        # makes the memory store refuse writes.
+        from core import incognito as _incognito
+
+        _incognito.set_turn(None)
+
         from core.events import get_event_bus
 
         bus = get_event_bus()
@@ -556,6 +572,16 @@ class SnoozeRunner:
                 or did_llm
             )
 
+        # Activity 3d: Compaction — drop tombstones whose body is live (no LLM)
+        if not self._is_cancelled():
+            _announce(bus, "compact", "Compacting memory files")
+            await self._rung("compact_memory_files", self._compact_memory_files())
+
+        # Activity 3e: User-profile consolidation (LLM, maintenance budget)
+        if not self._is_cancelled() and not did_maintenance_llm and self._llm_ready():
+            _announce(bus, "profile", "Merging duplicate user-profile facts")
+            did_maintenance_llm = bool(await self._rung("consolidate_profile", self._consolidate_profile(), default=0))
+
         # Activity 4: Tag enrichment (no LLM)
         if not self._is_cancelled():
             _announce(bus, "enrich_tags", "Enriching memory entry tags")
@@ -601,6 +627,12 @@ class SnoozeRunner:
         if not self._is_cancelled():
             _announce(bus, "cleanup_rlm_runs", "Pruning old RLM run directories")
             await self._rung("cleanup_rlm_runs", self._cleanup_rlm_runs())
+
+        # Activity 12b: workspace scratch sweep (no LLM). <workspace>/tmp is
+        # the agent's TMPDIR and survives rebuilds; top-level entries nothing
+        # has touched for workspace_tmp_retention_days are deleted.
+        if not self._is_cancelled() and settings.workspace_tmp_retention_days > 0:
+            await self._rung("sweep_workspace_tmp", self._sweep_workspace_tmp(bus))
 
         # Activity 12c: Canary retention cleanup (no LLM). Prunes canary_runs
         # rows and the canary sessions behind them past canary_retention_days
@@ -756,7 +788,7 @@ class SnoozeRunner:
     # preferences show up (audit P2).
     _TRANSCRIPT_VIEW_CHARS = 40000
 
-    _USER_INSIGHTS_PROMPT = """You are a user profiling agent. Analyze this conversation and extract facts about the USER — not about the technical work itself (that's handled separately).
+    _USER_INSIGHTS_PROMPT = """You are a user profiling agent. Analyze this conversation and extract facts about the USER as a person — not about the technical work itself (that's handled separately), not the content of instructions, job prompts or specs the user wrote, and not the state of any system, key, quota or job. Each fact must name the user as its subject.
 
 Extract ONLY information that would help a future AI assistant understand and serve this user better. Output a JSON array of entries, each:
 {
@@ -802,7 +834,8 @@ Output valid JSON only. No markdown fences. /no_think"""
                      AND {db.SQL_SESSION_IS_IDLE}
                      AND s.updated_at < ?
                      AND s.archived_at IS NULL
-                     AND s.session_type NOT IN ('worker', 'canary')
+                     AND s.incognito_root IS NULL
+                     AND COALESCE(s.session_type, 'normal') = 'normal'  -- only the person's own sessions
                      AND (
                          SELECT COUNT(*) FROM messages m
                          WHERE m.session_id = s.id
@@ -884,23 +917,17 @@ Output valid JSON only. No markdown fences. /no_think"""
                 if not content:
                     continue
 
-                # Multi-signal dedup against existing memories
-                if store.is_duplicate(content):
-                    continue
-
                 tags = entry.get("tags", "")
                 tags = f"user,profile,{tags}" if tags else "user,profile"
                 tags += f",{time.strftime('%Y-%m-%d')}"
 
-                await asyncio.to_thread(
-                    store.add_entry,
-                    content=content,
-                    file_name="user.profile",
-                    entry_type="profile",
-                    tags=tags,
-                    weight=entry.get("weight", "normal"),
-                    source="snooze",
+                from core.memory.profile import save_fact
+
+                res = await asyncio.to_thread(
+                    save_fact, store, content, source="snooze", tags=tags, weight=entry.get("weight", "normal")
                 )
+                if res.startswith("Skipped") or res.startswith("Memory already contains"):
+                    continue
                 saved += 1
                 await asyncio.sleep(0.1)
 
@@ -1372,6 +1399,26 @@ Output valid JSON only. No markdown fences. /no_think"""
 
         self._stats["entries_enriched"] += await sweeps.enrich_tags(self._store(), self._is_cancelled)
 
+    async def _consolidate_profile(self) -> int:
+        """Activity 3e — merge one cluster of near-duplicate profile facts."""
+        if _mutation_blocked():
+            return 0
+        from core.memory import profile
+        from db import models as db
+
+        retired = await profile.consolidate_step(self._store(), db, self._is_cancelled)
+        self._bump("profile_entries_merged", retired)
+        return retired
+
+    async def _compact_memory_files(self) -> None:
+        """Activity 3d — drop tombstones whose body is live elsewhere."""
+        if _mutation_blocked():
+            return
+        from core.memory import sweeps
+        from db import models as db
+
+        self._bump("tombstones_compacted", await sweeps.compact_memory_files(self._store(), db, self._is_cancelled))
+
     async def _reconcile_index(self) -> None:
         """Activity 5 — FTS5 drift check plus the every-cycle embedding sweep."""
         from core.memory import sweeps
@@ -1483,6 +1530,27 @@ Output valid JSON only. No markdown fences. /no_think"""
         from core import retention
 
         self._bump("rlm_runs_pruned", await retention.prune_rlm_runs())
+
+    async def _sweep_workspace_tmp(self, bus=None) -> None:
+        """Activity 12b — scratch entries past workspace_tmp_retention_days.
+
+        At most every 6 hours (the retention unit is days), and the walk runs
+        on the background pool: a scratch tree can hold a cloned repo or a
+        node_modules, and stat-ing it inline would stall every SSE stream."""
+        from core import retention
+        from core.pools import run_background
+        from db import models as _db
+
+        try:
+            last = _db.get_snooze_state("last_workspace_tmp_sweep")
+            if last and (time.time() - float(last)) < 6 * 3600:
+                return
+        except Exception:
+            pass
+        if bus:
+            _announce(bus, "sweep_workspace_tmp", "Removing old scratch from the workspace tmp folder")
+        self._bump("workspace_tmp_pruned", await run_background(retention.prune_workspace_tmp))
+        _db.set_snooze_state("last_workspace_tmp_sweep", str(time.time()))
 
     # ------------------------------------------------------------------
     # Activity 9: Skill cooccurrence update (no LLM)

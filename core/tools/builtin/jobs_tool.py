@@ -656,6 +656,31 @@ def job_kill(job_id: str, _context: dict | None = None) -> str:
     return msg + (_unresolved_note(leftovers) if leftovers else "")
 
 
+def kill_for_sessions(session_ids: list[str]) -> int:
+    """Stop every job these sessions started. For the delete of an incognito
+    session: a detached job outlives its turn by design, and one left running
+    would keep writing into a folder that is about to be removed. Returns how
+    many jobs had processes signalled. Never raises."""
+    from db import models as db
+
+    stopped = 0
+    for sid in session_ids:
+        try:
+            jobs = db.list_jobs(session_id=sid, limit=1000)
+        except Exception as e:
+            logger.warning("job lookup failed during session delete: %s", type(e).__name__)
+            continue
+        for job in jobs:
+            try:
+                rec = _read_containment(_refresh(job))
+                if _identity_ok(rec):
+                    signalled, _left = _terminate_containment(rec)
+                    stopped += 1 if signalled else 0
+            except Exception as e:
+                logger.warning("job stop failed during session delete: %s", type(e).__name__)
+    return stopped
+
+
 def register(reg) -> None:
     if not settings.jobs_enabled:
         return

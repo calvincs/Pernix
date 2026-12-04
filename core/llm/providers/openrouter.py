@@ -13,6 +13,7 @@ import httpx
 from config import settings
 from core.llm.errors import FailoverError, FailoverReason, classify_http_error
 from core.llm.providers._shared import describe_exception, http_status_failover, parse_usage, stream_failover
+from core.llm.reasoning import strip_reasoning
 from core.llm.types import (
     ChatResponse,
     HealthStatus,
@@ -89,11 +90,15 @@ class OpenRouterProvider:
         model: str = "",
         max_tokens: int = 4096,
         temperature: float | None = None,
+        response_format: dict | None = None,
+        tool_choice: dict | str | None = None,
     ) -> ChatResponse:
         model = self._model(model)
         payload: dict = {
             "model": model,
-            "messages": messages,
+            # OpenRouter defines no request field for prior reasoning, and a
+            # fallback hop to it must not carry the primary's.
+            "messages": strip_reasoning(messages),
             "max_tokens": min(max_tokens, self._output_cap(model)),
             "stream": False,
         }
@@ -101,6 +106,10 @@ class OpenRouterProvider:
             payload["tools"] = tools
         if temperature is not None:
             payload["temperature"] = temperature
+        if response_format:
+            payload["response_format"] = response_format
+        if tool_choice and tools:
+            payload["tool_choice"] = tool_choice
 
         client = self._get_client()
         resp = await client.post(
@@ -143,6 +152,7 @@ class OpenRouterProvider:
             model=model,
             provider=self.name,
             finish_reason=finish,
+            reasoning=msg.get("reasoning") or msg.get("reasoning_content") or "",
         )
 
     # ------------------------------------------------------------------
@@ -160,7 +170,7 @@ class OpenRouterProvider:
         model = self._model(model)
         payload: dict = {
             "model": model,
-            "messages": messages,
+            "messages": strip_reasoning(messages),
             "max_tokens": min(max_tokens, self._output_cap(model)),
             "stream": True,
         }
@@ -303,9 +313,11 @@ class OpenRouterProvider:
                             emitted_output = True
                             yield StreamEvent(type=StreamEventType.TOOL_CALL, tool_calls=flushed)
 
+                    # Surfaced for display and storage only; it is never
+                    # answer content and never failover-fence output.
                     reasoning = delta.get("reasoning") or delta.get("reasoning_content")
                     if reasoning:
-                        logger.debug("OpenRouter reasoning delta (%d chars) model=%s", len(reasoning), model)
+                        yield StreamEvent(type=StreamEventType.REASONING, reasoning=reasoning)
 
                     content = delta.get("content")
                     if content:

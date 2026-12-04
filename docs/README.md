@@ -2,9 +2,9 @@
 
 Pernix is a self-hosted, headless AI agent server. You run it on your own hardware, point it at a local Ollama install or OpenRouter, and it runs as a personal AI workstation: persistent memory, sandboxed workspace, web UI, REST API, scheduled jobs, and parallel workers.
 
-**Version 3.4.2** is available on `main` and tagged as `v3.4.2`. Start
-with the [change summary](changelog.md#v320--2026-10-04) and
-[upgrade checklist](upgrade.md#upgrading-to-32). Operational diagnosis is in
+**Version 3.5.0** is available on `main` and tagged as `v3.5.0`. Start
+with the [change summary](changelog.md#v350--2026-12-04) and
+[upgrade notes](upgrade.md#upgrading-to-350). Operational diagnosis is in
 [operations.md](operations.md).
 
 This index is organized by what you're trying to do.

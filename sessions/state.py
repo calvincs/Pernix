@@ -210,6 +210,13 @@ class AgentSession:
     # executor context -> paths.WORKSPACE_OVERRIDE.
     workspace_override: str | None = None
 
+    # Incognito (v48). Mirrors sessions.incognito_root: the id of the incognito
+    # session this one belongs to (its own id, or its parent's root for a
+    # worker or child), None for an ordinary session. Set at create and
+    # rehydrate by the manager, which also points workspace_override at the
+    # session's folder. Never changed after creation.
+    incognito_root: str | None = None
+
     # Space membership (v33). Mirrors sessions.space_id; set at create and
     # rehydrate by the manager. workspace_home is the space's folder inside
     # the shared workspace (absolute path) — a soft default for relative
@@ -266,6 +273,12 @@ class AgentSession:
     # Per-session model override (for workers with specific model needs)
     model_override: str | None = None
 
+    # Per-session reasoning effort, set by the user from the model menu.
+    # None means "use the Reasoning Effort — Primary setting". Read once at
+    # the start of each turn (core/agent.py), so a change applies from the
+    # next turn and a turn never switches effort halfway.
+    reasoning_effort: str | None = None
+
     # Per-dispatch tool allow-list for scheduled (cron) runs. Set by
     # the scheduling extension from the job's `allowed_tools` field before the
     # prompt is dispatched, cleared in the same finally as model_override.
@@ -317,6 +330,11 @@ class AgentSession:
     # Typed loosely to avoid importing subprocess for a field nothing in
     # sessions/ dereferences.
     _active_processes: dict = field(default_factory=dict)
+    # Bumped by every user message injected mid-turn. A running bash call
+    # compares it with the value it started with and yields when it moves
+    # (settings.shell_user_interrupt_after_s). Read from tool threads; a plain
+    # int is enough because only the event loop writes it.
+    user_steer_seq: int = 0
 
     # Monotonic-ish timestamp of the last "workers appear stalled" warning
     # emitted by orchestration.await_workers, which logs at most once a minute.
@@ -328,6 +346,11 @@ class AgentSession:
     # Session-scoped on purpose — TurnState is replaced at every turn boundary,
     # and this counter's whole job is to outlive the turn it was issued for.
     _deferred_reflect_seq: int = 0
+    # Ticket of the deferred grade still waiting to run, 0 when none is. A
+    # worker-resume turn skips its own grade only when one is: a turn that
+    # suspended on await_workers schedules nothing, and skipping the resume
+    # too left the whole task ungraded (field case, session 2bf19276665e).
+    _deferred_grade_pending: int = 0
 
     # One-at-a-time gate for this session's deferred grades (sessions/hooks.py).
     # Next-turn grading means a rapid-fire burst schedules a grade per turn

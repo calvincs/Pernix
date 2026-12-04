@@ -36,7 +36,7 @@ These are the most important settings to configure before first use.
 | `fallback_model` | *(empty)* | **Backup** role — used whenever a Primary *or* Background call fails: provider failover, agent-loop stream failover, scout's last resort, and the one-shot retry wrapped around every non-streaming call. A different model on the **same** provider counts, so an all-Ollama setup still gets failover. Empty disables failover entirely. |
 | `background_model` | *(empty)* | **Background** role — the fast/offline tier: scout planning, session auto-titling, memory distillation and ingest, refine input prep, LLM-backed Snooze activities, Dream, and RLM sub-calls. Quality-critical calls (compaction, reflect, eval) run on Primary instead. Empty falls back to `llm_model`. |
 | `llm_max_concurrent` | `1` | Maximum simultaneous requests to Ollama. Increase only if your hardware supports parallel inference. |
-| `llm_session_timeout` | `1800` | Maximum wall-clock seconds a session may hold an LLM slot. Prevents hung sessions from blocking others. Set to `0` for unlimited. |
+| `llm_session_timeout` | `0` | Wall-clock cap, in seconds, on one turn's LLM use. `0` (the default) means unlimited; long jobs are bounded by the stuck detector, `max_tool_rounds` and the Stop button instead. Set a number to cap every turn. |
 | `provider_quota_cooldown_s` | `600` | When a model 403s on an exhausted quota, failover *to* that model is refused for this many seconds — so a dead key can't mask the real error. |
 | `fallback_burn_alert_share` | `0.25` | Fallback-burn watch: when `fallback_model` serves at least this share (0–1) of the trailing 24h's tokens, a high-urgency notification fires once/day — the signature of a wedged primary provider silently billing everything to the paid tier. `0` disables the watch. |
 | `fallback_burn_min_tokens` | `50000` | The watch stays quiet unless the trailing 24h carried at least this many total tokens — a quiet day that happened to fail over is noise, not the incident. |
@@ -51,7 +51,9 @@ These are the most important settings to configure before first use.
 | `openrouter_models` | *(empty list)* | Comma-separated list of OpenRouter model IDs to make available (e.g. `anthropic/claude-sonnet-4.6,anthropic/claude-haiku-4.5,x-ai/grok-4.1-fast`). If empty, all models on your OpenRouter account are shown. Use current frontier models — agent workloads benefit a lot from strong tool-call and reasoning behavior. |
 | `openrouter_cache_control` | `true` | Attach prompt-cache breakpoints (`cache_control` markers) to the system prompt for `anthropic/*` models routed via OpenRouter — the static prefix and the per-turn section become separately cacheable. Other models and providers are untouched. Cache reads/writes show in the session cost tooltip. |
 | `vision_model_overrides` | *(empty list)* | Force `supports_vision = true` for specific models where auto-detection fails. |
-| `ollama_think` | `false` | Reasoning mode (`think=true` on Ollama's native `/api/chat`) for the **Primary** role — agent turns and the quality-critical one-shots. Applies only to Ollama models that have a thinking mode (the qwen3 family, nemotron3, …); others ignore it. Off buys latency and output tokens, on buys quality on hard turns. The reasoning chain is not shown or stored — only the answer. |
+| `image_max_edge` | `2048` | Longest edge, in pixels, of a picture sent to a vision model. A larger picture is scaled down before it is sent; the file on disk stays as it is. A self-hosted server rejects a picture above its per-image token limit, and the call then fails over to the backup model. `0` turns scaling off. |
+| `image_max_per_prompt` | `0` | Most pictures sent in one prompt. The first N of a message are sent and the model is told the names of the rest, which it can open with `view_image`. Set it to the server's own limit (vLLM `--limit-mm-per-prompt`). `0` = no limit. |
+| `ollama_think` | `false` | Reasoning mode (`think=true` on Ollama's native `/api/chat`) for the **Primary** role — agent turns and the quality-critical one-shots. Applies only to Ollama models that have a thinking mode (the qwen3 family, nemotron3, …); others ignore it. Off buys latency and output tokens, on buys quality on hard turns. The reasoning chain is shown folded in the transcript and stored beside the answer, never as part of it. |
 | `ollama_think_background` | `false` | Same, for the **Background** role (scout, titles, distill, dream, snooze). Rarely worth turning on: scout's cost is already dominated by its ~12K-token prompt. **If `llm_model` and `background_model` name the same model the two roles cannot be told apart at the provider, and `ollama_think` applies to both** — point Background at a different (ideally smaller) tag to run the tiers differently. Backup follows Primary. |
 
 ### OpenAI (and OpenAI-compatible servers)
@@ -63,6 +65,10 @@ A native provider for the OpenAI API — and, because `openai_base_url` is overr
 | `openai_base_url` | `https://api.openai.com/v1` | OpenAI API endpoint. Point it at any OpenAI-compatible server to use vLLM, LM Studio, or llama.cpp instead. |
 | `openai_max_concurrent` | `4` | Simultaneous requests to the OpenAI provider. |
 | `openai_models` | *(empty list)* | Whitelist of model names served by this provider (also settable via the `OPENAI_MODELS` env var). Listing models is recommended: it routes bare names like `gpt-4o` to this provider (otherwise slash-less names go to Ollama) and keeps the UI dropdown curated. |
+| `reasoning_effort` | *(empty)* | `reasoning_effort` sent to a **self-hosted** OpenAI-compatible server (any `openai_base_url` that is not api.openai.com) for the **Primary** role: `none`, `minimal`, `low`, `medium`, `high`, `xhigh` or `max`. Empty omits the field, so the model's own default applies (Inkling 2 Mini: `high`). Never sent to api.openai.com or OpenRouter. Any other value is refused by `POST /api/settings`. |
+| `reasoning_effort_background` | *(empty)* | Same, for **Background** work: the snooze cycle (memory merges, dream), distill and titles, on whichever model they run, and any call on a separate `background_model`. Use `low`: at the model default (high) a memory merge can spend its whole output on reasoning and return nothing. |
+
+On a self-hosted server Pernix treats the model as a reasoning model. Reasoning (`reasoning`, or `reasoning_content` on older vLLM) is read apart from the answer, shown folded in the transcript, stored with the assistant message, and sent back to the same model on later requests, tool rounds included. It is never sent to a different model. `max_tokens` is shared between reasoning and the answer, so each request asks for the caller's output budget plus reasoning headroom: 8K for `none` to `medium`, 16K for `high` or the default, 32K for `xhigh` and `max`. The sum is cut to fit the model's window, read from the server's `/v1/models` (`max_model_len`), with a small margin. api.openai.com keeps the old 16K output clamp. A request that runs out while the model is still thinking (`finish_reason=length`, no content) is logged as a warning that names the cause.
 
 See [deployment/llm-providers.md](deployment/llm-providers.md) for setup walkthroughs.
 
@@ -82,8 +88,9 @@ Context is **auto-managed by default** (`context_auto`): the harness reads each 
 |---|---|---|
 | `context_auto` | `true` | Derive per-model context and output limits from live provider metadata. Off = `context_budget`/`max_tokens` rule unconditionally, and `num_ctx` is never sent to Ollama. |
 | `ollama_num_ctx_cap` | `65536` | VRAM guard: effective Ollama window = `min(model max, cap)`. KV-cache size scales with `num_ctx`, so running a 256K-window model at full width can exhaust GPU memory. `0` = uncapped. |
+| `ollama_chat_enabled` | `true` | Set `false` when the Ollama server is for embeddings only. Its chat models then stay out of the model registry: the agent cannot pick one for a worker, `call_model` or a model switch, and the UI does not list them. Embeddings are not affected. |
 | `context_budget` | `192000` | **Fallback only.** The budget is normally derived per session at turn start from the active model's registry `context_length` (`context_length × 0.9`). Used when the registry reports no context length for the model, or when `context_auto` is off. |
-| `max_tokens` | `32000` | Ceiling on tokens the model may generate per request. With `context_auto` on, the effective request is `min(max_tokens, provider-reported completion cap)` — e.g. OpenRouter's `top_provider.max_completion_tokens`. |
+| `max_tokens` | `32000` | Ceiling on tokens the model may generate per request. With `context_auto` on, the effective request is `min(max_tokens, provider-reported completion cap)` — e.g. OpenRouter's `top_provider.max_completion_tokens`. On a self-hosted OpenAI-compatible server this is the *answer* budget: reasoning headroom is added on top and the total is bounded by the model window (see `reasoning_effort`). |
 | `compaction_threshold` | `0.75` | Compact when the conversation reaches this fraction of `context_budget`. At 75%, older messages are summarized and replaced with a compact representation. |
 | `compaction_keep_tokens` | `51000` | How many tokens to preserve verbatim after compaction. Recent messages and tool results are kept. |
 | `context_critical_threshold` | `0.85` | Show a visual warning in the UI when context fills to this fraction. |
@@ -134,12 +141,18 @@ The scout is a fast sub-agent that plans the approach: it reads the preloaded me
 
 ## Reflect (Quality Gate)
 
-After each agent turn, a lightweight reflect pass verifies that the agent actually fulfilled the user's intent. If it did not, reflect can trigger a bounded retry.
+After each agent turn, a reflect pass reviews whether the agent fulfilled the user's intent. By default it is a debrief: it records lessons and observations and never re-runs the turn. With `reflect_llm_retry` on, it can trigger a bounded retry.
 
 | Setting | Default | Description |
 |---|---|---|
 | `reflect_enabled` | `true` | Enable/disable the reflect quality gate. |
-| `reflect_max_retries` | `2` | Maximum number of automatic retries reflect can trigger per turn. |
+| `reflect_llm_retry` | `false` | Off: reflect is a debrief everywhere and never re-runs a turn; gates stay the automatic retry. On: the old grade-and-retry for cron, worker and canary turns. |
+| `reflect_notify` | `false` | Bell notifications from reflect (non-pass verdicts, retries exhausted, circuit breaker). |
+| `reflect_json_mode` | `true` | Ask the provider for JSON-constrained output on reflect calls. |
+| `reflect_max_lessons` | `3` | Debrief lessons written to memory per turn (type `lesson`, through the store's duplicate gate). `0` disables. |
+| `worker_checks_enabled` | `true` | Deterministic worker checks (named output files exist, gate results, cited ids) fill the worker result header in place of an LLM verdict. |
+| `worker_deliverable_retry` | `true` | A worker whose task names an output file it never wrote gets one automatic retry. |
+| `reflect_max_retries` | `2` | Maximum number of automatic retries reflect can trigger per turn (only with `reflect_llm_retry` on). |
 | `reflect_min_messages` | `3` | Minimum messages in a conversation before reflect runs. Short exchanges (e.g., a simple one-liner) skip it. |
 | `reflect_deferred_normal` | `true` | Interactive sessions finalize immediately and get their grade later, observe-only — lessons, post-mortems, and experience records are written exactly as before, but no verdict can retry the turn. Off restores synchronous, retry-capable reflect on interactive turns. Cron/worker/canary sessions always keep the synchronous, retry-capable path, and deterministic gates still run (and clamp) in-line. |
 | `reflect_next_turn_grading` | `true` | Grade a turn even when the user replies before its quiet window is up, using their next message as evidence ("did they correct us, or move on?") and the turn's captured message-id range so the evidence cannot drift into the newer turn. Every real turn gets a grade; cost stays bounded by one in-flight deferred grade per session. Off restores the latest-turn-only rule, which left roughly a quarter of interactive turns ungraded. |
@@ -270,6 +283,7 @@ When a skill fails and the session running it finds a workaround, refine can pro
 | `shell_allowlist` | *(large default list)* | First-word allowlist of commands the agent may run — consulted **only when `shell_security_mode = "strict"`**; inert under the default permissive mode. The default includes common development tools (`python3`, `git`, `grep`, `curl`, `npm`, etc.). Edit to restrict or expand. |
 | `shell_timeout` | `30` | Seconds before a shell command is killed. |
 | `tool_timeout` | `300` | Seconds before any tool call is killed (covers file ops, HTTP, etc.). |
+| `shell_user_interrupt_after_s` | `15` | A message you send mid-turn stops a bash command that has already run this long, so the agent reads it now instead of after the command ends. Partial output is kept; shorter commands finish. `0` disables. |
 | `shell_address_space_limit_bytes` | `8589934592` | Virtual address space cap (8GB) applied per shell process via `RLIMIT_AS`. Set to `0` to disable. |
 | `shell_env_mode` | `"allowlist"` | How environment variables are passed to the shell: `allowlist` (only listed — the default, so provider API keys and other server secrets never reach shell children), `denylist` (all except listed), `passthrough` (inherit all — opt-in only; hands every server secret to every command). |
 | `shell_env_denylist` | *(empty)* | Variables to exclude when `shell_env_mode = "denylist"`. |
@@ -298,6 +312,19 @@ Detached long-compute processes via the `job_start` / `job_status` / `job_tail` 
 | `jobs_max_concurrent` | `3` | Running jobs per session. Further `job_start` calls are refused until one finishes. |
 | `jobs_default_timeout_s` | `7200` | Wall-clock cap when the caller doesn't pass one (2 h). |
 | `jobs_max_timeout_s` | `21600` | Ceiling for caller-supplied caps (6 h). |
+
+---
+
+## Interactive Terminal
+
+The `terminal` tool runs a command on a real pseudo-terminal and keeps it open between tool calls and across turns: ssh sessions, REPLs, installers that ask questions, debuggers, full-screen text UIs. One tool with an `action` argument (`open`, `send`, `screen`, `resize`, `list`, `close`). The screen is kept by a terminal emulator and returned as plain text, with scrollback on request. Input is text with named keys in angle brackets (`ls -la<enter>`, `<ctrl-c>`, `<f6>`, `<wait:0.5>`). Same command policy, environment and rlimits as `bash`. A terminal can be used by the session that opened it, its parent, and its workers. Raw output is logged under `<workspace>/.terminals/<id>/output.log`. Terminals live in server memory: a server restart ends them.
+
+| Setting | Default | Description |
+|---|---|---|
+| `terminal_enabled` | `true` | Register the `terminal` tool at startup. Restart required for a change to take effect. |
+| `terminal_max_per_session` | `4` | Open terminals per session. Further `open` calls are refused until one is closed. |
+| `terminal_idle_timeout_s` | `1800` | A terminal is closed after this long without a tool call (30 min). `0` = never. |
+| `terminal_max_lifetime_s` | `21600` | Hard cap on one terminal's life (6 h). `0` = none. |
 
 ---
 
@@ -337,6 +364,18 @@ Settings → Integrations → MCP Servers. Full guide: [mcp.md](mcp.md).
 | `embedding_fallback_model` | `BAAI/bge-small-en-v1.5` | Local CPU model (fastembed/ONNX, pulled once into `data/models/fastembed`) used while the remote embedding server is down. Its vectors live under the name `local:<model>`, so the two spaces never mix; search and the snooze sweep read whichever model is active. Empty disables the fallback; it is also inert when `fastembed` is not installed. |
 | `embedding_fallback_after_minutes` | `30` | Continuous remote failure before switching to the local model (the corpus then re-embeds locally, a few hundred entries per idle cycle). |
 | `embedding_fallback_recover_minutes` | `60` | The remote must answer the snooze sweep's probe for this long before Pernix switches back (and re-embeds under the remote model again). Hysteresis against a flapping server. |
+| `memory_move_cooldown_days` | `7` | Every sweep move goes through one ledger. A body moved within this many days is not moved again, and a move that reverses its last move is refused. |
+| `memory_move_breaker` | `3` | A body already moved this many times in 30 days is not moved again. |
+| `memory_reroute_high_cap` | `50` | High-confidence reroutes per snooze cycle. |
+| `memory_compact_files_per_cycle` | `25` | Files the compaction rung handles per snooze cycle. |
+| `lesson_hints_enabled` | `true` | Add a past lesson to a tool error that matches it. |
+| `lesson_pitfalls_enabled` | `true` | Add a `[KNOWN PITFALLS]` block to the scout report. |
+| `capability_map_enabled` | `true` | Track missing commands and blocked hosts seen in tool results. |
+| `profile_daily_cap` | `15` | Automatic user-profile facts written per 24 h (reflect and snooze). |
+| `profile_gate_cosine` | `0.92` | Skip a new profile fact this close to a stored one. |
+| `profile_cluster_cosine` | `0.89` | Near-duplicate profile facts above this are merged by the snooze pass. |
+| `profile_consolidation_enabled` | `true` | Run that merge pass. |
+| `profile_alert_entries` | `2500` | Raise a notice when live profile entries pass this count. |
 
 ---
 
@@ -362,6 +401,10 @@ Settings → Integrations → MCP Servers. Full guide: [mcp.md](mcp.md).
 |---|---|---|
 | `browser_enabled` | `true` | Enable the `browse_web` tool (requires Playwright installed). Independent of `web_search_enabled` — `browse_web` works without a Tavily key. |
 | `browser_headless` | `true` | Run Chromium without a visible window. Set to `false` to debug browser sessions visually (local mode only). |
+| `browser_max_sessions` | `2` | Pages the `browser` tool may keep open per session. |
+| `browser_session_idle_s` | `900` | A `browser` page is closed after this long without a tool call (15 min). |
+
+`browser_enabled` also controls the `browser` tool: a page that stays open between tool calls, for sites that must be operated (click, type, log in) or that draw on a canvas. One tool with an `action` argument (`open`, `goto`, `back`, `snapshot`, `click`, `type`, `select`, `scroll`, `screenshot`, `eval`, `wait`, `list`, `close`). A snapshot is the page text plus a numbered list of clickable and typable elements, with notes about canvases, WebSocket connections, console errors and failed requests. `screenshot` saves a JPEG under `<workspace>/.browser/<id>/` and shows it to the model the way `view_image` does. Requests to private and internal addresses are blocked, as in `browse_web`.
 
 ---
 
@@ -458,6 +501,12 @@ confirmation that the messages go too and there is no undo. Both re-read the
 ledger afterwards, so the *Archived* count and the session total move on
 screen. The buttons are for trying a horizon and for catching up a box that has
 never swept; leaving the knobs set is what makes it happen on its own.
+
+**Scratch folder.** The agent's throwaway files go in `data/workspace/tmp/`, which is the `TMPDIR` of every bash call, job, terminal and gate (the server's own `TMPDIR` is unchanged). The workspace survives rebuilds, so snooze ages it out.
+
+| Setting | Default | Description |
+|---|---|---|
+| `workspace_tmp_retention_days` | `3` | Days a top-level entry of the agent's scratch folder `data/workspace/tmp/` (its `TMPDIR` for bash, jobs, terminals and gates) may go untouched before the snooze sweep deletes it. Judged by the newest mtime inside the entry; symlinks are unlinked, never followed. `0` never sweeps. Range 0–365. |
 
 **Compact database** rebuilds the file so the reclaimable space goes back to
 the disk (`PRAGMA optimize`, then `VACUUM`, then a WAL checkpoint so the main

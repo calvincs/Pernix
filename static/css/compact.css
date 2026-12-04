@@ -462,6 +462,19 @@ body[data-compact] .worker-strip-summary:focus-visible > svg {
 .empty-state-kicker em {
     font-size: 13px;
 }
+/* An incognito chat's first screen: the card needs the width more than
+   the hero needs the padding. */
+.empty-state--incognito {
+    padding: var(--sp-4) var(--sp-3);
+}
+.incognito-card {
+    padding: var(--sp-3);
+}
+/* The incognito bar keeps to one or two lines on a phone; Details holds the
+   rest. */
+.composer-incognito-more {
+    display: none;
+}
 
 /* ------------------------------------------------------------------
    Spaces modal — the desktop card is a fixed, user-resizable box
@@ -509,3 +522,58 @@ body[data-compact] .space-dir-mode-cell {
     --tl-lane-label-w: 84px;
     --tl-lane-elapsed-w: 46px;
 }
+
+/* Explorer grid: three tiles across a phone instead of two. */
+.fp-tree.fp-grid {
+    grid-template-columns: repeat(auto-fill, minmax(104px, 1fr));
+}
+
+/* The selection bar on a phone: icons only, so all six fit on one line. */
+.fp-selbar-label { display: none; }
+
+
+/* ======================================================================
+   2026-12-03 phone/tablet audit
+   ====================================================================== */
+
+/* The file viewer's toolbar ran off a 320px screen (delete clipped) and the
+   file name was 0px wide. The name gets its own line under the buttons. */
+.fp-toolbar {
+    flex-wrap: wrap;
+    row-gap: var(--sp-1);
+}
+.fp-toolbar-path {
+    flex-basis: 100%;
+    order: 3;
+}
+.fp-toolbar-actions { margin-left: auto; }
+.fp-toolbar .fp-btn,
+.fp-toolbar-back { min-height: 44px; min-width: 44px; }
+
+/* The file list: count and date columns gave the name ~30px at 320px. */
+.fp-tree-count,
+.fp-col-headers .fp-col-h.col-h-count { display: none; }
+@media (max-width: 430px) {
+    .fp-tree:not(.fp-grid) .fp-tree-date,
+    .fp-col-headers .fp-col-h.col-h-date { display: none; }
+}
+
+/* The lightbox goes full screen on a phone, its bar clear of the notch. */
+.lightbox-overlay {
+    align-items: stretch;
+    padding: 0;
+}
+.lightbox-card {
+    width: 100%;
+    max-width: 100%;
+    height: 100%;
+    max-height: none;
+    border-radius: 0;
+    border: 0;
+}
+.lightbox-bar { padding-top: calc(var(--sp-2) + var(--safe-top)); }
+.lightbox-stage { flex: 1; min-height: 0; }
+.lightbox-img { max-height: 100%; }
+
+/* The viewer's "New tab" keeps its icon only, so the title has room. */
+.page-viewer-tab span { display: none; }

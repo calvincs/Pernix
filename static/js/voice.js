@@ -13,8 +13,10 @@
 // only engages when the user has explicitly enabled it in settings.
 
 import { get, getAuthToken } from './api.js';
+import { state } from './store.js';
+import { isIncognito } from './incognito.js';
 
-let _deps = null;      // { textarea, addPendingFiles, appendMessage, send }
+let _deps = null;      // { textarea, addPendingFiles, appendMessage, send, voiceNotice? }
 let _status = null;    // cached /api/voice/status payload
 let _recorder = null;  // active MediaRecorder
 let _stream = null;    // active getUserMedia stream (closed on stop)
@@ -199,6 +201,12 @@ async function _start() {
             }
         }
 
+        // An incognito chat says once where its audio goes. app.js owns the
+        // wording and the once-per-chat rule; it never delays the mic.
+        if (_deps.voiceNotice) {
+            try { _deps.voiceNotice(engine); } catch { /* a notice must not stop the mic */ }
+        }
+
         if (engine === 'web_speech') {
             _startWebSpeech(st);
         } else {
@@ -368,6 +376,9 @@ async function _startRecording(engine, st) {
 async function _postTranscribe(file) {
     const fd = new FormData();
     fd.append('file', file);
+    // An incognito chat names itself, so the server can say when the clip
+    // goes to an engine off this machine. Other chats send what they always did.
+    if (isIncognito(state.sid)) fd.append('session_id', state.sid);
     const headers = {};
     const token = getAuthToken();
     if (token) headers['Authorization'] = `Bearer ${token}`;

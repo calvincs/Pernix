@@ -15,6 +15,12 @@ Differences from the OpenRouter adapter it mirrors:
     the model is remembered in _needs_max_completion_tokens and the call
     retried once. This keeps older OpenAI-compatible servers (which reject
     the NEW param) working without configuration.
+  - A self-hosted server (anything that is not api.openai.com) gets the
+    reasoning-model treatment: reasoning is read from its own field and
+    emitted as REASONING events, prior reasoning of the same model is sent
+    back, `reasoning_effort` is sent when configured, and the output request
+    is the caller's budget plus reasoning headroom, bounded by the model's
+    window (core/llm/reasoning.py).
 """
 
 from __future__ import annotations
@@ -28,6 +34,7 @@ from typing import AsyncGenerator
 import httpx
 
 from config import settings
+from core.llm import reasoning as reasoning_mod
 from core.llm.errors import FailoverError, FailoverReason, classify_http_error
 from core.llm.providers._shared import describe_exception, http_status_failover, parse_usage, stream_failover
 from core.llm.types import (
@@ -57,6 +64,23 @@ _CONTEXT_HINTS: dict[str, int] = {
 
 _VISION_PREFIXES = ("gpt-4o", "gpt-4.1", "gpt-5", "o3", "o4", "chatgpt-4o")
 
+# api.openai.com keeps the historical per-request output clamp. A self-hosted
+# server is bounded by its own window instead (see _clamp_to_window).
+_OPENAI_COM_OUTPUT_CAP = 16_000
+
+# Room left between the prompt estimate and the model window. The estimate is
+# Pernix's tokenizer (tiktoken cl100k or the char heuristic), not the served
+# model's, so it is padded proportionally as well as by a fixed amount.
+_WINDOW_MARGIN_TOKENS = 512
+_WINDOW_MARGIN_RATIO = 0.05
+# Smallest output request worth sending when the window is nearly full. Below
+# this the request is left to fail as a context overflow, which the agent
+# loop answers by compacting — a 50-token completion would only be cut off.
+_MIN_OUTPUT_TOKENS = 1_024
+# A failed /models fetch is retried after this long instead of being cached
+# as an empty list for the life of the process.
+_MODELS_RETRY_S = 30.0
+
 
 # Both cache-token dialects now live in providers/_shared so the OpenRouter
 # adapter reads the OpenAI shape too; kept as a module-level name because it
@@ -78,6 +102,7 @@ class OpenAIProvider:
         self._client: httpx.AsyncClient | None = None
         self._quick_client: httpx.AsyncClient | None = None
         self._models_cache: list[dict] | None = None
+        self._models_retry_at = 0.0
         # Models that rejected max_tokens and require max_completion_tokens.
         self._needs_max_completion_tokens: set[str] = set()
 
@@ -101,10 +126,19 @@ class OpenAIProvider:
         return self._quick_client
 
     def _headers(self) -> dict:
-        return {
-            "Authorization": f"Bearer {self._config.api_key}",
-            "Content-Type": "application/json",
-        }
+        # No key, no Authorization header. "Bearer " with nothing after it is
+        # an illegal header value to httpx (trailing whitespace), so a keyless
+        # self-hosted server failed every request before it left the process
+        # — /v1/models included, which is how a vLLM model never reached the
+        # registry ("Failed to fetch OpenAI models: Illegal header value").
+        headers = {"Content-Type": "application/json"}
+        if self._config.api_key:
+            headers["Authorization"] = f"Bearer {self._config.api_key}"
+        return headers
+
+    @property
+    def self_hosted(self) -> bool:
+        return reasoning_mod.is_self_hosted_openai(self._config.base_url)
 
     def _base_url(self) -> str:
         return self._config.base_url.rstrip("/")
@@ -119,8 +153,8 @@ class OpenAIProvider:
         # typically run keyless, and gating on OPENAI_API_KEY alone made the
         # provider silently vanish when the key was lost (2026-08-19: a
         # container rebuild dropped the app-written /app/.env and every chat
-        # detoured ollama → 404 → paid remote fallback). The Bearer header
-        # is sent either way; keyless self-hosted servers ignore it.
+        # detoured ollama → 404 → paid remote fallback). Without a key no
+        # Authorization header is sent at all (see _headers).
         if self._config.api_key:
             return True
         base = (self._config.base_url or "").strip()
@@ -135,12 +169,29 @@ class OpenAIProvider:
         temperature: float | None,
         stream: bool,
     ) -> dict:
+        self_hosted = self.self_hosted
+        if self_hosted:
+            # Prior reasoning goes back to the model that produced it; the
+            # provenance key never leaves the process.
+            messages = reasoning_mod.wire_messages(messages, model)
+            effort = reasoning_mod.effort_for(model)
+            # max_tokens is shared between reasoning and the answer, so the
+            # caller's number is the answer budget and reasoning gets its own
+            # headroom on top; the window then bounds the sum. The flat 16K
+            # clamp used to apply here too, and with reasoning on it was the
+            # whole budget for both.
+            capped = self._clamp_to_window(messages, tools, model, max_tokens + reasoning_mod.output_headroom(effort))
+        else:
+            messages = reasoning_mod.strip_reasoning(messages)
+            effort = ""
+            capped = min(max_tokens, _OPENAI_COM_OUTPUT_CAP)
         payload: dict = {
             "model": model,
             "messages": messages,
             "stream": stream,
         }
-        capped = min(max_tokens, 16000)
+        if effort:
+            payload["reasoning_effort"] = effort
         if model in self._needs_max_completion_tokens:
             payload["max_completion_tokens"] = capped
         else:
@@ -158,9 +209,59 @@ class OpenAIProvider:
         # Self-hosted Qwen with thinking off sometimes ends a finished answer
         # with a stray `</think>` where its stop token belongs, then writes the
         # answer again. Everything past that tag is noise, so end there.
-        if "api.openai.com" not in (self._config.base_url or ""):
+        if self_hosted:
             payload["stop"] = ["</think>"]
         return payload
+
+    def _known_window(self, model: str) -> int:
+        """The served window for `model` from the cached /models list, or 0.
+
+        Cache only — no network on the request path. The registry populates
+        the cache at startup and again on every refresh.
+        """
+        for entry in self._models_cache or []:
+            if entry.get("id") == model:
+                for field in self._CTX_FIELDS:
+                    try:
+                        ctx = int(entry.get(field) or 0)
+                    except (TypeError, ValueError):
+                        ctx = 0
+                    if ctx > 0:
+                        return ctx
+        return 0
+
+    def _clamp_to_window(self, messages: list[dict], tools: list[dict] | None, model: str, want: int) -> int:
+        """Bound an output request so prompt + max_tokens fits the window.
+
+        vLLM rejects a request whose prompt plus max_tokens exceeds
+        max_model_len. An unknown window leaves `want` alone.
+        """
+        window = self._known_window(model)
+        if window <= 0:
+            return want
+        body = json.dumps(messages, ensure_ascii=False, default=str)
+        tools_body = json.dumps(tools, ensure_ascii=False) if tools else ""
+        # Fast path: two characters a token is far below what any tokenizer
+        # packs into real text, so when even that fits there is nothing to
+        # count. Only a nearly full window pays for the tokenizer.
+        if (len(body) + len(tools_body)) // 2 + want + _WINDOW_MARGIN_TOKENS <= window:
+            return want
+        from core.context.tokens import get_estimator
+
+        estimator = get_estimator()
+        prompt = estimator.count_messages(messages) + (estimator.count(tools_body) if tools_body else 0)
+        room = window - int(prompt * (1 + _WINDOW_MARGIN_RATIO)) - _WINDOW_MARGIN_TOKENS
+        if room >= want:
+            return want
+        logger.info(
+            "Output request for %s cut %d -> %d to fit the %d-token window (prompt ~%d tokens)",
+            model,
+            want,
+            max(room, _MIN_OUTPUT_TOKENS),
+            window,
+            prompt,
+        )
+        return max(room, _MIN_OUTPUT_TOKENS)
 
     @staticmethod
     def _is_max_tokens_param_error(status: int, body: str) -> bool:
@@ -178,9 +279,20 @@ class OpenAIProvider:
         max_tokens: int = 4096,
         temperature: float | None = None,
         _retried: bool = False,
+        response_format: dict | None = None,
+        tool_choice: dict | str | None = None,
     ) -> ChatResponse:
         model = self._model(model)
         payload = self._build_payload(messages, model, max_tokens, tools, temperature, stream=False)
+        # JSON mode: the server constrains decoding to valid JSON from the
+        # first token. Reflect's plain-text replies failed to parse on 7 of 12
+        # parallel probes (prose, `{}`, empty); with this set, 11 of 12 parsed.
+        if response_format:
+            payload["response_format"] = response_format
+        # Ask for one named tool. A model that is given a single tool can
+        # still answer in prose or call a tool it was not offered.
+        if tool_choice and tools:
+            payload["tool_choice"] = tool_choice
 
         client = self._get_client()
         resp = await client.post(
@@ -192,7 +304,14 @@ class OpenAIProvider:
             logger.info("Model %s requires max_completion_tokens; retrying", model)
             self._needs_max_completion_tokens.add(model)
             return await self.chat(
-                messages, tools=tools, model=model, max_tokens=max_tokens, temperature=temperature, _retried=True
+                messages,
+                tools=tools,
+                model=model,
+                max_tokens=max_tokens,
+                temperature=temperature,
+                _retried=True,
+                response_format=response_format,
+                tool_choice=tool_choice,
             )
         resp.raise_for_status()
         data = resp.json()
@@ -208,6 +327,7 @@ class OpenAIProvider:
         msg = data["choices"][0].get("message", {})
         content = msg.get("content") or ""
         finish = data["choices"][0].get("finish_reason", "stop")
+        reasoning = msg.get("reasoning") or msg.get("reasoning_content") or ""
 
         tool_calls = None
         raw_tcs = msg.get("tool_calls")
@@ -222,13 +342,18 @@ class OpenAIProvider:
             ]
             finish = "tool_calls"
 
+        usage = parse_usage(data.get("usage"))
+        if finish == "length" and not content and not tool_calls:
+            _warn_reasoning_exhausted(model, len(reasoning), usage)
+
         return ChatResponse(
             content=content,
             tool_calls=tool_calls,
-            usage=parse_usage(data.get("usage")),
+            usage=usage,
             model=model,
             provider=self.name,
             finish_reason=finish,
+            reasoning=reasoning,
         )
 
     # ------------------------------------------------------------------
@@ -256,6 +381,11 @@ class OpenAIProvider:
         emitted_output = False
         failing_over = False
         last_finish_reason: str | None = None
+        # For the reasoning-ate-the-budget warning at the end of the stream.
+        reasoning_chars = 0
+        content_seen = False
+        tools_seen = False
+        last_usage = None
         # Index-based accumulator for streaming tool_call deltas (same
         # contract as the OpenRouter adapter: flush on finish_reason,
         # [DONE], and in finally as a safety net).
@@ -312,7 +442,10 @@ class OpenAIProvider:
                     if raw == "[DONE]":
                         flushed = _flush_tool_calls()
                         if flushed:
+                            tools_seen = True
                             yield StreamEvent(type=StreamEventType.TOOL_CALL, tool_calls=flushed)
+                        if last_finish_reason == "length" and not content_seen and not tools_seen:
+                            _warn_reasoning_exhausted(model, reasoning_chars, last_usage)
                         done_sent = True
                         yield StreamEvent(type=StreamEventType.DONE, finish_reason=last_finish_reason)
                         return
@@ -351,7 +484,8 @@ class OpenAIProvider:
 
                     usage_data = chunk.get("usage")
                     if usage_data:
-                        yield StreamEvent(type=StreamEventType.USAGE, usage=parse_usage(usage_data))
+                        last_usage = parse_usage(usage_data)
+                        yield StreamEvent(type=StreamEventType.USAGE, usage=last_usage)
 
                     choices = chunk.get("choices", [])
                     if not choices:
@@ -380,11 +514,25 @@ class OpenAIProvider:
                         flushed = _flush_tool_calls()
                         if flushed:
                             emitted_output = True
+                            tools_seen = True
                             yield StreamEvent(type=StreamEventType.TOOL_CALL, tool_calls=flushed)
+
+                    # vLLM streams reasoning as delta.reasoning (older builds:
+                    # reasoning_content), and one delta can carry a reasoning
+                    # tail AND the first answer token, so both are read from
+                    # the same chunk. Reasoning is not output for the failover
+                    # fence: a stream that dies while the model is still
+                    # thinking has given the caller no answer yet, and the
+                    # ladder's reset clears the thinking it showed.
+                    thought = delta.get("reasoning") or delta.get("reasoning_content")
+                    if thought:
+                        reasoning_chars += len(thought)
+                        yield StreamEvent(type=StreamEventType.REASONING, reasoning=thought)
 
                     content = delta.get("content")
                     if content:
                         emitted_output = True
+                        content_seen = True
                         yield StreamEvent(type=StreamEventType.TOKEN, content=content)
         except GeneratorExit:
             return
@@ -408,8 +556,11 @@ class OpenAIProvider:
                 try:
                     flushed = _flush_tool_calls()
                     if flushed:
+                        tools_seen = True
                         yield StreamEvent(type=StreamEventType.TOOL_CALL, tool_calls=flushed)
                     if not done_sent:
+                        if last_finish_reason == "length" and not content_seen and not tools_seen:
+                            _warn_reasoning_exhausted(model, reasoning_chars, last_usage)
                         done_sent = True
                         yield StreamEvent(type=StreamEventType.DONE, finish_reason=last_finish_reason)
                 except GeneratorExit:
@@ -422,19 +573,27 @@ class OpenAIProvider:
     async def _fetch_models(self) -> list[dict]:
         if self._models_cache is not None:
             return self._models_cache
+        # A failure is remembered briefly, not for the life of the process:
+        # caching [] made one failed fetch at startup (server still loading,
+        # a refused header) permanent, because the registry's lazy
+        # repopulate (budget.ensure_model_known) reuses provider caches.
+        if time.monotonic() < self._models_retry_at:
+            return []
         client = self._get_quick_client()
         try:
             resp = await client.get(f"{self._base_url()}/models", headers=self._headers())
             resp.raise_for_status()
             self._models_cache = resp.json().get("data", [])
         except Exception as e:
-            logger.warning("Failed to fetch OpenAI models: %s", e)
-            self._models_cache = []
+            logger.warning("Failed to fetch OpenAI models from %s: %s", self._base_url(), describe_exception(e))
+            self._models_retry_at = time.monotonic() + _MODELS_RETRY_S
+            return []
         return self._models_cache
 
     def clear_models_cache(self) -> None:
         """Invalidate the cached model list so next fetch hits the API."""
         self._models_cache = None
+        self._models_retry_at = 0.0
 
     # Self-hosted OpenAI-compatible servers advertise the real context window
     # in their /v1/models entries under various names (vLLM: max_model_len;
@@ -444,7 +603,7 @@ class OpenAIProvider:
 
     def _model_info(self, model_id: str, entry: dict | None = None) -> ModelInfo:
         # Server-advertised window first: it is the serving truth, not a
-        # guess. Ignoring it cost half the real window on the aibox vLLM
+        # guess. Ignoring it cost half the real window on the llm-host vLLM
         # deploy — the adapter fetched max_model_len=262,144 and defaulted
         # the unrecognized id to 128K anyway (2026-08-19).
         ctx = 0
@@ -523,3 +682,21 @@ class OpenAIProvider:
             await self._quick_client.aclose()
             self._quick_client = None
         self._models_cache = None
+
+
+def _warn_reasoning_exhausted(model: str, reasoning_chars: int, usage) -> None:
+    """Say so when the output budget ran out before the answer started.
+
+    finish_reason=length with no content and no tool call is not an empty
+    answer: the model spent max_tokens thinking. Left silent it reads as a
+    model that replied with nothing.
+    """
+    details = getattr(usage, "extra", None) or {}
+    logger.warning(
+        "%s hit max_tokens before answering: finish_reason=length, no content, %d reasoning chars "
+        "(completion_tokens=%s, reasoning_tokens=%s) — reasoning consumed the output budget",
+        model,
+        reasoning_chars,
+        getattr(usage, "completion_tokens", "?"),
+        details.get("reasoning_tokens", "?"),
+    )

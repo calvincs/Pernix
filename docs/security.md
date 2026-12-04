@@ -116,6 +116,8 @@ Requests originating from loopback are not challenged, even in network mode — 
 
 in `data/settings.json` (or from Settings in the UI). It takes effect immediately; no restart needed. With it off, the proxy must forward a valid `Authorization: Bearer` header, and you should reach admin endpoints through the proxy with the token rather than relying on the bypass.
 
+**Host check (DNS rebinding).** A hostile web page can point its own name at `127.0.0.1` and then script this server as if it were its own origin. So a request counts as local only when its `Host` is `localhost`, an IP address, or a host listed in `cors_origins`. In localhost mode any other `Host` gets a 403 that names the setting; in network mode it must show the token like a remote caller. If you open Pernix by a DNS name (for example `pernix.example.com`), add that origin to `cors_origins`. The app page also sends `X-Frame-Options: DENY` and `Content-Security-Policy: frame-ancestors 'none'`, so another site cannot load it in a frame.
+
 ### Token-from-URL Login Flow (Mobile / LAN Access)
 
 1. From localhost, call `GET /api/settings/access-qr` — returns a QR code image
@@ -152,9 +154,20 @@ Most locked settings are locked **unconditionally**: `POST /api/settings` reject
 
 Server-Side Request Forgery (SSRF) is a class of attack where a server is tricked into making requests to internal resources. Pernix includes:
 
-- **`http_get` IP filtering**: Requests to RFC-1918 private IP ranges (10.x.x.x, 172.16-31.x.x, 192.168.x.x) are always blocked. Loopback is additionally blocked in network mode, with one carve-out: the harness's own listen port is always reachable over loopback — the agent owns this server and needs to test workspace files it just wrote. Other loopback ports may be co-tenant services and stay blocked. (In localhost mode the agent may fetch loopback freely, e.g. its own workspace file server)
+- **Egress proxy for web tools**: `http_get`, `browse_web`, `browser` and the notification webhook connect through a local proxy that resolves each name once and connects only to an address it checked, so a name cannot answer with a public address for the check and a private one for the connect. Every address that is not globally routable is refused: private ranges, link-local, 100.64.0.0/10, documentation ranges, multicast, `0.0.0.0` and the NAT64 prefix. Loopback is allowed only in localhost mode. On this server's own port only `/workspace/` paths are reachable, in both modes, so the agent cannot reach its own API this way (it uses `bash` for that). If the proxy cannot start, the tools refuse to fetch. The webhook does not follow redirects.
 - **Locked LLM base URLs**: Cannot be redirected to internal addresses remotely
-- **Playwright SSRF intercept**: `browse_web` also filters internal address requests at the page-load level
+- **Playwright SSRF intercept**: `browse_web` and `browser` also filter internal address requests at the page-load level, and their pages cannot install a service worker
+
+---
+
+## Workspace Files in the Browser
+
+Workspace files are written by the agent or uploaded, so treat them as untrusted. They are served with `Content-Security-Policy: sandbox allow-scripts allow-forms allow-modals allow-pointer-lock allow-popups allow-downloads` and never `allow-same-origin`. A page's scripts run, so a generated game or chart works, but the page has an opaque origin: it cannot read the app's token, and its requests carry no auth cookie.
+
+- **View links.** An HTML page under `/workspace/` redirects to `/wsview/<grant>/<path>`. The grant is signed with the access token, reads only the page's own folder and below, and expires after 1 hour. It never reaches the API.
+- **PDFs** are served without the sandbox, because the browser's PDF viewer refuses to run in one. `nosniff` pins them to `application/pdf`.
+- **Downloads of several files** (Explorer → Download .zip) use a signed, single-use link under `/api/` that expires after 5 minutes.
+- **Chat links.** A message can load media and page previews only from the workspace. Raw `<video>`, `<audio>`, `<source>` and `<track>` tags in markdown are removed, and a page preview loads only when you click **Preview here**.
 
 ---
 
@@ -180,6 +193,7 @@ Tools classified as `dangerous` require explicit per-invocation user confirmatio
 |---|---|
 | `search_web`, `browse_web` | Outbound traffic and untrusted page content entering the context |
 | `add_gate` | Registers shell that re-runs unattended at every turn end for the life of the session |
+| `terminal`, `browser` | A program or page held open across calls. Lines typed into `terminal` pass the bash denylist, but the approval is the real boundary |
 
 You can promote or demote any tool via `POST /api/tools/set-safety` or the Explorer → Capabilities → Tools panel.
 
@@ -215,6 +229,14 @@ Start the server with `python run.py --dangerous` to bypass the approval gate en
 **This flag is the only activation path.** It cannot be set via `settings.json`, the API, or any environment variable while the server is running — this prevents a rogue process or prompt injection from silently elevating privileges mid-session. The current mode is shown read-only in **Settings → Tools & safety → Execution Mode** and as a persistent red banner in the **Explorer → Capabilities → Tools** panel.
 
 **Keep `auto_approve_dangerous = false` (do not use `--dangerous`)** unless you fully trust the current session context and plan to disable it immediately after.
+
+---
+
+## Shell Denylist
+
+In every `shell_security_mode`, `bash`, `job_start`, gates and lines typed into `terminal` pass a denylist scan: system-altering commands, `sudo`, and an `rm -rf` check. The scan walks a line the way the shell does and checks the command word of every command in it (`;`, `&&`, `||`, pipes, newlines, subshells, `{ }` groups, `$( )`, backticks, `eval`). Each `rm` is judged on its own flags. `rm -rf` is allowed only on workspace paths, and a `cd` that leaves the workspace voids that exemption for relative paths. Use `data/workspace/tmp/` for scratch files; it is the `TMPDIR` of every bash call, job, terminal and gate.
+
+It is a guard against careless commands, not a boundary. It does not see variable indirection (`x=reboot; $x`) or commands passed to another program as data (`find -exec`, `trap`, a script piped into a shell).
 
 ---
 
@@ -291,6 +313,32 @@ Data leaves your machine **only** when the agent explicitly:
 - Calls a web search or `http_get` / `browse_web` tool
 - Sends a request to an LLM API (Ollama local, or OpenRouter cloud)
 - Triggers a configured webhook (`notify_webhook_url`)
+
+---
+
+## Incognito Sessions
+
+An incognito session is a chat that leaves nothing behind. Start one with the eye-off button beside "+ new", with `/incognito`, or with `POST /api/sessions {"incognito": true}`.
+
+**It is only as private as the place your model runs.** The prompt goes to the model server you configured. A hosted model, a web search, a web page and a tool server all see what the session sends them.
+
+What it does:
+
+- **Memory is read-only.** The session reads existing memory. `remember`, `ingest`, `update_memory` and `forget` are refused. No distill, reflect, refine, dream or snooze pass reads the session. Search hit counts, lesson counters and tool statistics are not updated.
+- **One folder.** Files, uploads, large tool output, kernel state and worker reports live in `data/incognito/<id>/`. `/tmp` and the shared workspace are not write roots for its file tools. Other sessions' tools cannot read the folder or the transcript.
+- **Not listed anywhere but the sidebar.** Transcript search, session tools, background selectors and backups skip it. Its messages are not put in the full-text index.
+- **Delete removes all of it.** Every row keyed to the session or its workers, in every table, and the folder. Freed database space is overwritten with zeros. A delete that a crash interrupts is finished at the next start. There is no archive, no pin and no space for an incognito session.
+- **Notices.** The chat shows a line the first time the session sends text to a model, search service, web host or tool server that is not on this machine, and on every failover to another model. A shell command that looks like network use, or a write outside the folder, shows a "may have" line. `GET /api/sessions/{id}/privacy` lists where each endpoint runs.
+- **The model is told.** Its prompt names the session type, the folder and the tools that are refused or that leave something behind.
+
+What it does **not** do:
+
+- It does not stop the session from using the network. Shell tools run as before. The notice for a shell command is a pattern guess and can miss.
+- It does not hide the session from the same OS user. Another session's `bash`, or any program you run, can read `data/incognito/` and `data/sessions.db` while the session exists.
+- It does not remove what the session asked to keep: a scheduled job, a gate, a tool server or an installed package stays after delete. The chat says so when one is made.
+- It does not control the model server's own logs, on this machine or elsewhere.
+- It does not scrub backups made before this feature, and deleted bytes can stay on a copy-on-write or flash disk.
+- The server log drops lines that name an incognito session, access-log lines included. An error raised inside one is logged with its type only.
 
 ---
 

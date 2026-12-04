@@ -4,7 +4,7 @@ import { state, subscribe } from './store.js';
 import { get, post, del, patch, getAuthToken, setAuthToken, humanizeError } from './api.js';
 import { connectSSE, disconnectSSE, setStreamBusyCheck } from './sse.js';
 import { getPermission, requestPermission, connectGlobalNotifications, registerServiceWorker, subscribePush } from './notifications.js';
-import { el, text, clear, initMarked, renderMarkdown } from './render.js';
+import { el, text, clear, initMarked, renderMarkdown, attachedImageRow, setChatImageScope } from './render.js';
 import { initSigil } from './sigil.js';
 import { icon } from './icons.js';
 import { openSettings } from './components/modals/settings.js';
@@ -18,14 +18,24 @@ import {
     setListMeta,
     refreshSuggestions,
     isDeletedSession,
+    pickLandingSession,
+    forgetSession,
 } from './components/sidebar.js';
-import { initFilePanel, toggleFilePanel, openFilePanel, EXPLORER_GROUPS } from './components/file-panel.js';
+import {
+    initFilePanel, toggleFilePanel, openFilePanel, EXPLORER_GROUPS, setWorkspaceScope,
+} from './components/file-panel.js';
+import {
+    isIncognito, markIncognito, noteSessions, countNotice, noticeCount,
+    privacyCard, openPrivacyDetails, forgetIncognito,
+} from './incognito.js';
 import { openRlmViewer, closeRlmViewer } from './components/rlm-viewer.js';
+import { initLightbox } from './components/lightbox.js';
 import { initMobile, isCompact, isTouch, closeSidebar, syncDrawerInert } from './mobile.js';
 import { initVoice, stopVoice } from './voice.js';
 import { announce, openOverlay } from './a11y.js';
 import { setTheme, isLight } from './theme.js';
 import { notify } from './feedback.js';
+import { offerSave, prefersShareSheet } from './components/page-viewer.js';
 import { confirmDanger } from './components/modals/confirm.js';
 import { actionSheet } from './components/modals/sheet.js';
 import {
@@ -131,6 +141,7 @@ document.addEventListener('DOMContentLoaded', async () => {
 
     registerServiceWorker();
     initMarked();
+    initLightbox();
     initMobile();
     initSidebar(selectSession, deleteSession);
     // A hidden tab may give the session stream back, but never mid-turn: the
@@ -148,7 +159,11 @@ document.addEventListener('DOMContentLoaded', async () => {
         addPendingFiles,
         appendMessage,
         send,
+        voiceNotice: _incognitoVoiceNotice,
     });
+    // Every way the open session changes (a click, Home, a delete, the first
+    // message of a new chat) re-points the incognito pieces of the page.
+    subscribe('sid', (sid) => _applyIncognitoView(sid));
     showEmptyState();
 
     // Sidebar toggle (desktop only — mobile handled by mobile.js)
@@ -313,7 +328,15 @@ document.addEventListener('DOMContentLoaded', async () => {
     if (_notifSession) {
         history.replaceState(null, '', window.location.pathname);
         setTimeout(() => selectSession(_notifSession), 0);
+    } else if (!state.sid) {
+        // A fresh open lands on the conversation that is running right now,
+        // if there is one, instead of the empty welcome screen.
+        const landing = pickLandingSession(state.sessions, s => _BUSY_STATES.has(s.state_v2));
+        if (landing) setTimeout(() => selectSession(landing), 0);
     }
+
+    // A workspace file opened in a tab while signed out lands here as ?open=.
+    _resumeOpenRequest();
 
     // Jobs indicator
     initJobsIndicator(document.getElementById('status-bar'), {
@@ -605,6 +628,7 @@ async function _loadSessionsNow() {
             refreshSuggestions(),
         ]);
         state.sessions = data.items || [];
+        noteSessions(state.sessions);
         state.spaces = data.spaces || [];
         // A restored session is back in the list, so the stale detail copy
         // that stood in for it while it was archived has to go.
@@ -672,6 +696,11 @@ async function loadOlderSessions() {
 async function deleteSession(sid) {
     try {
         await del(`/api/sessions/${sid}`);
+        // What this browser kept about it goes too: its draft, its visit
+        // stamp, its worker fold. A draft used to outlive its session.
+        _forgetDraft(sid);
+        forgetSession(sid);
+        forgetIncognito(sid);
         if (state.sid === sid) {
             state.sid = null;
             // Event sequences are per-session and restart at 1. Carrying this
@@ -973,6 +1002,10 @@ async function selectSession(sid) {
             _sess = await get(`/api/sessions/${sid}?limit=1`);
             if (mySeq !== _selectSeq) return;
             _offListSessions.set(sid, _sess);
+            if (_sess?.incognito_root) {
+                markIncognito(sid);
+                _applyIncognitoView(sid);
+            }
             _renderSessionHeader();   // the header had nothing to name until now
         } catch {
             if (mySeq !== _selectSeq) return;   // loadMessages reports the real failure
@@ -992,6 +1025,7 @@ async function selectSession(sid) {
         _clearToolStatus();
         _applyStateBadge('idle_ready', '');
         _sessionModelOverride = null;
+        _sessionEffort = null;
         _renderModelBadge();
         await openRlmViewer(_messagesInner(), sid);
         return;
@@ -1021,6 +1055,7 @@ async function selectSession(sid) {
     _clearToolStatus();
     _applyStateBadge('idle_ready', '');  // reset badge before fetching real state
     _sessionModelOverride = null;
+    _sessionEffort = null;
     _renderModelBadge();
 
     // null means "no boundary we trust", which is a different request from
@@ -1033,6 +1068,11 @@ async function selectSession(sid) {
         status = await get(`/api/sessions/${sid}/status`);
         if (mySeq !== _selectSeq) return;
         boundary = typeof status.event_seq === 'number' ? status.event_seq : null;
+        // Before the transcript renders, so its pictures ask the right folder.
+        if (status.incognito === true && !isIncognito(sid)) {
+            markIncognito(sid);
+            _applyIncognitoView(sid);
+        }
     } catch {
         if (mySeq !== _selectSeq) return;
     }
@@ -1052,6 +1092,7 @@ async function selectSession(sid) {
     if (status) {
         _applyStateBadge(status.state || 'idle_ready', '', status.capabilities);
         _sessionModelOverride = status.model_override || null;
+        _sessionEffort = status.reasoning_effort || null;
         _renderModelBadge();
 
         if (status.status === 'processing' || status.status === 'scouting') {
@@ -1246,6 +1287,14 @@ function _replayMessages(messages, { container = null } = {}) {
             // it AND closed the open tool group, so one round of five tools
             // replayed as five one-item groups with an empty bubble between
             // each. The live path folds these away; this is that fold.
+            //
+            // Its reasoning is not folded away: the live stream showed a
+            // thinking block above this round's tools or answer, and a reload
+            // shows the same one in the same place.
+            if (m.role === 'assistant' && m.reasoning) {
+                closeToolGroup();
+                _messagesInner().appendChild(buildThinkingBlock(m.reasoning));
+            }
             if (m.role === 'assistant' && !(m.content || '').trim()) continue;
             if (m.role === 'tool') {
                 const content = m.content || '';
@@ -1419,6 +1468,10 @@ async function loadMessages(sid, { keepScroll = false } = {}) {
         // container; appending now would interleave two transcripts.
         if (mySeq !== _selectSeq) return;
         const messages = data.messages || [];
+        if (data.incognito_root && !isIncognito(sid)) {
+            markIncognito(sid);
+            _applyIncognitoView(sid);
+        }
         if (messages.length === 0) {
             showEmptyState();
             return;
@@ -1525,6 +1578,138 @@ function setupNewSession() {
             console.error('Failed to create session:', e);
         }
     });
+    document.getElementById('new-incognito-btn')?.addEventListener('click', () => newIncognitoSession());
+}
+
+// ---------------------------------------------------------------------------
+// Incognito sessions — a chat that leaves nothing behind once deleted
+// ---------------------------------------------------------------------------
+//
+// The rules live on the server. The page's job is to make the state plain:
+// a card on the first screen, a bar above the composer and a header chip for
+// as long as one is open, a line for each thing that may have left the
+// machine, and nothing about it written to this browser's storage.
+
+let _incognitoBusy = false;
+
+/** Start an incognito session and open it. */
+async function newIncognitoSession() {
+    if (_incognitoBusy) return;
+    _incognitoBusy = true;
+    try {
+        const data = await post('/api/sessions', { title: 'Incognito chat', incognito: true });
+        if (!data || !data.session_id) throw new Error('the server did not return a session');
+        if (data.incognito !== true) {
+            // An older server ignores the flag and makes an ordinary chat.
+            // Say so rather than show a private-looking page over it.
+            notify('error', 'This server cannot make incognito sessions yet — an ordinary session was made instead.');
+        } else {
+            markIncognito(data.session_id);
+        }
+        await loadSessions();
+        selectSession(data.session_id);
+    } catch (e) {
+        notify('error', `Couldn't start an incognito session — ${humanizeError(e)}`);
+    } finally {
+        _incognitoBusy = false;
+    }
+}
+
+/**
+ * Point every incognito-aware piece of the page at `sid`: chat pictures and
+ * the Explorer ask that session's folder, the bar above the composer, and
+ * the header chip. Safe to call again whenever more is learned about `sid`.
+ */
+function _applyIncognitoView(sid) {
+    const on = isIncognito(sid);
+    setChatImageScope(on ? sid : null);
+    setWorkspaceScope(on ? sid : null);
+    _syncIncognitoBar(on ? sid : null);
+    _renderSessionHeader();
+}
+
+/** The slim bar above the composer. Same pattern as #composer-restore. */
+function _syncIncognitoBar(sid) {
+    const existing = document.getElementById('composer-incognito');
+    if (!sid) {
+        if (existing) existing.remove();
+        return;
+    }
+    if (existing && existing.dataset.sid === sid) return;
+    if (existing) existing.remove();
+    const wrapper = document.getElementById('input-wrapper');
+    if (!wrapper) return;
+
+    const btn = el('button', {
+        id: 'composer-incognito-btn',
+        class: 'btn btn--sm btn--ghost',
+        type: 'button',
+        'aria-haspopup': 'dialog',
+    }, [text('Details')]);
+    btn.addEventListener('click', () => openPrivacyDetails(sid));
+
+    const bar = el('div', { id: 'composer-incognito', class: 'composer-incognito', role: 'note' }, [
+        icon('incognito', { size: 14 }),
+        el('span', { class: 'composer-incognito-text' }, [
+            el('strong', {}, [text('Incognito')]),
+            text(' \u2014 nothing is kept after you delete this chat.'),
+            // compact.css drops this sentence on a phone; Details says it too.
+            el('span', { class: 'composer-incognito-more' }, [
+                text(' Only as private as where your model runs.'),
+            ]),
+        ]),
+        btn,
+    ]);
+    bar.dataset.sid = sid;
+    wrapper.insertBefore(bar, wrapper.firstChild);
+}
+
+/** The header chip: "Incognito", then "Incognito · 2 notices" once any arrive. */
+function _syncIncognitoChip(header, sid) {
+    let chip = document.getElementById('session-header-incognito');
+    if (!isIncognito(sid)) {
+        if (chip) chip.remove();
+        return;
+    }
+    if (!chip) {
+        chip = el('button', {
+            id: 'session-header-incognito',
+            class: 'incognito-chip',
+            type: 'button',
+            'aria-haspopup': 'dialog',
+        });
+        chip.addEventListener('click', (e) => {
+            e.stopPropagation();
+            if (state.sid) openPrivacyDetails(state.sid);
+        });
+        const space = document.getElementById('session-header-space');
+        header.insertBefore(chip, space ? space.nextSibling : header.firstChild);
+    }
+    const n = noticeCount(sid);
+    const label = n ? `Incognito \u00b7 ${n} notice${n === 1 ? '' : 's'}` : 'Incognito';
+    clear(chip);
+    chip.appendChild(icon('incognito', { size: 12 }));
+    chip.appendChild(el('span', {}, [text(label)]));
+    chip.title = n
+        ? `${label} in this view — things that may have left this machine. Click for what stays private.`
+        : 'Incognito — nothing is kept after you delete it. Click for what stays private.';
+    chip.setAttribute('aria-label', `${label}. Show what stays private.`);
+}
+
+// One line per incognito chat, the first time browser dictation is used in
+// it. That audio goes from the browser straight to the browser's vendor, so
+// the server never sees it and cannot raise the notice itself. For the other
+// engines voice.js sends the session id and the server raises
+// incognito.egress when the engine is off this machine.
+const _voiceNoticeShown = new Set();
+
+function _incognitoVoiceNotice(engine) {
+    const sid = state.sid;
+    if (engine !== 'web_speech') return;
+    if (!isIncognito(sid) || _voiceNoticeShown.has(sid)) return;
+    _voiceNoticeShown.add(sid);
+    appendMessage('system',
+        'Voice input sends audio to your browser\u2019s speech service, not this machine.');
 }
 
 // ---------------------------------------------------------------------------
@@ -1559,6 +1744,7 @@ function _renderSessionHeader() {
         }
     }
     _renderParentBreadcrumb(header, sess);
+    _syncIncognitoChip(header, state.sid);
     // The tab title is the other half of wayfinding: five Pernix tabs all
     // called "Pernix" are indistinguishable in a browser's tab strip.
     document.title = `${title} · Pernix`;
@@ -1681,8 +1867,12 @@ function showEmptyState() {
     // The hero screen is its own wayfinding; a header above it would name a
     // session with nothing in it.
     const header = document.getElementById('session-header');
-    if (header) header.hidden = true;
-    document.title = 'Pernix';
+    const incognito = isIncognito(state.sid);
+    // An empty incognito chat keeps its header: the chip is part of saying
+    // where you are.
+    if (header && !incognito) header.hidden = true;
+    if (incognito) _renderSessionHeader();
+    else document.title = 'Pernix';
     const inner = _messagesInner();
     if (_sigilStop) { _sigilStop(); _sigilStop = null; }
     clear(inner);
@@ -1713,7 +1903,10 @@ function showEmptyState() {
         el('kbd', {}, [text('/help')]),
         text(' for commands and capabilities.'),
     ]);
-    const welcome = el('div', { class: 'empty-state' }, [figure, kicker, help]);
+    const welcome = el('div', { class: 'empty-state' }, incognito
+        ? [figure, privacyCard(state.sid)]
+        : [figure, kicker, help]);
+    if (incognito) welcome.classList.add('empty-state--incognito');
     // First-run guidance: with no model configured, a sent message dies in
     // scout → LLM with a cryptic provider error. Point at Settings instead.
     if (!state.model || state.model === '(not set)') {
@@ -1736,6 +1929,7 @@ function showEmptyState() {
 
 const SLASH_COMMANDS = {
     '/new': () => document.getElementById('new-session-btn').click(),
+    '/incognito': () => newIncognitoSession(),
     '/clear': async () => {
         if (!state.sid) return appendMessage('system', 'No active session');
         // Destructive and un-undoable — require an explicit second step.
@@ -1802,6 +1996,7 @@ const SLASH_COMMANDS = {
     '/help': () => {
         const cmds = [
             ['/new',     'Start a new session'],
+            ['/incognito', 'Start an incognito session — nothing is kept after you delete it'],
             ['/clear',   'Clear session messages'],
             ['/status',  'Show session status'],
             ['/compact', 'Compact context window'],
@@ -1863,6 +2058,10 @@ let _histStash = '';      // text that was in the input when navigation started
 
 function _draftKey() { return _DRAFT_PREFIX + (state.sid || 'new'); }
 
+// An incognito chat's draft lives here, for this page view only — never in
+// localStorage. Keyed like the stored drafts.
+const _memoryDrafts = new Map();
+
 function _saveDraft(value) {
     clearTimeout(_draftTimer);
     // The key is bound NOW, not 300ms from now. _draftKey() reads state.sid,
@@ -1870,7 +2069,13 @@ function _saveDraft(value) {
     // typed in the OLD session under the NEW session's key — so the draft
     // vanished from where you left it and appeared where you had never typed.
     const key = _draftKey();
+    const inMemory = isIncognito(state.sid);
     _pendingDraftWrite = () => {
+        if (inMemory) {
+            if (value.trim()) _memoryDrafts.set(key, value);
+            else _memoryDrafts.delete(key);
+            return;
+        }
         try {
             if (value.trim()) localStorage.setItem(key, value);
             else localStorage.removeItem(key);
@@ -1898,8 +2103,10 @@ function _flushDraft() {
 function _restoreDraft() {
     const textarea = document.getElementById('msg-input');
     if (!textarea) return;
-    let draft = '';
-    try { draft = localStorage.getItem(_draftKey()) || ''; } catch { /* unavailable */ }
+    let draft = _memoryDrafts.get(_draftKey()) || '';
+    if (!draft && !isIncognito(state.sid)) {
+        try { draft = localStorage.getItem(_draftKey()) || ''; } catch { /* unavailable */ }
+    }
     textarea.value = draft;
     textarea.dispatchEvent(new Event('input'));
 }
@@ -1909,6 +2116,10 @@ function _restoreDraft() {
  *  text has to go back there, not into whatever composer is on screen now. */
 function _saveDraftFor(sid, value) {
     if (!value || !value.trim()) return;
+    if (isIncognito(sid)) {
+        _memoryDrafts.set(_DRAFT_PREFIX + sid, value);
+        return;
+    }
     try { localStorage.setItem(_DRAFT_PREFIX + (sid || 'new'), value); } catch { /* unavailable */ }
 }
 
@@ -1916,7 +2127,15 @@ function _clearDraft() {
     clearTimeout(_draftTimer);
     _draftTimer = null;
     _pendingDraftWrite = null;   // a queued write would resurrect what we just cleared
+    _memoryDrafts.delete(_draftKey());
     try { localStorage.removeItem(_draftKey()); } catch { /* unavailable */ }
+}
+
+/** Drop a deleted session's draft, wherever it was kept. */
+function _forgetDraft(sid) {
+    if (!sid) return;
+    _memoryDrafts.delete(_DRAFT_PREFIX + sid);
+    try { localStorage.removeItem(_DRAFT_PREFIX + sid); } catch { /* unavailable */ }
 }
 
 function _loadPromptHistory() {
@@ -1926,6 +2145,9 @@ function _loadPromptHistory() {
 
 function _pushPromptHistory(message) {
     if (!message || !message.trim()) return;
+    // Up-arrow may still recall older prompts here, but an incognito chat
+    // adds nothing to the shared list.
+    if (isIncognito(state.sid)) return;
     const hist = _loadPromptHistory();
     if (hist[hist.length - 1] === message) return;  // skip immediate dupes
     hist.push(message);
@@ -2410,7 +2632,7 @@ async function send() {
                 _setSendingState(true, `Uploading ${index}/${total}…`, destSid);
                 try {
                     pf.uploading = true;
-                    const result = await _uploadWithProgress(pf);
+                    const result = await _uploadWithProgress(pf, destSid);
                     pf.uploading = false;
                     pf.uploaded = true;
                     pf.serverName = result.filename;
@@ -2698,8 +2920,10 @@ function addPendingFiles(fileList) {
     document.getElementById('msg-input').focus();
 }
 
-/** Upload one pending file via XHR so we get upload progress events. */
-function _uploadWithProgress(pf) {
+/** Upload one pending file via XHR so we get upload progress events.
+ *  `sid` is the session the message goes to; an incognito one gets the file
+ *  in its own folder. */
+function _uploadWithProgress(pf, sid = null) {
     return new Promise((resolve, reject) => {
         const xhr = new XMLHttpRequest();
         xhr.open('POST', '/api/upload');
@@ -2722,6 +2946,7 @@ function _uploadWithProgress(pf) {
         xhr.onerror = () => reject(new Error('network error'));
         const fd = new FormData();
         fd.append('file', pf.file);
+        if (isIncognito(sid)) fd.append('session_id', sid);
         xhr.send(fd);
     });
 }
@@ -3133,6 +3358,99 @@ function _finalizeStreamingBubble() {
         contentEl._scanLen = null;
     }
     return true;
+}
+
+// ---------------------------------------------------------------------------
+// Thinking blocks
+// ---------------------------------------------------------------------------
+//
+// A reasoning model streams its chain of thought as `stream.reasoning`, apart
+// from the answer (`stream.token`). It gets a block of its own in the
+// transcript, folded by default, sitting above the answer or the tool calls
+// it led to: the answer text never contains it, and a reader who wants it
+// opens it. The persisted assistant row carries the same text in `reasoning`,
+// and _replayMessages renders the same block on reload.
+let _thinkingEl = null;         // the block still receiving deltas, if any
+let _thinkingAttemptEl = null;  // this round's block, live or done — stream.reset removes it
+
+/** The summary line: "Thinking · 12s · 3.4k chars". Short on purpose. */
+function _thinkingLabel(chars, ms, live) {
+    const parts = [live ? 'Thinking\u2026' : 'Thinking'];
+    if (!live && ms >= 1000) parts.push(_humanizeMs(ms));
+    if (chars > 0) parts.push(chars >= 1000 ? `${(chars / 1000).toFixed(1)}k chars` : `${chars} chars`);
+    return parts.join(' \u00b7 ');
+}
+
+function _setThinkingSummary(block, live) {
+    const summary = block.querySelector('summary');
+    if (summary) summary.textContent = _thinkingLabel(block._chars || 0, block._ms || 0, live);
+}
+
+/** A folded <details> holding reasoning as plain text (it is not markdown,
+ *  and a live block is appended to one delta at a time). */
+function buildThinkingBlock(reasoning, { live = false } = {}) {
+    const body = text(reasoning || '');
+    const block = el('details', { class: live ? 'thinking thinking-live' : 'thinking' }, [
+        el('summary', { class: 'thinking-summary' }),
+        el('div', { class: 'thinking-body' }, [body]),
+    ]);
+    block._textNode = body;
+    block._chars = (reasoning || '').length;
+    block._ms = 0;
+    _setThinkingSummary(block, live);
+    return block;
+}
+
+function _appendThinking(delta) {
+    if (!_thinkingEl || !_thinkingEl.isConnected) {
+        closeToolGroup();
+        if (!state.streaming) {
+            state.streaming = true;
+            _showStopButton();
+        }
+        // The model has started; the scout line describes a finished step.
+        _clearScoutStatus();
+        _thinkingEl = buildThinkingBlock('', { live: true });
+        _thinkingEl._startedAt = Date.now();
+        _thinkingAttemptEl = _thinkingEl;
+        const inner = _messagesInner();
+        // The round's answer bubble may already be open (send() opens it
+        // before the first event). While it is empty the thinking goes above
+        // it, which is where it came from.
+        if (_streamingEl && _streamingEl.parentNode === inner && !_collected) {
+            inner.insertBefore(_thinkingEl, _streamingEl);
+        } else {
+            inner.appendChild(_thinkingEl);
+        }
+        scrollToBottom();
+    }
+    _thinkingEl._textNode.appendData(delta);
+    _thinkingEl._chars += delta.length;
+    _setThinkingSummary(_thinkingEl, true);
+}
+
+/** The answer (or a tool call) has started: the live block stops growing and
+ *  says how long it took. It stays this round's block for stream.reset. */
+function _endThinkingRun() {
+    if (!_thinkingEl) return;
+    _thinkingEl._ms = _thinkingEl._startedAt ? Date.now() - _thinkingEl._startedAt : 0;
+    _thinkingEl.classList.remove('thinking-live');
+    _setThinkingSummary(_thinkingEl, false);
+    _thinkingEl = null;
+}
+
+/** A round is over: what was shown stays in the transcript. */
+function _closeThinkingRound() {
+    _endThinkingRun();
+    _thinkingAttemptEl = null;
+}
+
+/** The attempt is being re-streamed (retry / fallback): its thinking goes
+ *  with its partial answer, or the reader sees two chains for one reply. */
+function _discardThinkingAttempt() {
+    if (_thinkingAttemptEl) _thinkingAttemptEl.remove();
+    _thinkingEl = null;
+    _thinkingAttemptEl = null;
 }
 
 // ---------------------------------------------------------------------------
@@ -3766,6 +4084,7 @@ async function _seedWorkerStrip(sid) {
 // ---------------------------------------------------------------------------
 
 let _sessionModelOverride = null;
+let _sessionEffort = null;   // this session's reasoning effort, or null = the Primary setting
 let _modelMenuEl = null;     // the anchored menu, or the sheet's overlay
 let _modelSheetClose = null; // openOverlay teardown — the sheet only
 
@@ -3802,6 +4121,15 @@ function _renderModelBadge() {
         mEl.appendChild(text(state.model || '...'));
         mEl.title = 'Model for this session — click to override';
         mEl.setAttribute('aria-label', `Model: ${state.model || 'not set'}. Change model.`);
+    }
+    if (_sessionEffort) {
+        const eff = document.createElement('span');
+        eff.className = 'model-session-effort';
+        eff.textContent = ` · ${_sessionEffort}`;
+        mEl.appendChild(eff);
+        mEl.title += ` Reasoning effort for this session: ${_sessionEffort}.`;
+        mEl.setAttribute('aria-label',
+            `${mEl.getAttribute('aria-label')} Reasoning effort: ${_sessionEffort}.`);
     }
 }
 
@@ -3867,7 +4195,7 @@ async function _openModelMenu() {
         card = el('div', {
             class: 'modal-card sheet-card model-sheet', 'data-sheet': 'model',
         }, [
-            el('h2', { class: 'sheet-title' }, [text('Model for this session')]),
+            el('h2', { class: 'sheet-title' }, [text('Model and effort for this session')]),
             list,
             cancelBtn,
         ]);
@@ -3894,7 +4222,7 @@ async function _openModelMenu() {
         _modelSheetClose = openOverlay(card, { onClose: _closeModelMenu, initialFocus: card });
     } else {
         const menu = el('div', { id: 'model-menu' }, [
-            el('div', { class: 'model-menu-header' }, [text('Model for this session')]),
+            el('div', { class: 'model-menu-header' }, [text('Model and effort for this session')]),
             loadingEl,
         ]);
         _modelMenuEl = menu;
@@ -3936,9 +4264,11 @@ async function _openModelMenu() {
 
     const opened = _modelMenuEl;
     let models = [];
+    let defaultEffort = '';
     try {
         const data = await get('/api/models');
         models = data.models || [];
+        defaultEffort = data.reasoning_effort || '';
     } catch { /* render with just the default option */ }
     if (_modelMenuEl !== opened) return;  // closed, or reopened, while loading
 
@@ -3999,6 +4329,43 @@ async function _openModelMenu() {
     }
     if (!models.length) {
         list.appendChild(el('div', { class: 'model-menu-empty' }, [text('No models listed — check provider settings.')]));
+    }
+
+    // Reasoning effort for this session. Only a self-hosted OpenAI-compatible
+    // server takes the field, so the rows show only when the session's model
+    // is on that provider. A session, not a message, is the unit: the model
+    // writes the effort at the start of its prompt, so each change makes the
+    // server read the whole conversation again.
+    const activeModel = _sessionModelOverride || state.model;
+    if (models.find((m) => m.id === activeModel)?.provider === 'openai') {
+        const pickEffort = async (value) => {
+            try {
+                await patch(`/api/sessions/${state.sid}`, { reasoning_effort: value });
+                _sessionEffort = value || null;
+                _renderModelBadge();
+            } catch (e) {
+                appendMessage('system', `Reasoning effort change failed: ${e.message}`);
+            }
+            _closeModelMenu();
+        };
+        list.appendChild(el('div', { class: 'model-menu-group' }, [text('Reasoning effort — from the next turn')]));
+        const settingLabel = defaultEffort || 'model default';
+        list.appendChild(_modelPickerItem({
+            label: asSheet ? `Default (${settingLabel})` : `default (${settingLabel})`,
+            value: '',
+            current: !_sessionEffort,
+            sheet: asSheet,
+        }, pickEffort));
+        const effortHints = { low: 'fastest', medium: 'balanced', high: 'hard problems', xhigh: 'slowest' };
+        for (const effort of ['low', 'medium', 'high', 'xhigh']) {
+            list.appendChild(_modelPickerItem({
+                label: asSheet ? effort : `${effort} — ${effortHints[effort]}`,
+                value: effort,
+                current: _sessionEffort === effort,
+                hint: asSheet ? effortHints[effort] : '',
+                sheet: asSheet,
+            }, pickEffort));
+        }
     }
 
     if (asSheet) {
@@ -4162,6 +4529,7 @@ function handleEvent(event) {
         // The answer has started: whatever was queued is either in this turn
         // or is about to be, and the chip has said its piece.
         _setQueuedChip(null);
+        _endThinkingRun();
         closeToolGroup();
         // Recover streaming state if page was refreshed mid-stream
         if (!_streamingEl) {
@@ -4186,7 +4554,12 @@ function handleEvent(event) {
         _schedulePaint();
     }
 
+    else if (type === 'stream.reasoning' && event.content) {
+        _appendThinking(event.content);
+    }
+
     else if (type === 'stream.done') {
+        _closeThinkingRound();
         closeToolGroup();
         _clearScoutStatus();
         if (_activityTimer) { clearTimeout(_activityTimer); _activityTimer = null; }
@@ -4227,6 +4600,7 @@ function handleEvent(event) {
     }
 
     else if (type === 'stream.error') {
+        _closeThinkingRound();
         _clearScoutStatus();
         // Paint what did arrive before the turn broke. Without this the reader
         // was left with an empty assistant card above the error line even
@@ -4252,6 +4626,7 @@ function handleEvent(event) {
     }
 
     else if (type === 'tool.call') {
+        _closeThinkingRound();
         // Finalize any in-progress assistant message before showing tool results.
         // Each tool round's text gets its own div, matching the DB layout that
         // loadMessages() renders on page refresh.
@@ -4303,6 +4678,7 @@ function handleEvent(event) {
     }
 
     else if (type === 'tool.start') {
+        _closeThinkingRound();
         // Emitted BEFORE execution — without it the user gets no feedback
         // for the entire runtime of a slow bash/search call.
         if (!state.streaming) {
@@ -4763,6 +5139,7 @@ function handleEvent(event) {
         // rendered, or the viewer reads <partial><full answer> while the
         // database stores only the second one.
         _cancelStreamPaint();
+        _discardThinkingAttempt();
         _collected = '';
         if (_streamingEl) {
             const contentEl = _streamingEl.querySelector('.content');
@@ -4799,6 +5176,7 @@ function handleEvent(event) {
     }
 
     else if (type === 'stream.budget_exhausted') {
+        _closeThinkingRound();
         // Same silent-loss shape as stream.error: the turn ends, so whatever
         // streamed before the budget ran out has to be painted first.
         _finalizeStreamingBubble();
@@ -4829,6 +5207,18 @@ function handleEvent(event) {
         // role='notice' branch of loadMessages as a system message. Same event,
         // two different-looking lines depending on whether you reloaded.
         appendMessage('system', `[${event.count} queued message(s) dropped${reason}]`);
+    }
+
+    else if (type === 'incognito.egress') {
+        // Something in an incognito chat left, or may have left, this
+        // machine. The server also stores the same line as a notice row, and
+        // the transcript replay shows that on load; the seq cursor keeps the
+        // two from both showing in one view, so nothing is re-fetched here.
+        if (event.message) appendMessage('system', event.message);
+        const sid = event.session_id || state.sid;
+        countNotice(sid);
+        if (sid === state.sid) _renderSessionHeader();
+        if (event.message) announce(event.message);
     }
 
     else if (type === 'eval.start') {
@@ -4901,6 +5291,7 @@ function handleEvent(event) {
 
     else if (type === 'turn.complete') {
         // Safety net: ensure button is always reset when turn finishes
+        _closeThinkingRound();
         _clearScoutStatus();
         _dropEmptyStreamingBubble();
         _setStopPending(false);
@@ -4921,6 +5312,7 @@ function handleEvent(event) {
     }
 
     else if (type === 'session.cancelled') {
+        _closeThinkingRound();
         for (const el of _injectedFor(state.sid)) {
             el.classList.remove('queued');
             el.querySelector('.queued-remove')?.remove();
@@ -5536,6 +5928,11 @@ function appendMessage(role, content, meta = {}) {
         _announceSystem(content);
     } else if (content) {
         contentEl.appendChild(text(content));
+        // A dropped or pasted picture is shown, not just named: the
+        // `[attached: x.png]` text stays (it is what was sent), and the
+        // picture sits under it as a thumbnail that opens in the viewer.
+        const attached = role === 'user' ? attachedImageRow(content) : null;
+        if (attached) contentEl.appendChild(attached);
     }
     // Nothing is appended for empty content — not even a zero-length text
     // node — so `.content:empty` can style the waiting streaming bubble.
@@ -6224,16 +6621,19 @@ function processFileRefs(container) {
         }
     });
 
-    // Also detect workspace file links
-    const links = container.querySelectorAll('a[href*="/workspace/"]');
+    // Also detect workspace file links. renderMarkdown() has already pointed
+    // each one at this server (scoped to an incognito session's folder when
+    // one is open) and marked it with the workspace path it names.
+    const links = container.querySelectorAll('a[data-ws-path]');
     links.forEach(link => {
-        const url = link.getAttribute('href');
-        if (!url) return;
+        const path = link.getAttribute('data-ws-path');
+        if (!path) return;
+        const after = link.nextSibling;
+        if (after && after.nodeType === 1 && after.classList.contains('file-view-btn')) return;
         const btn = el('button', { class: 'file-view-btn inline' }, [text('view')]);
         btn.addEventListener('click', (e) => {
             e.preventDefault();
             e.stopPropagation();
-            const path = url.startsWith('/workspace/') ? url.slice('/workspace/'.length) : url;
             openWorkspaceFile(path);
         });
         link.parentNode.insertBefore(btn, link.nextSibling);
@@ -6256,6 +6656,73 @@ function processFileRefs(container) {
 
 function openWorkspaceFile(path) {
     openFilePanel({ tab: 'workspace', file: path });
+}
+
+// ---------------------------------------------------------------------------
+// ?open= — a workspace file asked for before signing in
+// ---------------------------------------------------------------------------
+//
+// A signed-out page load of /workspace/<path> is redirected by the server to
+// `/?open=<that path>` (the login screen) rather than shown a raw 401. Once
+// signed in, the tab goes on to the file. The value is only ever a path on
+// THIS server under /workspace/: anything else is dropped, so the parameter
+// cannot be used to send a signed-in user somewhere else.
+
+const OPEN_PENDING_KEY = 'pernix_open_after_login';
+const OPEN_LAST_KEY = 'pernix_open_last';
+// The same file asked for again this soon means the page load bounced back
+// here (the cookie was not accepted): open it in the Explorer instead of
+// sending the tab round the same loop.
+const OPEN_LOOP_MS = 15000;
+
+/** `raw` as a same-origin `/workspace/...` path (plus its query), or null. */
+function safeOpenPath(raw) {
+    if (typeof raw !== 'string') return null;
+    const v = raw.trim();
+    if (!v.startsWith('/workspace/') || v.startsWith('//') || v.includes('\\')) return null;
+    let u;
+    try { u = new URL(v, location.origin); } catch { return null; }
+    if (u.origin !== location.origin || !u.pathname.startsWith('/workspace/')) return null;
+    for (const seg of v.split(/[?#]/)[0].split('/')) {
+        let d = seg;
+        try { d = decodeURIComponent(seg); } catch { /* keep it */ }
+        if (d === '..' || d.includes('/') || d.includes('\\')) return null;
+    }
+    const sid = u.searchParams.get('session_id');
+    return u.pathname + (sid ? `?session_id=${encodeURIComponent(sid)}` : '');
+}
+
+async function _resumeOpenRequest() {
+    const params = new URLSearchParams(location.search);
+    if (params.has('open')) {
+        const safe = safeOpenPath(params.get('open'));
+        params.delete('open');
+        const q = params.toString();
+        history.replaceState(null, '', location.pathname + (q ? `?${q}` : '') + location.hash);
+        if (safe) sessionStorage.setItem(OPEN_PENDING_KEY, safe);
+    }
+    const pending = safeOpenPath(sessionStorage.getItem(OPEN_PENDING_KEY));
+    if (!pending) return;
+    // Not signed in yet: the login screen reloads the page, and this runs again.
+    const token = getAuthToken();
+    let ok = false;
+    try {
+        const resp = await fetch('/api/settings', { headers: token ? { Authorization: `Bearer ${token}` } : {} });
+        ok = resp.ok;
+    } catch { /* offline: try again on the next load */ }
+    if (!ok) return;
+    sessionStorage.removeItem(OPEN_PENDING_KEY);
+    let last = null;
+    try { last = JSON.parse(sessionStorage.getItem(OPEN_LAST_KEY) || 'null'); } catch { /* ignore */ }
+    if (last && last.path === pending && Date.now() - last.at < OPEN_LOOP_MS) {
+        sessionStorage.removeItem(OPEN_LAST_KEY);
+        let rel = pending.split('?')[0].slice('/workspace/'.length);
+        try { rel = rel.split('/').map(decodeURIComponent).join('/'); } catch { /* keep it */ }
+        openWorkspaceFile(rel);
+        return;
+    }
+    sessionStorage.setItem(OPEN_LAST_KEY, JSON.stringify({ path: pending, at: Date.now() }));
+    location.replace(pending);
 }
 
 // ---------------------------------------------------------------------------
@@ -6799,6 +7266,11 @@ function _paletteVerbs() {
         hint: 'session',
         run: () => document.getElementById('new-session-btn')?.click(),
     });
+    verbs.push({
+        title: 'New incognito session',
+        hint: 'session',
+        run: () => newIncognitoSession(),
+    });
     for (const sp of (state.spaces || [])) {
         verbs.push({
             title: `New session in ${sp.label}`,
@@ -7047,11 +7519,20 @@ async function exportTranscript() {
         const blob = new Blob([lines.join('\n')], { type: 'text/markdown' });
         const url = URL.createObjectURL(blob);
         const safeName = title.replace(/[^\w\d-]+/g, '-').replace(/^-+|-+$/g, '').slice(0, 60) || 'session';
+        // A phone or the installed app: the share sheet, behind a Save tap
+        // (the messages were fetched after the tap, so it is used up). A
+        // download link there is a dead end in the installed app.
+        if (prefersShareSheet()) {
+            URL.revokeObjectURL(url);
+            await offerSave(new File([blob], `${safeName}.md`, { type: 'text/markdown' }), `${safeName}.md`);
+            return;
+        }
         const a = el('a', { href: url, download: `${safeName}.md` });
         document.body.appendChild(a);
         a.click();
         a.remove();
-        URL.revokeObjectURL(url);
+        // Revoking at once can cancel the download before it starts.
+        setTimeout(() => URL.revokeObjectURL(url), 60000);
     } catch (e) {
         appendMessage('system', `Export failed: ${e.message}`);
     }

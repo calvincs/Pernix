@@ -6,6 +6,81 @@ This is **not** a complete commit log — only changes you'd actually care about
 
 ---
 
+## v3.5.0 — 2026-12-04
+
+Version 3.5.0 is a minor release on `main`, tagged as `v3.5.0`. Three
+migrations (v46–v48), new settings, and two new dependencies (`Pillow`,
+`pyte`). See [upgrade.md](upgrade.md) before updating.
+
+- **Incognito sessions.** Start one with the eye-off button beside
+  "+ new" or `/incognito`. The agent can read memory but not write it,
+  files stay in the chat's own folder, and background learning never reads
+  it. Delete removes the transcript, the files and every record of it. A
+  notice shows when text leaves this machine. See
+  [the limits](security.md#incognito-sessions).
+- **Reasoning models on a self-hosted server.** The model's thinking shows
+  as a folded "Thinking" block above the answer. Set the effort for agent
+  turns and background work in Settings, or for one session in the model
+  menu.
+- **Pictures in the chat.** A workspace picture in an answer is a
+  thumbnail; several form a grid. Click one for a full-size viewer with
+  arrow keys, open and download.
+- **Players and previews in the chat.** Workspace video and audio play
+  inline. An HTML or SVG page gets a "Preview here" button.
+- **Explorer thumbnails, grid and multi-select.** Rows show pictures, a
+  toggle switches to a grid, and you can select several files to download
+  as a .zip, move, archive or delete.
+- **Open and save without leaving the app.** Files open in an in-app
+  viewer. On a phone or in the installed app, saving opens the share sheet.
+  A phone video your browser cannot play gets a playable copy.
+- **Generated pages run their scripts.** A game or chart the agent writes
+  now works, still walled off from the app. Its view link lasts 1 hour.
+- **Reflect no longer re-runs turns.** It records lessons for next time.
+  Gates are the automatic retry. Set `reflect_llm_retry` to `true` for the
+  old behavior.
+- **Safer web tools and local API.** The agent's web tools cannot reach
+  private addresses or this server's API, and a web page cannot drive the
+  API by pointing its name at this machine. Opening Pernix by a DNS name in
+  localhost mode now needs that origin in `cors_origins`.
+- **A message mid-turn is heard now.** It stops a bash command that has
+  run 15 seconds or more, instead of waiting for it to finish.
+- **Long batch jobs are no longer cut at 30 minutes.**
+  `llm_session_timeout` defaults to `0` (no cap).
+- **Scratch folder.** The agent's temporary files go to
+  `data/workspace/tmp/`. Entries untouched for 3 days are deleted.
+- **Tablet columns resize by finger.** On a docked tablet, drag the grip on
+  the sidebar or Explorer edge.
+- A worker that was stopped is no longer reported as having produced
+  nothing. When a worker ends without a written result, its parent now
+  hears how it ended (cancelled is named as a stop, not a failure), how
+  many tool calls it made, its last progress notes, and the files it
+  wrote, with `resume_worker` as the way forward. Before, a worker whose
+  replies held only tool calls read as "NO OUTPUT" however much it had
+  done.
+- `terminal` and `browser` follow-ups: a repeated `open` returns the
+  terminal or page that is already open; pressing the same key again in
+  a terminal is no longer flagged as a stuck loop when the screen
+  changed; `open` waits for the program's first output.
+- Two new tools for work that needs a conversation. `terminal` runs a
+  program on a real pseudo-terminal and keeps it open between calls: ssh
+  sessions, REPLs, installers that ask questions, full-screen text UIs. It
+  returns the screen as plain text. `browser` keeps a web page open: click,
+  type, log in, take screenshots the model can see, run script. It also
+  works on pages drawn on a canvas, which `browse_web` cannot read. Both
+  take input as text with named keys (`ls -la<enter>`, `<ctrl-c>`), and a
+  parent and its workers can share what either opened. New settings:
+  `terminal_*`, `browser_max_sessions`, `browser_session_idle_s`. New
+  dependency: `pyte`.
+- The sidebar opens with Today open and every other group folded,
+  spaces, Pinned and Archived included. A fold you make holds until the page
+  reloads. Folds used to be saved forever.
+- Opening the UI while a conversation is running now opens that
+  conversation. A running worker opens its parent. Cron, snooze and canary
+  runs never take the first view.
+- Archiving a session now archives its workers and RLM runs too. Before, they
+  stayed in the list with no parent and showed up loose below the last
+  group, where folding could not hide them.
+
 ## v3.4.2 — 2026-11-04
 
 Version 3.4.2 is a patch release on `main`, tagged as `v3.4.2`. No migration

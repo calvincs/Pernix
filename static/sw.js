@@ -9,8 +9,9 @@
 // version. Strategy:
 //   - static assets (/static/*): cache-first with background revalidate —
 //     instant loads, survives server downtime, refreshes itself when online
-//   - navigation (/): network-first, cached shell as the fallback when the
-//     server is down or has not started answering within 3 s
+//   - navigation to / only: network-first, cached shell as the fallback when
+//     the server is down or has not started answering within 3 s; every other
+//     navigation (workspace files, /wsview/) is left to the network
 //   - API/SSE requests and /sw.js itself: never intercepted (pass through)
 const CACHE_VERSION = 'pernix-shell-__BUILD__';
 
@@ -53,6 +54,7 @@ const SHELL_ASSETS = [
     '/static/js/notifications.js',
     '/static/js/a11y.js',
     '/static/js/feedback.js',
+    '/static/js/incognito.js',
     // An entry script in its own right: index.html loads it directly, so an
     // offline shell without it has an #expand-btn that opens nothing.
     '/static/js/components/compose-editor.js',
@@ -61,6 +63,8 @@ const SHELL_ASSETS = [
     '/static/js/components/jobs-indicator.js',
     '/static/js/components/notification-bell.js',
     '/static/js/components/rlm-viewer.js',
+    '/static/js/components/lightbox.js',
+    '/static/js/components/page-viewer.js',
     '/static/js/components/message-feedback.js',
     '/static/js/components/modals/settings.js',
     '/static/js/components/modals/timeline.js',
@@ -139,11 +143,21 @@ self.addEventListener('fetch', (event) => {
     }
 
     // Navigations: network-first, cached shell when the server is down — or
-    // when the network is merely slow to start answering.
-    if (event.request.mode === 'navigate') {
+    // when the network is merely slow to start answering. Only the app's own
+    // page: any other navigation (a workspace file opened in a tab, /wsview/,
+    // /docs) goes straight to the network, untouched.
+    if (_isShellNavigation(event.request)) {
         event.respondWith(_navigate(event));
     }
 });
+
+// The cached shell IS `/`. Treating any other page load as the shell once let
+// a workspace file opened in a tab be stored over the cached app (put('/')),
+// and let a slow file load be answered with the app instead of the file.
+function _isShellNavigation(request) {
+    if (request.mode !== 'navigate') return false;
+    return new URL(request.url).pathname === '/';
+}
 
 // How long a navigation waits for the network before the cached shell
 // answers instead. A fetch here has no deadline of its own: on 2026-11-04 a

@@ -42,7 +42,7 @@ let _recoveryAbort = null;
 // of shipping. Add the name here when that test tells you to.
 const EVENT_TYPES = [
     // Stream lifecycle
-    'stream.token', 'stream.done', 'stream.error',
+    'stream.token', 'stream.reasoning', 'stream.done', 'stream.error',
     // Replay control frame: the server's answer to a cursor, carrying whether
     // the replay it just performed was complete (see api/streaming.py).
     'stream.resume',
@@ -95,6 +95,8 @@ const EVENT_TYPES = [
     'snooze.start', 'snooze.activity', 'snooze.done',
     // Model switches (mid-turn override + scout-routed pill)
     'model.divider', 'model.override',
+    // Incognito session: something left, or may have left, this machine
+    'incognito.egress',
     // Turn boundary (safety-net for button reset)
     'turn.complete',
     // Forced follow-up (harness kept an idling agent working in-turn)
