@@ -239,6 +239,15 @@ async def test_view_link_expires(tmp_path, monkeypatch):
         assert (await client.get(f"/wsview/{grant}/a.html")).status_code == 410
 
 
+def test_view_grant_lasts_one_hour():
+    """Users must always be logged in, so a leaked view link stays short."""
+    from api.routers import workspace as ws
+
+    assert ws._VIEW_TTL_S == 3600
+    grant = ws.make_view_grant("", now=1000)
+    assert grant.split(".", 1)[0] == str(1000 + 3600)
+
+
 def test_view_route_is_public_only_under_its_prefix():
     from api.app import _PUBLIC_PREFIXES
 

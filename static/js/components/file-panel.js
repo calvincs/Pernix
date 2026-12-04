@@ -9,6 +9,7 @@ import { notify } from '../feedback.js';
 import { openSettings } from './modals/settings.js';
 import { confirmDanger } from './modals/confirm.js';
 import { actionSheet } from './modals/sheet.js';
+import { promptText } from './modals/prompt.js';
 import { openPageViewer, fileSaver } from './page-viewer.js';
 
 function _authHdr() { const t = getAuthToken(); return t ? { 'Authorization': `Bearer ${t}` } : {}; }
@@ -1739,11 +1740,17 @@ async function _pickFolder(paths) {
     if (pick === null || pick === undefined) return null;
     if (pick === '\u0000') return '';
     if (pick !== '\u0001') return pick;
-    const typed = window.prompt(`Move to which folder? A path inside ${_scopeSid ? 'this chat’s folder' : 'the workspace'}; empty for the top.`, _wsCurrentPath);
+    const typed = await promptText({
+        title: 'Move to which folder?',
+        label: `A path inside ${_scopeSid ? 'this chat’s folder' : 'the workspace'}. Leave it empty for the top.`,
+        value: _wsCurrentPath,
+        placeholder: 'folder/subfolder',
+        verb: 'Move',
+        allowEmpty: true,
+        validate: (v) => (_cleanFolderPath(v) === null ? 'That folder is outside the workspace.' : ''),
+    });
     if (typed === null) return null;
-    const clean = _cleanFolderPath(typed);
-    if (clean === null) { notify('error', 'That folder is outside the workspace.'); return null; }
-    return clean;
+    return _cleanFolderPath(typed);
 }
 
 async function _bulkMove(paths) {
@@ -1777,7 +1784,14 @@ async function _bulkArchive(paths) {
     const first = paths[0].split('/').pop() || 'archive';
     const base = paths.length === 1 ? first.replace(/\.[^.]+$/, '') || first
         : (_wsCurrentPath.split('/').pop() || 'archive');
-    const typed = window.prompt('Name of the .zip to save in this folder', `${base}.zip`);
+    const typed = await promptText({
+        title: 'Archive as a .zip',
+        label: 'Name of the .zip to save in this folder',
+        value: `${base}.zip`,
+        verb: 'Archive',
+        selectUntil: '.zip',
+        validate: (v) => (/[\\/]/.test(v) ? 'A name only, with no folder in it.' : ''),
+    });
     if (typed === null) return;
     const name = typed.trim();
     if (!name) return;

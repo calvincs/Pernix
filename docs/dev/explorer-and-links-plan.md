@@ -9,7 +9,7 @@ branch `inkling-reasoning` @ 410e685 plus the uncommitted `/wsview/` change.
   never `allow-same-origin`). Verified on the box: game runs, token unreadable,
   API unreachable.
 - UNCOMMITTED: `.html` under `/workspace/` 302s to `/wsview/<grant>/<path>`, a
-  signed, 12 h, read-only grant for the page's own folder, so sibling
+  signed, 1 h (was 12 h), read-only grant for the page's own folder, so sibling
   `.js/.css/.png` load (a sandboxed page sends no cookie). Targeted tests pass;
   the full `check.sh` pytest run failed and the cause is not yet found. Must be
   green before ship.

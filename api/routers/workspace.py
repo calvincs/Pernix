@@ -235,7 +235,7 @@ WORKSPACE_SANDBOX_CSP = "sandbox allow-scripts allow-forms allow-modals allow-po
 # leaked link reads only that folder, only until it expires, and never the API.
 
 _VIEW_PREFIX = "/wsview/"
-_VIEW_TTL_S = 12 * 3600
+_VIEW_TTL_S = 3600  # users must always be logged in; keep a leaked link short
 _VIEW_PAGE_EXTS = {".html", ".htm"}
 _view_fallback_key = os.urandom(32)
 

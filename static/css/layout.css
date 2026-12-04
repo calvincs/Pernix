@@ -5518,3 +5518,12 @@ mark.ts-mark.current {
 @media (max-width: 620px) {
     .compose-editor-hint { flex-basis: 100%; }
 }
+
+/* The one-line text dialog (modals/prompt.js). Same card as confirm; the field
+   reuses .msg-note-input (16px on touch, so iOS does not zoom). */
+.prompt-card .msg-note-label { margin: 0; }
+.prompt-error {
+    margin: var(--sp-2) 0 0;
+    color: var(--error);
+    font-size: var(--text-sm);
+}
