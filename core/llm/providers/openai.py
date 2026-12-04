@@ -92,10 +92,14 @@ _EFFORT_ERROR_RE = re.compile(r"reasoning_effort value: '([^']*)', expected one 
 
 
 def nearest_effort(effort: str, allowed: tuple[str, ...]) -> str:
-    """`effort`, or the closest level in `allowed` (spelled as the server spells it)."""
+    """`effort`, or the closest level in `allowed` (as the server spells it; off is always "none")."""
+    effort = _EFFORT_ALIASES.get(effort, effort)
     if not effort or effort in allowed:
         return effort
-    by_level = {_EFFORT_ALIASES.get(a, a): a for a in allowed}
+    # Off is always sent as "none": vLLM's Qwen4 template lists "off" in its
+    # error, but the request schema rejects "off" with a second, different 400
+    # (burn-in 2026-12-04), while "none" passes both.
+    by_level = {_EFFORT_ALIASES.get(a, a): ("none" if _EFFORT_ALIASES.get(a, a) == "none" else a) for a in allowed}
     if effort in by_level:
         return by_level[effort]
     if effort not in _EFFORT_LADDER:

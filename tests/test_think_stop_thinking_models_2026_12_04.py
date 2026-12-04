@@ -44,9 +44,15 @@ from core.llm.providers.openai import nearest_effort
 QWEN4 = ("xhigh", "high", "low", "off")
 
 
+def test_off_is_sent_as_none_even_when_the_server_lists_off():
+    # "off" is rejected by vLLM's request schema; "none" is accepted.
+    assert nearest_effort("off", QWEN4) == "none"
+    assert nearest_effort("none", ("off",)) == "none"
+
+
 @pytest.mark.parametrize(
     "asked, sent",
-    [("medium", "high"), ("minimal", "low"), ("max", "xhigh"), ("none", "off"), ("low", "low"), ("", "")],
+    [("medium", "high"), ("minimal", "low"), ("max", "xhigh"), ("none", "none"), ("low", "low"), ("", "")],
 )
 def test_nearest_effort_maps_to_an_accepted_level(asked, sent):
     assert nearest_effort(asked, QWEN4) == sent
