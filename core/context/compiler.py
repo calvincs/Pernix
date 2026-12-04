@@ -1672,7 +1672,11 @@ def compile_context(
 
     # --- Check if compaction needed ---
     total_tokens = system_tokens + history_tokens + tool_tokens
-    needs_compaction = history_tokens > int(history_budget * settings.compaction_threshold)
+    # Trimming counts too. history_tokens is measured after the trim, and
+    # dropping one large message often lands it under the threshold, so the
+    # dropped rows were lost for many turns without ever being summarized
+    # (burn-in 2026-12-04: turns 4-11 trimmed with zero compactions).
+    needs_compaction = messages_trimmed > 0 or history_tokens > int(history_budget * settings.compaction_threshold)
 
     # --- Strip internal `_`-prefixed fields before returning to the agent ---
     delivered_message_ids = tuple(
