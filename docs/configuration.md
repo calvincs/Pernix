@@ -141,12 +141,18 @@ The scout is a fast sub-agent that plans the approach: it reads the preloaded me
 
 ## Reflect (Quality Gate)
 
-After each agent turn, a lightweight reflect pass verifies that the agent actually fulfilled the user's intent. If it did not, reflect can trigger a bounded retry.
+After each agent turn, a reflect pass reviews whether the agent fulfilled the user's intent. By default it is a debrief: it records lessons and observations and never re-runs the turn. With `reflect_llm_retry` on, it can trigger a bounded retry.
 
 | Setting | Default | Description |
 |---|---|---|
 | `reflect_enabled` | `true` | Enable/disable the reflect quality gate. |
-| `reflect_max_retries` | `2` | Maximum number of automatic retries reflect can trigger per turn. |
+| `reflect_llm_retry` | `false` | Off: reflect is a debrief everywhere and never re-runs a turn; gates stay the automatic retry. On: the old grade-and-retry for cron, worker and canary turns. |
+| `reflect_notify` | `false` | Bell notifications from reflect (non-pass verdicts, retries exhausted, circuit breaker). |
+| `reflect_json_mode` | `true` | Ask the provider for JSON-constrained output on reflect calls. |
+| `reflect_max_lessons` | `3` | Debrief lessons written to memory per turn (type `lesson`, through the store's duplicate gate). `0` disables. |
+| `worker_checks_enabled` | `true` | Deterministic worker checks (named output files exist, gate results, cited ids) fill the worker result header in place of an LLM verdict. |
+| `worker_deliverable_retry` | `true` | A worker whose task names an output file it never wrote gets one automatic retry. |
+| `reflect_max_retries` | `2` | Maximum number of automatic retries reflect can trigger per turn (only with `reflect_llm_retry` on). |
 | `reflect_min_messages` | `3` | Minimum messages in a conversation before reflect runs. Short exchanges (e.g., a simple one-liner) skip it. |
 | `reflect_deferred_normal` | `true` | Interactive sessions finalize immediately and get their grade later, observe-only — lessons, post-mortems, and experience records are written exactly as before, but no verdict can retry the turn. Off restores synchronous, retry-capable reflect on interactive turns. Cron/worker/canary sessions always keep the synchronous, retry-capable path, and deterministic gates still run (and clamp) in-line. |
 | `reflect_next_turn_grading` | `true` | Grade a turn even when the user replies before its quiet window is up, using their next message as evidence ("did they correct us, or move on?") and the turn's captured message-id range so the evidence cannot drift into the newer turn. Every real turn gets a grade; cost stays bounded by one in-flight deferred grade per session. Off restores the latest-turn-only rule, which left roughly a quarter of interactive turns ungraded. |
@@ -277,6 +283,7 @@ When a skill fails and the session running it finds a workaround, refine can pro
 | `shell_allowlist` | *(large default list)* | First-word allowlist of commands the agent may run — consulted **only when `shell_security_mode = "strict"`**; inert under the default permissive mode. The default includes common development tools (`python3`, `git`, `grep`, `curl`, `npm`, etc.). Edit to restrict or expand. |
 | `shell_timeout` | `30` | Seconds before a shell command is killed. |
 | `tool_timeout` | `300` | Seconds before any tool call is killed (covers file ops, HTTP, etc.). |
+| `shell_user_interrupt_after_s` | `15` | A message you send mid-turn stops a bash command that has already run this long, so the agent reads it now instead of after the command ends. Partial output is kept; shorter commands finish. `0` disables. |
 | `shell_address_space_limit_bytes` | `8589934592` | Virtual address space cap (8GB) applied per shell process via `RLIMIT_AS`. Set to `0` to disable. |
 | `shell_env_mode` | `"allowlist"` | How environment variables are passed to the shell: `allowlist` (only listed — the default, so provider API keys and other server secrets never reach shell children), `denylist` (all except listed), `passthrough` (inherit all — opt-in only; hands every server secret to every command). |
 | `shell_env_denylist` | *(empty)* | Variables to exclude when `shell_env_mode = "denylist"`. |
@@ -357,6 +364,18 @@ Settings → Integrations → MCP Servers. Full guide: [mcp.md](mcp.md).
 | `embedding_fallback_model` | `BAAI/bge-small-en-v1.5` | Local CPU model (fastembed/ONNX, pulled once into `data/models/fastembed`) used while the remote embedding server is down. Its vectors live under the name `local:<model>`, so the two spaces never mix; search and the snooze sweep read whichever model is active. Empty disables the fallback; it is also inert when `fastembed` is not installed. |
 | `embedding_fallback_after_minutes` | `30` | Continuous remote failure before switching to the local model (the corpus then re-embeds locally, a few hundred entries per idle cycle). |
 | `embedding_fallback_recover_minutes` | `60` | The remote must answer the snooze sweep's probe for this long before Pernix switches back (and re-embeds under the remote model again). Hysteresis against a flapping server. |
+| `memory_move_cooldown_days` | `7` | Every sweep move goes through one ledger. A body moved within this many days is not moved again, and a move that reverses its last move is refused. |
+| `memory_move_breaker` | `3` | A body already moved this many times in 30 days is not moved again. |
+| `memory_reroute_high_cap` | `50` | High-confidence reroutes per snooze cycle. |
+| `memory_compact_files_per_cycle` | `25` | Files the compaction rung handles per snooze cycle. |
+| `lesson_hints_enabled` | `true` | Add a past lesson to a tool error that matches it. |
+| `lesson_pitfalls_enabled` | `true` | Add a `[KNOWN PITFALLS]` block to the scout report. |
+| `capability_map_enabled` | `true` | Track missing commands and blocked hosts seen in tool results. |
+| `profile_daily_cap` | `15` | Automatic user-profile facts written per 24 h (reflect and snooze). |
+| `profile_gate_cosine` | `0.92` | Skip a new profile fact this close to a stored one. |
+| `profile_cluster_cosine` | `0.89` | Near-duplicate profile facts above this are merged by the snooze pass. |
+| `profile_consolidation_enabled` | `true` | Run that merge pass. |
+| `profile_alert_entries` | `2500` | Raise a notice when live profile entries pass this count. |
 
 ---
 

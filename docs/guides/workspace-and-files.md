@@ -59,6 +59,8 @@ If you ever see the agent claiming it edited a protected file, that's a bug — 
 Three paths:
 
 - **In the UI:** the Explorer's Files → Workspace tab shows the tree. Click a file to open it; the viewer's toolbar carries **edit**, **open** (in a browser tab) and **download**. Delete is the `×` that appears on a row on hover; on touch each row carries a `⋯` button instead, whose sheet holds Open, Download and Delete (swiping a row left still deletes it). The toolbar at the top of the tab refreshes the listing and uploads into the folder you are currently looking at (`POST /api/upload` takes a `path` field so it lands where the Explorer is pointed). There is no right-click menu. On touch the editor is a plain `<textarea>` rather than Monaco — no line numbers or syntax highlighting, but native text selection and no horizontal-scroll trap for a thumb; desktop still gets the full editor.
+
+  Each row shows a thumbnail for pictures and videos, and a toggle in the header switches to a grid. To act on several entries, select them (Ctrl/Cmd-click, Shift-click for a range, drag a box from empty space, Ctrl+A; on touch, long-press or tap **Select**) and use the bar that appears: **Download .zip**, **Move** to a folder, **Archive** (a .zip saved in this folder) or **Delete**. Open shows the file inside the app, with **Close**, **Delete** and, in a browser tab, **Open in new tab**. On a phone or in the installed app, **Download** hands the file to the share sheet. A video your browser cannot play (HEVC from a phone, for example) plays from an H.264 copy the server makes with ffmpeg; the original is not changed. HTML pages run their scripts in a sandbox; see [../security.md](../security.md#workspace-files-in-the-browser).
 - **Direct filesystem:** `data/workspace/` is just a regular directory — open files in your editor of choice.
 - **REST API:**
 
@@ -68,6 +70,10 @@ Three paths:
   PUT  /workspace/{path}               # write a file
   POST /api/upload                     # upload a file (multipart)
   DELETE /workspace/{path}             # delete a file
+  GET  /api/workspace/thumb            # thumbnail of an image or video
+  POST /api/workspace/zip              # zip several entries for one download
+  POST /api/workspace/archive          # save several entries as a .zip in a folder
+  POST /api/workspace/move             # move several entries into a folder
   ```
 
   `PUT` is optimistic-concurrency: send back the mtime the matching `GET` returned in its `X-File-Mtime` header as `base_mtime`, and a save whose base is stale gets a 409 (`changed_on_disk`, current `mtime`) instead of silently clobbering whatever changed the file in between. The Explorer's own editor uses this and offers **Reload** or **Overwrite** on a 409 rather than dropping one of the two versions.
@@ -98,7 +104,7 @@ Pernix does not garbage-collect the workspace automatically. Two options keep it
 
 For per-project cleanup, just `rm -r data/workspace/projects/old-project/`.
 
-One exception to "no garbage collection": `rlm/` run directories self-purge — snooze deletes them after `rlm_run_retention_days` (default 30).
+Two exceptions to "no garbage collection": `rlm/` run directories self-purge — snooze deletes them after `rlm_run_retention_days` (default 30) — and `tmp/` is the agent's scratch folder (its `TMPDIR`), where snooze deletes entries untouched for `workspace_tmp_retention_days` (default 3).
 
 ---
 

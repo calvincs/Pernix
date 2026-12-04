@@ -92,12 +92,14 @@ The main agent is defined in `core/agent.py`.
 
 After the main agent loop ends, **Reflect** checks whether the user's intent was actually fulfilled. For normal interactive sessions the check is deferred (`reflect_deferred_normal`, default true): the session finalizes immediately and the grade runs observe-only in the background, `reflect_defer_idle_s` (default 300s) after the session reaches `IDLE_READY`; cron, worker, and canary sessions keep the in-turn gate. It's a separate LLM call that sees the **current attempt's transcript** with verbatim tool result bodies — sliced from the most recent `scout` role marker forward — alongside the user's original ask, scout's plan, and a tool-execution summary. Tool result bodies are kept verbatim up to 40,000 chars each (tighter only when the transcript would not fit the grading budget) so reflect can verify factual claims against what the tools actually returned, not against its own training-data priors.
 
+By default (`reflect_llm_retry = false`) reflect runs as a **debrief** in every session type: it records the outcome, up to `reflect_max_lessons` lessons and user observations, and no verdict re-runs a turn. Gates, and one retry for a worker's missing named output file (`worker_deliverable_retry`), are the only automatic retries. The verdicts and retry flow below apply when `reflect_llm_retry` is on.
+
 It produces a verdict — one of three values:
 
 | Verdict | Meaning |
 |---|---|
 | `pass` | The agent fulfilled the request. Done. |
-| `retry` | The agent missed the intent. Cron/worker/canary sessions try again with these lessons; a normal session's deferred grade is observe-only — no verdict re-runs the turn, a non-pass raises a notification instead. |
+| `retry` | The agent missed the intent. Cron/worker/canary sessions try again with these lessons; a normal session's deferred grade is observe-only — no verdict re-runs the turn, a non-pass raises a notification only with `reflect_notify` on. |
 | `escalate` | Cannot fix automatically — surface this to the user. |
 
 On `retry` or `escalate`, Reflect also emits a structured **turn digest** alongside the verdict (scout plan summary, tool calls with verbatim `result_excerpt` per call, key findings, what was tried). The digest is persisted inside the post-mortem and carried forward to the *next* Scout invocation as `PRIOR ATTEMPT DIGEST` — so Scout-N+1 plans against real evidence from the previous attempt, not just a free-form summary. Reflect-N never sees attempt-(N-1)'s transcript directly; only the digest crosses the boundary. This is bounded by `reflect_max_retries` (default 2), so a single cron/worker/canary request can result in up to three Scout/Agent/Reflect cycles before giving up; a normal session gets one cycle plus a later observe-only grade.
@@ -150,6 +152,8 @@ IDLE_READY → SCOUTING → PROCESSING → FINALIZING → IDLE_READY
 ```
 
 ### A turn with reflection-driven retry
+
+Only with `reflect_llm_retry` on, or when a gate fails:
 
 ```
 IDLE_READY → SCOUTING → PROCESSING → FINALIZING → SCOUTING → PROCESSING → FINALIZING → IDLE_READY

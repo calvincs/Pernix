@@ -26,9 +26,10 @@ If a setting that gates an extension changes (e.g., turning `browser_enabled` or
 |---|---|---|
 | `search_web` | dangerous | `web_search_enabled` (default `true`) AND `TAVILY_API_KEY` set — skips registration entirely when flag is off |
 | `browse_web` | dangerous | `browser_enabled` (default `true`) AND Playwright/Chromium installed — skips registration entirely when flag is off |
+| `browser` | dangerous | `browser_enabled` (default `true`) AND Playwright installed — a page held open across calls (click, type, screenshot, script) |
 | `http_get` | safe | always; max bytes capped by `max_fetch_size` (default 100 KB) |
 
-In network mode, `http_get` and `browse_web` block RFC-1918 private IPs and loopback to mitigate SSRF.
+`http_get`, `browse_web` and `browser` connect through a local egress proxy that refuses every address that is not globally routable; loopback is allowed only in localhost mode, and this server's own port only for `/workspace/` paths. See [../security.md](../security.md#ssrf-protections).
 
 ### `orchestration`
 
@@ -140,7 +141,7 @@ Native MCP (Model Context Protocol) client (on by default, inert with zero serve
 | Extension | Default state | Settings that gate it |
 |---|---|---|
 | web — `search_web` | available only with key | `web_search_enabled`, `TAVILY_API_KEY` |
-| web — `browse_web` | on (needs browser binary) | `browser_enabled`, Playwright/Chromium |
+| web — `browse_web`, `browser` | on (needs browser binary) | `browser_enabled`, Playwright/Chromium |
 | web — `http_get` | on | none |
 | orchestration | on | none |
 | scheduling | on | none |
@@ -151,7 +152,7 @@ Native MCP (Model Context Protocol) client (on by default, inert with zero serve
 | rlm — `rlm_process` | off | `rlm_enabled` (tool registration restart-gated) |
 | mcp — `mcp_list_servers`, `mcp_add_server`, `mcp_remove_server`, `mcp_reload_server` | on (inert with no servers configured) | `mcp_enabled` (hot both ways; management-tool registration restart-gated) |
 
-The total number of registered tools varies by configuration. With a minimal install (no Tavily key, no Chromium binary), the web extension contributes only `http_get`; with a fully-loaded install, it adds `search_web` and `browse_web`.
+The total number of registered tools varies by configuration. With a minimal install (no Tavily key, no Chromium binary), the web extension contributes only `http_get`; with a fully-loaded install, it adds `search_web`, `browse_web` and `browser`.
 
 ---
 

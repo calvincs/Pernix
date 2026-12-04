@@ -1,11 +1,20 @@
 # Changelog
 
-## Unreleased — development
+## v3.5.0 — 2026-12-04
 
-Schema v46 (one column, forward-only). New settings: `reasoning_effort`,
-`reasoning_effort_background`. New SSE event: `stream.reasoning`.
-Schema v48 (two columns on `sessions`, forward-only). New SSE event:
-`incognito.egress`. New route: `GET /api/sessions/{id}/privacy`.
+Minor release on `main` as `v3.5.0`; application and API version: `3.5.0`.
+Three migrations, all forward-only: v46 `messages.reasoning`, v47
+`sessions.reasoning_effort`, v48 `sessions.incognito_root` and
+`sessions.purging_at`. The memory database gains a `memory_moves` table on
+start. New dependencies: `Pillow`, `pyte`; the Docker image adds
+`tesseract-ocr`. One changed default: `llm_session_timeout` 1800 → 0. Two new
+tools: `terminal`, `browser`. New routes: `GET /api/sessions/{id}/privacy`,
+`GET /api/workspace/thumb`, `GET /api/workspace/video-preview`,
+`POST /api/workspace/zip`, `GET /api/workspace/zip/{ticket}`,
+`POST /api/workspace/archive`, `POST /api/workspace/move`,
+`GET /wsview/{grant}/{path}`. New SSE events: `stream.reasoning`,
+`incognito.egress`. Reflect no longer re-runs turns (`reflect_llm_retry`,
+default off). See docs/upgrade.md.
 
 - Incognito sessions. Start one with the eye-off button beside "+ new" or
   `/incognito`. Memory is read-only for it, and no background pass reads it.
@@ -71,6 +80,93 @@ Schema v48 (two columns on `sessions`, forward-only). New SSE event:
   in the same viewer.
 - Only raster images inside the workspace are treated this way. Remote
   images stay blocked by the page CSP, and SVG is left as it was.
+- Reasoning effort per session. Pick it in the model menu, or send
+  `reasoning_effort` to `PATCH /api/sessions/{id}`; `""` or `null` returns
+  the session to the setting. It applies from the next turn.
+- Two new tools, both `dangerous`. `terminal` runs a program on a real
+  pseudo-terminal and keeps it open between calls (ssh, REPLs, installers,
+  full-screen text UIs) and returns the screen as text. `browser` keeps a
+  web page open to click, type, log in, take screenshots and run script,
+  including pages drawn on a canvas. Input is text with named keys
+  (`ls -la<enter>`, `<ctrl-c>`). A parent and its workers can share what
+  either opened. A repeated `open` returns the one already open. New
+  settings: `terminal_enabled`, `terminal_max_per_session`,
+  `terminal_idle_timeout_s`, `terminal_max_lifetime_s`,
+  `browser_max_sessions`, `browser_session_idle_s`. New dependency: `pyte`.
+- Reflect is a debrief. An LLM verdict no longer re-runs a turn in any
+  session type (`reflect_llm_retry`, default `false`). Reflect records the
+  outcome, up to `reflect_max_lessons` (3) lessons as memory entries of type
+  `lesson`, and user observations. Deterministic gates stay the automatic
+  retry, and a worker that never wrote a named output file gets one retry
+  (`worker_deliverable_retry`). Worker result headers come from
+  deterministic checks (`worker_checks_enabled`). Reflect bell
+  notifications are off (`reflect_notify`). Reflect asks for JSON output
+  (`reflect_json_mode`).
+- A stopped worker is reported by what it did. Its parent hears how it
+  ended, how many tool calls it made, its last progress notes and the files
+  it wrote, with `resume_worker` as the way forward, instead of "NO OUTPUT".
+- Explorer: thumbnails for pictures and videos, and a grid view. Select
+  several entries (Ctrl/Cmd-click, Shift-click, a drag box, Ctrl+A; on
+  touch a long press or **Select**) and download them as a .zip (a
+  single-use link that expires after 5 minutes), move them, archive them
+  into a .zip in the folder, or delete them. New dependency: `Pillow`.
+- Files open in an in-app viewer with Close and Delete. On touch devices
+  and in the installed app, saving hands the file to the share sheet. A
+  video the browser cannot decode (HEVC) plays from an H.264 copy made with
+  ffmpeg; the original is not changed.
+- Chat: workspace video and audio get inline players, and an HTML or SVG
+  page gets a click-to-load "Preview here". Links the agent writes as
+  localhost URLs, container paths or `file://` URLs open from this server.
+- Workspace HTML pages run their scripts. Every workspace file is served in
+  a CSP sandbox without `allow-same-origin`, so a page cannot read the app's
+  token and sends no auth cookie. An HTML page redirects to a signed
+  `/wsview/` link that reads only the page's own folder and expires after
+  1 hour. PDFs render in the viewer.
+- A signed-out browser load of `/workspace/...` goes to sign-in, then on to
+  the file.
+- The agent's web tools (`http_get`, `browse_web`, `browser`) and the
+  notification webhook connect through a local egress proxy. It resolves a
+  name once and connects only to an address it checked. Every address that
+  is not globally routable is refused, 100.64.0.0/10 included; loopback is
+  allowed only in localhost mode. On this server's own port, only
+  `/workspace/` paths are reachable.
+- Host check against DNS rebinding. Localhost mode refuses a Host that is
+  not `localhost`, an IP address or a `cors_origins` host. Network mode
+  trusts loopback only for those hosts. The app page sends
+  `X-Frame-Options: DENY` and `frame-ancestors 'none'`.
+- The bash denylist checks every command in a line (`;`, `&&`, newlines,
+  subshells, `$( )`, backticks, `eval`), and judges each `rm` on its own
+  flags. Lines typed into `terminal` pass the same check.
+- Scratch files: bash, jobs, terminals and gates get
+  `TMPDIR=<workspace>/tmp`. Snooze deletes entries untouched for
+  `workspace_tmp_retention_days` (3). `rm -rf /tmp/<dir>` is refused.
+- A message sent mid-turn stops a bash command that has run
+  `shell_user_interrupt_after_s` (15 s) or more. Partial output is kept.
+- Long batch turns: `llm_session_timeout` defaults to 0 (no cap),
+  `goal_create` is a native tool, and compaction can fold part of
+  the live turn.
+- Images: `image_max_edge` (2048) scales a picture before it is sent, and
+  `image_max_per_prompt` caps pictures per prompt. `view_image` calls in one
+  round arrive together.
+- `ollama_chat_enabled=false` keeps an embeddings-only Ollama's chat models
+  out of the model registry.
+- Memory: every sweep move goes through one ledgered path, which ends
+  split/reroute churn (`memory_move_cooldown_days`, `memory_move_breaker`,
+  `memory_reroute_high_cap`, `memory_compact_files_per_cycle`). Recall ranks
+  hits by meaning, not by entry-type volume. Profile facts come only from
+  your own sessions, through one write gate and a merge pass (`profile_*`).
+- Lessons at the moment of need: a past-lesson hint on a matching tool
+  error, a `[KNOWN PITFALLS]` block in the scout report, and a map of
+  missing commands and blocked hosts (`lesson_hints_enabled`,
+  `lesson_pitfalls_enabled`, `capability_map_enabled`).
+- The sidebar opens with Today open and every other group folded. A fresh
+  load opens the running conversation (a running worker opens its parent).
+  Archiving a session archives its workers and RLM runs too.
+- Phone and tablet: on a docked tablet the sidebar and Explorer edges
+  resize by finger; dialogs stay clear of the iOS keyboard; a PDF in the
+  viewer has a Share button on touch.
+- Contributors: `.githooks` and `scripts/privacy_scan.py` block personal
+  data and secrets before a commit (docs/dev/contributing.md).
 
 
 ## v3.4.2 — 2026-11-04

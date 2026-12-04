@@ -30,7 +30,7 @@ There used to be a DuckDuckGo fallback; it was removed because it produced unrel
 
 ### Why does the agent ask me to confirm things like web searches?
 
-That's the **dangerous-tool gate**. A handful of tools (`search_web`, `browse_web`, `add_gate`, and any MCP tool whose server marks it destructive) need explicit per-call confirmation. The agent first calls `ask_user` describing exactly what it intends to do; you confirm; it then calls `approve_dangerous_tool(tool_name, scope)` and proceeds.
+That's the **dangerous-tool gate**. A handful of tools (`search_web`, `browse_web`, `browser`, `terminal`, `add_gate`, and any MCP tool whose server marks it destructive) need explicit per-call confirmation. The agent first calls `ask_user` describing exactly what it intends to do; you confirm; it then calls `approve_dangerous_tool(tool_name, scope)` and proceeds.
 
 Approvals are remembered in `data/tool_approvals.json` keyed on the scope description, so identical actions in future sessions don't re-prompt. View and clear remembered approvals in **Settings → Tools & safety → Remembered Approvals**.
 
@@ -68,7 +68,7 @@ For the full reaper rules and timeouts, see [internals/state-machine.md §0.7](i
 Two safety nets:
 
 - **`max_tool_rounds`** (default 50) caps the number of tool-call cycles per turn. The loop ends with a `round_ceiling` outcome instead of looping forever. It is a backstop against a runaway loop, not a spending limit — goal token/time budgets and the stuck detector are what actually bound cost. (It defaulted to 10 before the 2026-08 refactor, which was low enough that ordinary long tasks tripped it and had to be papered over by goal continuations.)
-- **Reflect** runs after every turn. It compares the original request against what the agent produced, and can trigger up to 2 retries with corrective lessons (`reflect_max_retries = 2`). After that it escalates by surfacing the issue to you.
+- **Reflect** runs after every turn as a debrief. It compares the request with what the agent produced and records lessons for next time. It does not re-run the turn (`reflect_llm_retry`, default off). Gates you add with `add_gate` are what force a retry.
 
 If the agent is doing something destructive, press **Stop** — the send button becomes it while a turn is running — which triggers a `CANCELLING → IDLE_READY` transition and tears down the loop within ~30 seconds.
 
@@ -154,7 +154,7 @@ For mobile without browser certificate warnings (and for Web Push notifications 
 
 ### Does the UI work properly on a phone or a tablet?
 
-Yes, and it is not the desktop layout shrunk. Below 900px the sidebar becomes a drawer (swipe from the left edge or tap the hamburger), the Explorer and the modals become full-screen sheets, and each session row — and each assistant reply — carries one `⋯` menu instead of hover-revealed icons. A tablet in landscape is treated as a big screen with a finger on it: the sidebar stays docked and the Explorer sits beside the conversation, at touch sizes. Dragging the sidebar's edge to resize it is a desktop affordance only — a phone and a tablet keep their own sidebar sizes.
+Yes, and it is not the desktop layout shrunk. Below 900px the sidebar becomes a drawer (swipe from the left edge or tap the hamburger), the Explorer and the modals become full-screen sheets, and each session row — and each assistant reply — carries one `⋯` menu instead of hover-revealed icons. A tablet in landscape is treated as a big screen with a finger on it: the sidebar stays docked and the Explorer sits beside the conversation, at touch sizes. On a docked tablet (900px and wider) the sidebar and Explorer edges carry a finger-sized grip you can drag to resize them; a phone keeps the drawer and the full-screen Explorer, with no handles.
 
 On touch, Enter adds a new line and the send button sends — the opposite of the desktop default, because Enter is the on-screen keyboard's newline key (the return key is labelled to match whichever way the preference is set). **Ctrl+Enter / Cmd+Enter always sends**, which is the answer for a tablet with a keyboard attached. You can flip the default under Settings → Providers & models → *This browser* → "Enter sends the message", or on a desktop by clicking the hint beside the send button, which states the binding and switches it in place. That preference is stored in the browser you set it in and is not synced.
 

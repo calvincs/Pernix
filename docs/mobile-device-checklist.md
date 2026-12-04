@@ -80,6 +80,11 @@ Nothing here should look like a phone.
       Long-press a word: the **native iOS selection handles** appear and drag
       normally. This is the whole reason Monaco is off on touch.
 - [ ] **Swipe in from the right edge.** The Explorer opens.
+- [ ] **Drag the sidebar and Explorer edges** by their grip. Both resize, and
+      the width holds after a reload.
+- [ ] **Explorer: long-press a file**, select two more, and tap
+      **Download .zip**. The share sheet opens, after a "Ready to save" tap
+      if the zip took a moment to build.
 
 ### With a hardware keyboard attached
 

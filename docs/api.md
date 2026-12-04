@@ -151,9 +151,11 @@ FTS5 full-text search across all sessions' message content. Archived sessions ar
 PATCH /api/sessions/{session_id}
 ```
 ```json
-{ "title": "New title", "pinned": true, "space_id": null, "archived": false, "model_override": "qwen3:32b" }
+{ "title": "New title", "pinned": true, "space_id": null, "archived": false, "model_override": "qwen3:32b", "reasoning_effort": "low" }
 ```
-Any subset of the five keys; absent keys are left unchanged.
+Any subset of the six keys; absent keys are left unchanged.
+
+`reasoning_effort` is one of `none`, `minimal`, `low`, `medium`, `high`, `xhigh`, `max`; `""` or `null` clears it, so the `reasoning_effort` setting applies again. It takes effect from the next turn and is sent only to a self-hosted OpenAI-compatible server. Any other value is a `400`.
 
 `archived: true` stamps `archived_at` with now, `false` clears it. An archived session leaves the session list and its space group, keeps every message, stays searchable, and opens read-only (`read_only_reason` becomes *"Archived — restore it to continue"*). Deleting stays a separate, explicit act. The session's workers and their RLM runs are archived and restored with it, carrying the same stamp.
 
@@ -484,6 +486,7 @@ Every event includes `seq` (sequence number), `session_id`, and `timestamp`. The
 | `scout.start` | Scout (planning) phase began. |
 | `scout.done` | Scout completed. Fields include `approach` (the plan summary), `tools`, `skills`, `memory`, `model`, `from_cache`, `latency_ms`, `scout_model` (the model scout actually ran on). |
 | `stream.token` | One streamed text token from the agent. Fields: `content`. |
+| `incognito.egress` | An incognito session's text left this machine, or a tool left something that outlives delete. Fields: `kind`, `target`, `locality`, `message`. |
 | `stream.reasoning` | A slice of the model's reasoning, separate from the answer. The web UI shows it folded. The persisted assistant row carries the whole text in `reasoning`. Fields: `content`. |
 | `stream.done` | The model finished generating for this round. Fields: `finish_reason`. |
 | `stream.fallback` | Retries were exhausted and the turn switched to the Backup model. Fields: `model`. |
@@ -608,7 +611,9 @@ GET /api/workspace?q=pattern           # Search filenames
 ```
 GET /workspace/{path}
 ```
-Serves the file with auto-detected content type. Works for HTML, images, JSON, text, etc. Useful for opening agent-generated HTML files in the browser.
+Serves the file with auto-detected content type. Works for HTML, images, video, audio, JSON, text, etc. Useful for opening agent-generated HTML files in the browser.
+
+Every file is served sandboxed (see [security.md](security.md#workspace-files-in-the-browser)). An `.html` or `.htm` file answers `302` to a view link, `/wsview/<grant>/<path>`, which needs no token, reads only the page's own folder and below, and expires after 1 hour (`410` after that). A browser page load without a token is sent to sign-in and then on to the file; script requests still get `401`.
 
 The response carries an **`X-File-Mtime`** header — the file's modification time in seconds to six decimal places, exposed to browsers via `Access-Control-Expose-Headers`. An editor keeps that value and hands it back as `base_mtime` on save; that is the whole conflict-detection contract.
 
@@ -637,6 +642,24 @@ file=@localfile.pdf
 path=reports/2026          # optional
 ```
 Max 250MB. `path` is an optional form field naming a directory relative to the workspace root — the folder the Explorer is currently showing. It is created if missing and goes through the same traversal check as every other workspace route; omitted, the upload lands at the root. Filenames are sanitized. Blocked extensions: `.exe`, `.sh`, `.php`, `.bat`, `.dll`, `.msi`, `.scr`, `.cmd`, `.com`. Returns the saved path.
+
+### Thumbnails and Video Copies
+```
+GET /api/workspace/thumb?path=photos/cat.jpg&size=128&v=<mtime>
+GET /api/workspace/video-preview?path=clips/trip.mov&probe=1
+```
+`thumb` returns a WebP thumbnail (64, 128 or 256 px) of an image or video, or `415` for other files and for a video when ffmpeg is missing. `v` is the file's mtime; it makes the URL safe to cache. `video-preview` makes an H.264 copy of a video for a browser that cannot play the original. With `probe=1` it answers `{"status": "ready" | "converting" | "failed"}`, and the first call starts the conversion. Without `probe` it serves the copy once it is ready (`202` until then).
+
+### Several Entries at Once
+```
+POST /api/workspace/zip      { "paths": ["a.png", "reports"] }
+GET  /api/workspace/zip/{ticket}
+POST /api/workspace/archive  { "paths": [...], "dest_dir": "", "name": "photos.zip", "unique": false }
+POST /api/workspace/move     { "paths": [...], "dest_dir": "archive/2026" }
+```
+`zip` builds a zip and answers `{url, name, files, expires_in}`. The `url` downloads it once and expires after 300 s (`410` after that or once used). `archive` saves the zip in `dest_dir` and answers `{path, name, files, bytes}`; a taken name is a `409` unless `unique` is true, which adds a number. `move` answers `{moved, conflicts}`; it never overwrites, and an entry whose name is taken stays where it is. Each call takes at most 2,000 paths; a zip holds at most 20,000 files and 2 GB.
+
+`thumb`, `video-preview`, `zip`, `archive` and `move` take an optional `session_id` (in the query, or in the body for the `POST` routes) to work in an incognito session's own folder.
 
 ### List Data Files
 ```

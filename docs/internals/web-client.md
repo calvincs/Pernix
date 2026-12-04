@@ -202,11 +202,13 @@ worker strip keeps its chips — all at finger sizes.
 
 ## The sidebar's width
 
-Resizable on the tier that has a mouse, and only there: `#sidebar-resizer`, a
-6px strip pinned to `calc(var(--sidebar-w) - 3px)`, is `display: none` in both
-`compact.css` and `touch.css`. A drawer and a docked touch column keep
-whichever width their own stylesheet gives them; nothing about a drag applies
-to either.
+Resizable with a mouse and, on a docked tablet, with a finger.
+`#sidebar-resizer` is a 6px strip pinned to `calc(var(--sidebar-w) - 3px)`.
+`compact.css` hides it under 900px, so a phone's drawer keeps the width its
+stylesheet gives it. In `touch.css` at 900px and wider, the sidebar resizer and
+the Explorer's `.fp-resize-handle` become 24px strips with a visible grip and
+`touch-action: none`, so Safari hands the whole gesture to the pointer
+listeners instead of scrolling or swiping back.
 
 `--sidebar-w` defaults to 270px (`tokens.css`) and 220px under the existing
 `max-width: 1024px` rule, and is read by `layout.css`, that rule, and
