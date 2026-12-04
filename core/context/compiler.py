@@ -154,7 +154,9 @@ def _extract_attached_filenames(text: str) -> list[str]:
     return out
 
 
-def _expand_user_message_with_attachments(text: str, budget: int) -> tuple[list[dict], int]:
+def _expand_user_message_with_attachments(
+    text: str, budget: int, *, images: bool = True, audio: bool = True
+) -> tuple[list[dict], int]:
     """Expand [attached: image|audio] references in `text` into multimodal blocks.
 
     Reads attachment bytes fresh from workspace each call — nothing inlined
@@ -165,6 +167,10 @@ def _expand_user_message_with_attachments(text: str, budget: int) -> tuple[list[
     the data URL. Ollama's native /api/chat dispatches by RIFF/WAVE magic
     bytes from the same `images[]` field, so the existing OpenAI→native
     conversion in core/llm/providers/ollama.py works unmodified.
+
+    `images` / `audio` say which kinds the active model takes; the other kind
+    stays a text marker. A vision-only model sent a wav as an image block
+    answers 400, and the turn went to the backup model (burn-in 2026-12-04).
 
     Returns (content_blocks, bytes_spent).
     """
@@ -185,6 +191,8 @@ def _expand_user_message_with_attachments(text: str, budget: int) -> tuple[list[
     for fname in filenames:
         ext = Path(fname).suffix.lower()
         if ext not in _IMAGE_EXTENSIONS and ext not in _AUDIO_EXTENSIONS:
+            continue
+        if (ext in _IMAGE_EXTENSIONS and not images) or (ext in _AUDIO_EXTENSIONS and not audio):
             continue
         if max_images and ext in _IMAGE_EXTENSIONS and images_in >= max_images:
             images_left_out.append(fname)
@@ -1557,7 +1565,9 @@ def compile_context(
         # 404s (no image-input modality), or a text-only Ollama model 500s.
         # Marker stays as text, agent decides — typically calls switch_model.
         if is_latest_user and (supports_vision or supports_audio):
-            blocks, _spent = _expand_user_message_with_attachments(text_form, attach_budget)
+            blocks, _spent = _expand_user_message_with_attachments(
+                text_form, attach_budget, images=supports_vision, audio=supports_audio
+            )
             if any(b.get("type") == "image_url" for b in blocks):
                 content = blocks
 
