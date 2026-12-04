@@ -125,10 +125,10 @@
 
   <div class="hero-inner">
     <div class="hero-copy">
-      <p class="hero-category reveal">A self-hosted AI workspace · 3.4.1</p>
-      <p class="release-notice"><strong>3.4.1 is available.</strong> Released on <code>main</code>.
-        <a href="https://github.com/calvincs/Pernix/blob/main/docs/changelog.md">What changed in 3.4.1</a> ·
-        <a href="https://github.com/calvincs/Pernix/tree/v3.4.1">Get v3.4.1</a>.</p>
+      <p class="hero-category reveal">A self-hosted AI workspace · 3.5.0</p>
+      <p class="release-notice"><strong>3.5.0 is available.</strong> Released on <code>main</code>.
+        <a href="https://github.com/calvincs/Pernix/blob/main/docs/changelog.md#v350--2026-12-04">What changed in 3.5.0</a> ·
+        <a href="https://github.com/calvincs/Pernix/tree/v3.5.0">Get v3.5.0</a>.</p>
       <h1 class="hero-title reveal">
         <span class="ht-line">Your model.</span>
         <span class="ht-line">Your memory.</span>
@@ -153,7 +153,8 @@
         </div>
         <pre class="install-body" id="install-body"><span class="il"><span class="p">$</span> git clone --branch main https://github.com/calvincs/Pernix.git &amp;&amp; cd Pernix</span>
 <span class="il"><span class="p">$</span> python3 -m venv .venv &amp;&amp; . .venv/bin/activate</span>
-<span class="il"><span class="p">$</span> pip install -r requirements.txt &amp;&amp; python run.py</span></pre>
+<span class="il"><span class="p">$</span> pip install -r requirements.txt &amp;&amp; playwright install chromium</span>
+<span class="il"><span class="p">$</span> python run.py</span></pre>
       </div>
 
       <p class="hero-safety reveal">Bring your own model. Runs commands on its host; use a dedicated VM or container. <a class="link" href="#start">Setup &amp; safety</a>.</p>
@@ -213,9 +214,9 @@
     <li><h3><span>01</span>Light coding</h3><p>Small fixes and scripts, tested as it goes. Not built for large projects.</p><span class="w-t">file_read<i>·</i>file_edit<i>·</i>bash</span></li>
     <li><h3><span>02</span>Research</h3><p>Reads sources and saves a report with links.</p><span class="w-t">search_web<i>·</i>browse_web<i>·</i>file_write</span></li>
     <li><h3><span>03</span>Schedules</h3><p>Runs a prompt on a timer and notifies you.</p><span class="w-t">schedule_job<i>·</i>0 7 * * 1-5</span></li>
-    <li><h3><span>04</span>Memory</h3><p>Saves what it learns as Markdown you can edit.</p><span class="w-t">remember<i>·</i>recall<i>·</i>data/memories/</span></li>
-    <li><h3><span>05</span>Skills</h3><p>Markdown how-tos. It proposes fixes you can review and undo.</p><span class="w-t">data/skills/&lt;name&gt;/SKILL.md</span></li>
-    <li><h3><span>06</span>Helpers &amp; tools</h3><p>Parallel helper agents, MCP servers, a browser, a REST API.</p><span class="w-t">spawn_worker<i>·</i>await_workers<i>·</i>mcp_add_server</span></li>
+    <li><h3><span>04</span>Memory</h3><p>Saves what it learns as Markdown you can edit. Incognito chats leave nothing behind.</p><span class="w-t">remember<i>·</i>recall<i>·</i>data/memories/</span></li>
+    <li><h3><span>05</span>Skills</h3><p>Markdown how-tos. It fixes them after a failure, with a backup you can roll back.</p><span class="w-t">data/skills/&lt;name&gt;/SKILL.md</span></li>
+    <li><h3><span>06</span>Helpers &amp; tools</h3><p>Parallel helper agents, a terminal and browser that stay open between steps, MCP servers, a REST API.</p><span class="w-t">spawn_worker<i>·</i>terminal<i>·</i>browser<i>·</i>mcp_add_server</span></li>
   </ul>
 </section>
 
@@ -239,6 +240,7 @@
 <span class="ln"><span class="prompt">$</span> cd Pernix</span>
 <span class="ln"><span class="prompt">$</span> python3 -m venv .venv &amp;&amp; source .venv/bin/activate</span>
 <span class="ln"><span class="prompt">$</span> pip install -r requirements.txt</span>
+<span class="ln"><span class="prompt">$</span> playwright install chromium</span>
 <span class="ln"><span class="prompt">$</span> python run.py</span>
 <span class="ln out">  Pernix &rarr; <span class="path">http://127.0.0.1:8090</span> <span class="cursor"></span></span></pre>
     </div>
