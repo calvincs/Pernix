@@ -53,24 +53,19 @@ logger = logging.getLogger("pernix.agent")
 STREAM_BACKOFFS = (5, 10, 15)
 
 
-def estimate_cost(model: str, prompt_tokens: int, completion_tokens: int) -> float | None:
-    """USD estimate from settings.model_prices, or None for unpriced models.
+def estimate_cost(
+    model: str, prompt_tokens: int, completion_tokens: int, cache_read_tokens: int = 0, cache_write_tokens: int = 0
+) -> float | None:
+    """USD estimate for one call, or None for an unpriced model.
 
-    model_prices: {model_id: {"in": USD per 1M prompt tok, "out": USD per 1M
-    completion tok}}. Exact model-id match only — a partial match silently
-    pricing the wrong model is worse than a NULL. Display/telemetry only.
+    Delegates to core.llm.pricing: the manual settings.model_prices override,
+    then free for a self-hosted model, then the prices fetched from the
+    provider catalog. Exact model-id match only: a partial match pricing the
+    wrong model is worse than a NULL. Display/telemetry only.
     """
-    try:
-        prices = settings.model_prices.get(model)
-        if not isinstance(prices, dict):
-            return None
-        rate_in = float(prices.get("in") or 0.0)
-        rate_out = float(prices.get("out") or 0.0)
-        if rate_in <= 0 and rate_out <= 0:
-            return None
-        return (int(prompt_tokens) * rate_in + int(completion_tokens) * rate_out) / 1_000_000.0
-    except Exception:
-        return None
+    from core.llm.pricing import estimate
+
+    return estimate(model, prompt_tokens, completion_tokens, cache_read_tokens, cache_write_tokens)
 
 
 # Substrings that mark an error as worth retrying against the same model:
@@ -368,6 +363,8 @@ async def stream_with_failover(
                             current_model,
                             event.usage.prompt_tokens,
                             event.usage.completion_tokens,
+                            event.usage.cache_read_tokens,
+                            event.usage.cache_write_tokens,
                         ),
                         source="provider",
                         provider=serving_provider(client, current_model),

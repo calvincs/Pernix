@@ -402,7 +402,7 @@ class ProviderRouter:
         await self.registry.refresh(self._ollama, *self._remote_providers())
 
     @staticmethod
-    def _note_egress(session_id: str, model: str, provider, *, failover: bool = False) -> None:
+    def _note_egress(session_id: str, model: str, provider, *, failover: bool = False, source: str = "") -> None:
         """Incognito egress notice for one model call.
 
         Every model call passes chat() or chat_stream(), so scout, titles,
@@ -414,7 +414,7 @@ class ProviderRouter:
         try:
             from core import egress
 
-            egress.note_model_call(session_id, model, getattr(provider, "name", ""), failover=failover)
+            egress.note_model_call(session_id, model, getattr(provider, "name", ""), failover=failover, source=source)
         except Exception as e:
             logger.debug("egress notice skipped: %s", type(e).__name__)
 
@@ -430,10 +430,11 @@ class ProviderRouter:
     async def chat(self, messages: list[dict], **kwargs) -> ChatResponse:
         """Route chat with per-provider semaphore and fallback on transient errors."""
         sid, s_at, s_pri = self._pop_session_kwargs(kwargs)
+        source = kwargs.pop("_usage_source", "")
         model = kwargs.get("model", "") or settings.llm_model
         provider = self.get_provider(model)
         sem = self.get_semaphore(provider)
-        self._note_egress(sid, model, provider)
+        self._note_egress(sid, model, provider, source=source)
 
         await sem.acquire(session_id=sid, session_created_at=s_at, priority=s_pri)
         released = False
@@ -514,10 +515,11 @@ class ProviderRouter:
         propagate; the ladder decides.
         """
         sid, s_at, s_pri = self._pop_session_kwargs(kwargs)
+        source = kwargs.pop("_usage_source", "")
         model = kwargs.get("model", "") or settings.llm_model
         provider = self.get_provider(model)
         sem = self.get_semaphore(provider)
-        self._note_egress(sid, model, provider)
+        self._note_egress(sid, model, provider, source=source)
 
         await sem.acquire(session_id=sid, session_created_at=s_at, priority=s_pri)
         # Restarting is only safe before the first token reaches the caller,

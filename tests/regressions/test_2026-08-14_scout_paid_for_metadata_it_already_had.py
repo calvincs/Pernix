@@ -54,8 +54,10 @@ async def test_scout_model_block_comes_from_the_registry(monkeypatch):
 
     block = await runner.build_model_catalog_block()
 
-    assert "- local:9b (ollama, ctx=65,536)" in block
-    assert "- remote/big (openrouter, ctx=200,000 [vision])" in block
+    # Rows read LOCAL/PAID with prices since 2026-12-06; the fields still
+    # come from the registry alone.
+    assert "- local:9b (LOCAL, free, ctx=65,536)" in block
+    assert "- remote/big (PAID, price unknown, ctx=200,000 [vision])" in block
     assert live_calls["n"] == 0, "the registry already holds every field this block renders"
 
 

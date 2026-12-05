@@ -97,6 +97,8 @@ const EVENT_TYPES = [
     'model.divider', 'model.override',
     // Incognito session: something left, or may have left, this machine
     'incognito.egress',
+    // A paid external model is working for this session (worker, call_model, RLM)
+    'model.external',
     // Turn boundary (safety-net for button reset)
     'turn.complete',
     // Forced follow-up (harness kept an idling agent working in-turn)

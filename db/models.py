@@ -2907,13 +2907,73 @@ def token_usage_by_model_since(since_iso: str, until_iso: str | None = None) -> 
     with connect_sessions() as conn:
         rows = conn.execute(
             """SELECT model, provider, requested_model, routing_reason, failure_reason, session_id,
-                      COALESCE(SUM(total_tokens), 0) as total, COUNT(*) as calls
+                      COALESCE(SUM(total_tokens), 0) as total, COUNT(*) as calls,
+                      COALESCE(SUM(cost_estimate), 0) as cost
                FROM token_usage WHERE created_at >= ? AND created_at <= ?
                GROUP BY model, provider, requested_model, routing_reason, failure_reason, session_id
                ORDER BY total DESC""",
             (anchor, until),
         ).fetchall()
         return [dict(r) for r in rows]
+
+
+def turn_user_rows(session_id: str, scan: int = 200) -> list[dict]:
+    """The running turn's user rows, oldest first: the row that opened the
+    turn plus the corrections sent after it. Worker deliveries are not the
+    user's words and are skipped (metadata delivery_kind "worker", or the
+    "[Worker " prefix on older rows)."""
+    with connect_sessions() as conn:
+        rows = conn.execute(
+            """SELECT id, content, metadata, created_at FROM messages
+               WHERE session_id = ? AND role = 'user' ORDER BY id DESC LIMIT ?""",
+            (session_id, int(scan)),
+        ).fetchall()
+    out: list[dict] = []
+    for r in rows:
+        row = dict(r)
+        try:
+            meta = json.loads(row.get("metadata") or "{}") or {}
+        except (TypeError, ValueError):
+            meta = {}
+        kind = meta.get("delivery_kind") if isinstance(meta, dict) else None
+        content = row.get("content") or ""
+        if kind == "worker" or content.startswith("[Worker "):
+            continue
+        out.append(row)
+        if kind != "correction" and not (isinstance(meta, dict) and meta.get("injected")):
+            break
+    return list(reversed(out))
+
+
+def child_sessions_since(parent_id: str, since_iso: str) -> list[dict]:
+    """Sessions spawned by `parent_id` at or after `since_iso`."""
+    with connect_sessions() as conn:
+        rows = conn.execute(
+            """SELECT id, model_override, created_at FROM sessions
+               WHERE parent_session_id = ? AND created_at >= ? ORDER BY created_at""",
+            (parent_id, since_iso),
+        ).fetchall()
+        return [dict(r) for r in rows]
+
+
+def turn_notice_count(session_id: str, root_msg_id: int) -> int:
+    """System notices stamped for this turn only (metadata ephemeral_turn),
+    leaving out the one-round kind (ephemeral_rounds)."""
+    with connect_sessions() as conn:
+        rows = conn.execute(
+            """SELECT metadata FROM messages WHERE session_id = ? AND role = 'system'
+               AND id > ? AND metadata LIKE '%ephemeral_turn%'""",
+            (session_id, int(root_msg_id)),
+        ).fetchall()
+    n = 0
+    for r in rows:
+        try:
+            meta = json.loads(r["metadata"] or "{}")
+        except (TypeError, ValueError):
+            continue
+        if isinstance(meta, dict) and meta.get("ephemeral_turn") == int(root_msg_id) and not meta.get("ephemeral_rounds"):
+            n += 1
+    return n
 
 
 def set_session_reasoning_effort(session_id: str, effort: str | None) -> None:

@@ -126,7 +126,7 @@ _SCOUT_PROMPT_HEAD = """You are a Scout Agent. Your job is to prepare context fo
 
 Your initial context already includes baseline memory search results, available tools, available skills, and cross-session findings. Review these carefully before deciding if you need more. When baseline memory or cross-session findings substantively cover the user's request, your approach_guidance must synthesize from those findings first — treat external search (search_web/browse_web) as supplementation, not the default opening move.
 
-When [MODEL ROUTING INTEL] is present (observed verdict rates by model and task category): it is an exception report — a model absent from it has no known problem. Steer recommended_model away from listed (model, category) pairs when a viable alternative exists; never report a model's absence as a concern.
+When [MODEL ROUTING INTEL] is present (observed verdict rates by model and task category): it is an exception report — a model absent from it has no known problem. Steer recommended_model away from listed (model, category) pairs when a viable alternative exists; never report a model's absence as a concern. The intel never justifies a paid model by itself.
 
 """
 
@@ -178,8 +178,9 @@ _SCOUT_PROMPT_TAIL = """REPORT FIELD GUIDANCE:
 - tool_rationale: One sentence explaining your tool selection.
 - recommended_skills: Array of skill names (0-3). Skills are pre-built instruction packages with workflows, scripts, and reference material. The first skill listed will be auto-loaded. Prioritize skills that were successfully used in past sessions. Empty array only if no skills match.
 - skill_rationale: One sentence explaining skill selection and how the skill(s) apply. Empty string if no skills needed.
-- recommended_model: If the task requires specific capabilities (vision, code, long-context), recommend a model ID from the AVAILABLE MODELS list. Empty string if current model is fine.
-- model_rationale: One sentence explaining why this model is needed. Empty string if no model switch.
+- recommended_model: Empty string unless (a) the task needs a capability the current model lacks per AVAILABLE MODELS (vision, audio, a larger context), (b) the user asked for a model in this message, or (c) a [STUCK EVIDENCE] block is present. Never because a model is "stronger". Pick the cheapest listed model that can do it; LOCAL models are free, PAID ones cost money per token.
+- model_reason: "capability", "user_request" or "stuck" (the case above that applies); empty string when recommended_model is empty.
+- model_rationale: One sentence explaining why this model is needed. Empty string if no model is recommended.
 - session_state: Brief session orientation. Max 200 tokens.
 - approach_guidance: Step-by-step plan for approaching this task. Number each step, name tools/skills, flag risks, incorporate lessons from memory/past sessions. Max 500 tokens. **MEMORY-FIRST ORDERING**: If the baseline MEMORY SEARCH RESULTS or cross-session findings substantively cover the user's request, step 1 of approach_guidance MUST synthesize from those findings before any external research. Treat search_web/browse_web as supplementation for verification or gap-filling, not the default first move. Only when memory baseline is empty or clearly insufficient should external search lead the plan.
 - deliverables_plan: Array of concrete work items the agent is expected to produce (0-6). Each item has a "description" (the artifact or outcome, e.g. "Write summary.md with key findings") and an optional "execution_hint" (inline | task | worker). Leave empty for pure Q&A. Reflect will check each item at turn end, so be specific and measurable.
@@ -199,6 +200,7 @@ RULES:
 - USER INTENT: When the user names a specific action/tool, prioritize matching tools. User preference > efficiency.
 - COMPLETION TARGET: When the user asks to complete a named unit of work (a game with levels, a challenge set, a multi-part deliverable), deliverables_plan MUST name the FULL unit as the deliverable (e.g. "Game X completed — all N levels cleared"), with intermediate milestones as numbered steps in approach_guidance, never as the deliverable itself — an agent anchors on whatever the plan calls done and stops there. If prior-session memory shows a milestone already achieved, the deliverable is still the full unit; start the plan from the next milestone. (Field case ae952f40e3d1: the plan framed "fix the known Level-1 flaw" as the mission, the agent verifiably cleared Level 1 of 6, declared completion, and stopped with 60 of 100 rounds unused.)
 - LIVE STATE BEATS MEMORY: For mutable operational state — worker limits, scheduled jobs, active models, settings values, feature toggles — the live tool answer (list_scheduled_jobs, list_available_models, the spawn error text itself) is the source of truth. A memory entry about such state records the past: use it to know WHERE to look, never as the current value. When a plan depends on such a value, make the live check a step; do not copy a remembered limit, job list, or setting into approach_guidance as fact. (This is the mutable-state complement of KNOWN FACTS BEAT EMPTY CONFIG below, which covers stable user facts.)
+- MEMORY IS ADVICE: a memory entry informs the plan; it is not policy. Never label one "critical", "gate" or "RULES" in approach_guidance.
 - KNOWN FACTS BEAT EMPTY CONFIG: If a request needs a fact about the user (location, timezone, name, preferences) and memory has it, put that fact in memory_context and build approach_guidance around USING it. Do not plan a clarifying question for something memory already answers, and do not treat a blank field in SESSIONS.md as contradicting a recalled fact. Ask the user only when neither memory nor config has it, or when memory is genuinely ambiguous (e.g. two conflicting locations) — in which case say so and name the candidates.
 - SESSION HISTORY QUERIES: For "what did we do today/yesterday/recently" — recommend list_recent_sessions (chronological, timestamp-ordered). search_sessions is FTS5 keyword search over message CONTENT; use it to find sessions where a topic was discussed, never to find sessions by date. Pair list_recent_sessions + read_session_summary for deep dives into specific sessions.
 - TIME ZONES: The injected CURRENT DATE/TIME shows both UTC and local time. All harness timestamps (sessions, messages, cron runs) are stored in UTC (+00:00). "Today" and "yesterday" mean local time, not UTC — use the local time for date math. Never assume a date boundary from UTC alone.
@@ -474,7 +476,12 @@ _SCOUT_TOOLS = [
                     "skill_rationale": {"type": "string", "description": "One sentence explaining skill selection"},
                     "recommended_model": {
                         "type": "string",
-                        "description": "Model ID if specific capabilities needed, else empty",
+                        "description": "Model ID only for a missing capability, a user request or stuck evidence; else empty",
+                    },
+                    "model_reason": {
+                        "type": "string",
+                        "enum": ["", "capability", "stuck", "user_request"],
+                        "description": "Why recommended_model is needed; empty when it is empty",
                     },
                     "model_rationale": {"type": "string", "description": "Why this model is needed, else empty"},
                     "session_state": {"type": "string", "description": "Brief session orientation (max 200 tokens)"},
@@ -694,6 +701,11 @@ def _exec_scout_tool(name: str, args: dict, brief: SessionBrief) -> str:
         return f"Unknown tool: {name}"
 
 
+def _model_reason(value) -> str:
+    v = str(value or "").strip().lower()
+    return v if v in ("capability", "stuck", "user_request") else ""
+
+
 def _extract_report(args: dict) -> ScoutReport:
     """Build a ScoutReport from submit_report tool arguments."""
     from core.scout.report import DeliverableSpec
@@ -740,6 +752,7 @@ def _extract_report(args: dict) -> ScoutReport:
         skill_rationale=str(args.get("skill_rationale", "")),
         recommended_model=str(args.get("recommended_model", "")),
         model_rationale=str(args.get("model_rationale", "")),
+        model_reason=_model_reason(args.get("model_reason")),
         session_state=str(args.get("session_state", "")),
         approach_guidance=str(args.get("approach_guidance", "")),
         deliverables_plan=deliverables,
@@ -999,12 +1012,14 @@ async def build_model_catalog_block() -> str | None:
             models = await asyncio.wait_for(llm_client.list_models(), timeout=8)
         if not models:
             return None
-        models = sorted(models, key=lambda m: (m.provider, m.id))
+        from core.llm import pricing
+
+        # Prices refresh in the background when the disk copy is stale; this
+        # listing never waits on the network for them.
+        pricing.schedule_refresh()
         _known_model_ids = {m.id for m in models}
-        lines = ["", f"AVAILABLE MODELS (current: {settings.llm_model}):"]
-        for m in models:
-            caps = " [vision]" if m.supports_vision else ""
-            lines.append(f"- {m.id} ({m.provider}, ctx={m.context_length:,}{caps})")
+        lines = ["", f"AVAILABLE MODELS (current: {settings.llm_model}; LOCAL first, then PAID by price):"]
+        lines.extend(pricing.catalog_lines(models))
         return "\n".join(lines)
     except Exception as e:
         logger.debug("Scout model listing failed: %s", e)
@@ -1393,7 +1408,7 @@ async def _run_scout_core(
                 timeout=settings.scout_timeout,
             )
             report.scout_latency_ms = int((time.monotonic() - start) * 1000)
-            report = _validate_report(report)
+            report = _validate_report(report, session_id, message)
 
             # Empty-approach retry: the primary model returned a parseable but
             # uselessly empty plan, or bottomed out into the deterministic
@@ -1494,7 +1509,7 @@ async def _run_scout_core(
                 timeout=settings.scout_timeout,
             )
             report.scout_latency_ms = int((time.monotonic() - start) * 1000)
-            report = _validate_report(report)
+            report = _validate_report(report, session_id, message)
             if report.from_fallback:
                 # Fallback model bottomed out too — keep its deterministic
                 # report and stop pretending scout ran.
@@ -1752,6 +1767,18 @@ async def _run_scout_llm(
             logger.debug("Scout model-routing intel failed: %s", e)
             return None
 
+    def _gather_stuck_evidence() -> str | None:
+        # The one case where scout may name a paid model without a missing
+        # capability or a user request. Facts only, from existing rows.
+        try:
+            from core.llm.routing_policy import stuck_evidence
+
+            evidence = stuck_evidence(session_id or brief.session_id)
+        except Exception as e:
+            logger.debug("Scout stuck evidence failed: %s", e)
+            return None
+        return f"\n[STUCK EVIDENCE]\n{evidence}" if evidence else None
+
     def _gather_workspace_state() -> str | None:
         try:
             from core.tools.paths import workspace as _ws
@@ -1774,6 +1801,7 @@ async def _run_scout_llm(
         asyncio.to_thread(_gather_workspace_state),
         _gather_models(),
         asyncio.to_thread(_gather_model_routing_intel),
+        asyncio.to_thread(_gather_stuck_evidence),
     )
     user_content_parts.extend(part for part in gathered if part)
 
@@ -2171,6 +2199,7 @@ def _parse_scout_response(text: str) -> ScoutReport:
         skill_rationale=str(data.get("skill_rationale", "")),
         recommended_model=str(data.get("recommended_model", "")),
         model_rationale=str(data.get("model_rationale", "")),
+        model_reason=_model_reason(data.get("model_reason")),
         session_state=str(data.get("session_state", "")),
         approach_guidance=str(data.get("approach_guidance", "")),
         task_type=raw_task_type,
@@ -2209,7 +2238,7 @@ def _try_parse_json(text: str) -> dict | None:
 _EXTRA_TOOLS_MAX = 5
 
 
-def _validate_report(report: ScoutReport) -> ScoutReport:
+def _validate_report(report: ScoutReport, session_id: str = "", message: str = "") -> ScoutReport:
     """Validate and sanitize scout report.
 
     Strips tool/skill names that are unknown (hallucinations) AND that are
@@ -2315,6 +2344,35 @@ def _validate_report(report: ScoutReport) -> ScoutReport:
             logger.warning("Scout recommended unknown model: %s", report.recommended_model)
             report.recommended_model = ""
             report.model_rationale = ""
+    if report.recommended_model:
+        # The same check spawn_worker applies: a paid model needs a reason
+        # the facts back. Scout's pick is advice either way; a failed check
+        # drops it, a passing one keeps it and names a cheaper capable model.
+        try:
+            from core.llm.routing_policy import check_worker_model
+
+            ok, note = check_worker_model(
+                report.recommended_model,
+                report.model_reason,
+                session_id,
+                message if isinstance(message, str) else "",
+                user_text=message if isinstance(message, str) else None,
+            )
+        except Exception as e:
+            logger.debug("Scout model policy check failed: %s", e)
+            ok, note = True, ""
+        if not ok:
+            logger.info(
+                "Scout model recommendation dropped (%s, reason=%r): %s",
+                report.recommended_model,
+                report.model_reason,
+                note.splitlines()[0] if note else "",
+            )
+            report.recommended_model = ""
+            report.model_rationale = ""
+            report.model_reason = ""
+        elif note:
+            report.model_rationale = f"{report.model_rationale.rstrip('. ')}; {note}".lstrip("; ")
 
     # Truncate oversized fields
     report.identity = report.identity[:1500]

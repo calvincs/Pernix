@@ -42,7 +42,21 @@ def _dispatch_chat(client, loop, model: str, messages: list) -> tuple[str, str |
         return f"calling {model} failed — {msg}", cls
     if not (resp.content or "").strip():
         return f"calling {model} returned an empty response", _TRANSIENT
-    return f"[{resp.model} via {resp.provider}]\n{resp.content}", None
+    return f"[{resp.model} via {resp.provider}{_cost_suffix(resp)}]\n{resp.content}", None
+
+
+def _cost_suffix(resp) -> str:
+    """The cost part of the result line (", ~$0.0012"), or "" when the price is unknown."""
+    try:
+        from core.llm.pricing import estimate
+
+        u = resp.usage
+        cost = estimate(resp.model, u.prompt_tokens, u.completion_tokens, u.cache_read_tokens, u.cache_write_tokens)
+    except Exception:
+        return ""
+    if cost is None:
+        return ""
+    return ", free" if cost == 0 else f", ~${cost:.4f}"
 
 
 def _available_model_ids(client, loop, cap: int = 30) -> str:
@@ -77,10 +91,17 @@ def list_available_models(_context: dict | None = None) -> str:
     if not models:
         return "No models available."
 
-    lines = [f"Current: {settings.llm_model}", ""]
-    for m in models:
-        vision = " [vision]" if m.supports_vision else ""
-        lines.append(f"- {m.id} ({m.provider}, ctx={m.context_length:,}{vision})")
+    from core.llm import pricing
+
+    current = settings.llm_model
+    sid = ctx.get("session_id", "")
+    if sid:
+        try:
+            current = (db.get_session(sid) or {}).get("model_override") or current
+        except Exception:
+            pass
+    lines = [f"Current: {current}", "LOCAL models are free; PAID ones bill per token (USD per 1M tokens).", ""]
+    lines.extend(pricing.catalog_lines(models, current=current))
     return "\n".join(lines)
 
 
@@ -330,7 +351,12 @@ def register(reg) -> None:
     reg.register(
         name="call_model",
         func=call_model,
-        description="Make a one-shot call to a specific model. Supports vision via image_path for multimodal models.",
+        description=(
+            "Make a one-shot call to a specific model. Supports vision via image_path for multimodal models. "
+            "Use the local model first. A paid model only for a capability the local model lacks, or when "
+            "the user asks for it; then the cheapest listed model that can do it (list_available_models "
+            "shows LOCAL/PAID and prices)."
+        ),
         parameters={
             "type": "object",
             "properties": {

@@ -78,6 +78,12 @@ class ModelInfo:
     supports_audio: bool = False
     supports_tools: bool = True
     max_output_tokens: int | None = None
+    # USD per 1M tokens from the provider catalog; None = not known here
+    # (core/llm/pricing.py has the full lookup, overrides included).
+    price_in: float | None = None
+    price_out: float | None = None
+    # Runs off this machine's own servers (core/llm/pricing.is_paid).
+    paid: bool = False
 
 
 @dataclass

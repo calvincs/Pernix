@@ -114,6 +114,7 @@ const SECTIONS = [
             { key: 'openrouter_base_url', label: 'OpenRouter URL', type: 'text' },
             { key: 'openrouter_max_concurrent', label: 'OpenRouter Max Concurrent', type: 'number', min: 1, max: 20, restart: RESTART_ROUTER },
             { key: 'openrouter_cache_control', label: 'Anthropic Cache Breakpoints (via OpenRouter)', type: 'bool' },
+            { key: 'openrouter_cache_rolling', label: 'Rolling Cache Breakpoint (via OpenRouter)', type: 'bool', hint: 'Moves one cache breakpoint forward with the conversation so a long tool loop reads its history from cache. Anthropic models via OpenRouter only.' },
             { key: 'openai_base_url', label: 'OpenAI URL (or any OpenAI-compatible server)', type: 'text' },
             { key: 'openai_max_concurrent', label: 'OpenAI Max Concurrent', type: 'number', min: 1, restart: RESTART_ROUTER },
             { key: 'reasoning_effort', label: 'Reasoning Effort — Primary (self-hosted OpenAI-compatible)', type: 'select', options: REASONING_EFFORT_OPTIONS, hint: REASONING_EFFORT_HINT },
@@ -130,6 +131,24 @@ const SECTIONS = [
                 label: 'Fallback-burn Volume Floor (tokens)',
                 type: 'number', min: 0,
                 hint: 'The alert stays quiet unless the 24h window carried at least this many total tokens — a quiet day that happened to fail over is noise, not the incident.',
+            },
+            {
+                key: 'paid_spend_alert_usd',
+                label: 'Paid-model Spend Alert (USD per 24 h)',
+                type: 'number', min: 0, step: 0.5,
+                hint: 'Notifies when explicitly chosen paid models (workers, call_model, a paid session model) cost more than this over the trailing 24 h. Automatic failover has its own alert above. Watch-only; 0 disables.',
+            },
+            {
+                key: 'model_prices',
+                label: 'Model Prices (JSON, USD per 1M tokens)',
+                type: 'json',
+                hint: 'Manual override, e.g. {"vendor/model": {"in": 3, "out": 15}}. Prices for OpenRouter models are fetched automatically; local models are free. A hosted OpenAI endpoint publishes no prices: list its models here.',
+            },
+            {
+                key: 'model_tags',
+                label: 'Model Tiers and Tags (JSON)',
+                type: 'json',
+                hint: 'Override per model, e.g. {"vendor/model": {"tier": 2, "tags": ["vision"], "paid": true}}. Tier is otherwise guessed from price (1 cheap, 3 expensive), which is only a rough proxy for strength.',
             },
             { key: 'openrouter_api_key', label: 'OpenRouter API Key', type: 'apikey', envKey: 'OPENROUTER_API_KEY' },
             { key: 'openai_api_key', label: 'OpenAI API Key', type: 'apikey', envKey: 'OPENAI_API_KEY' },
@@ -168,6 +187,7 @@ const SECTIONS = [
             },
             { key: 'forced_followup_enabled', label: 'Forced Follow-up Nudge', type: 'bool' },
             { key: 'forced_followup_max_per_turn', label: 'Max Forced Follow-ups / Turn', type: 'number', min: 0, max: 5 },
+            { key: 'steer_interrupt_stream_after_s', label: 'Correction Stops a Generation After (seconds, 0 = off)', type: 'number', min: 0, hint: 'A message you send while the model has been writing for at least this long stops that reply, so your correction is read next.' },
         ],
     },
     {
@@ -1049,6 +1069,7 @@ function _defaultText(rec) {
     const d = rec.default;
     if (rec.type === 'bool') return `default: ${d ? 'on' : 'off'}`;
     if (Array.isArray(d)) return `default: ${d.length ? d.join(', ') : 'empty'}`;
+    if (d && typeof d === 'object') return `default: ${Object.keys(d).length ? JSON.stringify(d) : 'empty'}`;
     if (d === '' || d === null || d === undefined) return 'default: empty';
     // A default URL or model id can be longer than the label it sits under —
     // the point of this line is the number, not a second copy of the value.
@@ -1068,7 +1089,24 @@ function _rangeText(field) {
 function _controlValue(field, input) {
     if (field.type === 'bool') return input.checked;
     if (field.type === 'number') return input.value === '' ? null : Number(input.value);
+    if (field.type === 'json') return _parseJsonField(input.value);
     return input.value;
+}
+
+/** A JSON object setting's text, parsed; undefined when it is not an object. */
+function _parseJsonField(raw) {
+    const t = String(raw || '').trim();
+    if (!t) return {};
+    try {
+        const v = JSON.parse(t);
+        return v && typeof v === 'object' && !Array.isArray(v) ? v : undefined;
+    } catch {
+        return undefined;
+    }
+}
+
+function _jsonText(v) {
+    return v && typeof v === 'object' && Object.keys(v).length ? JSON.stringify(v, null, 2) : '';
 }
 
 function _isAtDefault(field, rec, input) {
@@ -1076,6 +1114,7 @@ function _isAtDefault(field, rec, input) {
     if (cur === null) return true;  // an empty number box means "leave it alone"
     if (field.type === 'bool') return !!rec.default === !!cur;
     if (field.type === 'number') return Number(rec.default) === cur;
+    if (field.type === 'json') return JSON.stringify(rec.default || {}) === JSON.stringify(cur ?? null);
     return String(rec.default ?? '') === String(cur ?? '');
 }
 
@@ -1105,6 +1144,10 @@ function _setInvalid(key, message) {
 }
 
 function _validateNumber(field, input) {
+    if (field.type === 'json') {
+        _setInvalid(field.key, _parseJsonField(input.value) === undefined ? 'Must be a JSON object.' : '');
+        return;
+    }
     if (field.type !== 'number') return;
     const raw = input.value.trim();
     if (raw === '') { _setInvalid(field.key, ''); return; }
@@ -1150,6 +1193,7 @@ function _buildFieldMeta(field, input) {
 
     resetBtn.addEventListener('click', () => {
         if (field.type === 'bool') input.checked = !!rec.default;
+        else if (field.type === 'json') input.value = _jsonText(rec.default);
         else input.value = rec.default === null || rec.default === undefined ? '' : String(rec.default);
         _validateNumber(field, input);
         sync();
@@ -1222,6 +1266,9 @@ function buildField(field, value) {
             ...(min == null ? {} : { min: String(min) }),
             ...(max == null ? {} : { max: String(max) }),
         });
+    } else if (type === 'json') {
+        input = el('textarea', { id: `setting-${key}`, rows: '3', spellcheck: 'false', placeholder: '{}' });
+        input.value = _jsonText(value);
     } else {
         input = el('input', { type: 'text', id: `setting-${key}`, value: String(value ?? '') });
     }
@@ -1298,6 +1345,7 @@ function _revertField(key) {
     if (field && input) {
         const prev = _original[key];
         if (field.type === 'bool') input.checked = !!prev;
+        else if (field.type === 'json') input.value = _jsonText(prev);
         else if (field.type === 'certpath' || field.type === 'writeonly') {
             input.value = '';
             input.placeholder = _writeOnlyPlaceholder(key);
@@ -1348,6 +1396,11 @@ function collectChanges() {
             newVal = input.checked;
         } else if (field.type === 'number') {
             newVal = input.value === '' ? _original[field.key] : Number(input.value);
+        } else if (field.type === 'json') {
+            newVal = _parseJsonField(input.value);
+            if (newVal === undefined) continue;  // Save is disabled meanwhile
+            if (JSON.stringify(newVal) !== JSON.stringify(_original[field.key] || {})) changes[field.key] = newVal;
+            continue;
         } else {
             newVal = input.value;
         }
