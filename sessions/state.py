@@ -53,6 +53,11 @@ class PendingMessage(NamedTuple):
     # after, so a crash between the debit and the dispatch is recoverable at
     # boot instead of silently spending the goal's allowance on nothing.
     continuation_id: int | None = None
+    # For a synthetic worker resume: the finished watch-set it was built
+    # for. A resume that waited in the queue while its parent parked on a
+    # NEW set of workers describes the old set and is dropped at dispatch;
+    # the new set's own resume follows. None = never dropped on this ground.
+    watch_key: frozenset | None = None
 
     @classmethod
     def coerce(cls, entry) -> "PendingMessage":
@@ -316,6 +321,9 @@ class AgentSession:
 
     # Worker watch-set: worker IDs this session is waiting on (Gap 1+2+5)
     _watched_worker_ids: set = field(default_factory=set)
+    # Watched workers that finished since the last resume message was built.
+    # The resume manifest lists these (plus any unread worker) in full.
+    _finished_watch_ids: set = field(default_factory=set)
 
     # Subprocesses tools are currently blocked on (bash, RLM children), keyed
     # by an opaque handle. A single slot used to live here, but two concurrent

@@ -3385,6 +3385,7 @@ class SessionManager:
                 await self._resume_from_workers(parent)
             return
         watched.discard(worker_session.session_id)
+        parent._finished_watch_ids.add(worker_session.session_id)
         self._persist_watched(parent)
         if watched:
             # Purge any stale IDs for workers that already completed but were
@@ -3406,6 +3407,7 @@ class SessionManager:
                         stale.add(wid)
             if stale:
                 watched -= stale
+                parent._finished_watch_ids.update(stale)
                 self._persist_watched(parent)
             if watched:
                 return  # other workers still outstanding
@@ -3476,13 +3478,29 @@ class SessionManager:
         # restarted parent used to be handed "0 total" and then ordered to
         # collect every worker "listed above".
         inventory = self.worker_inventory(parent)
+        # Only what the parent still has to read: the watched workers that
+        # just finished and any worker whose result was never collected. The
+        # whole inventory used to be listed with "MUST read every worker
+        # listed", so a parent on its third batch re-read the first two.
+        finished = frozenset(getattr(parent, "_finished_watch_ids", ()) or ())
+        rows: dict[str, dict] = {}
+        listed: list[str] = []
+        for wid in inventory:
+            row = db.get_session(wid) or {}
+            rows[wid] = row
+            unread = not row.get("result_consumed_at") and not row.get("abandoned_at")
+            if wid in finished or unread:
+                listed.append(wid)
+        if not listed:
+            listed = list(inventory)
+        earlier = len(inventory) - len(listed)
         lines = [
-            f"{_WORKER_RESUME_PREFIX} — {len(inventory)} total]",
+            f"{_WORKER_RESUME_PREFIX} — {len(listed)} to read, {len(inventory)} total]",
         ]
         problem_workers: list[str] = []
-        for wid in inventory:
+        for wid in listed:
             w = self.get(wid)
-            row = db.get_session(wid) or {}
+            row = rows.get(wid) or {}
             # Run-scoped: a grade recorded below this run's message boundary
             # graded earlier output, so it does not certify what the parent is
             # about to synthesize (H10). The same scoping get_worker_result and
@@ -3548,6 +3566,8 @@ class SessionManager:
                 lines.append(f"  - {wid}{suffix}: complete (no reflect verdict)")
             else:
                 lines.append(f"  - {wid}{suffix}: {tr}")
+        if earlier > 0:
+            lines.append(f"{earlier} earlier worker(s) already read: not listed.")
         lines.append(
             "Call get_worker_result(worker_id) for each worker (use the full id "
             "exactly as listed above) to read its full output."
@@ -3688,7 +3708,10 @@ class SessionManager:
                 # Off-loop: one 100-row transcript read per worker, under the
                 # parent lock — an orchestrator with 20 workers stalled every
                 # SSE stream for the duration when this ran inline.
+                finished_snap = frozenset(parent._finished_watch_ids)
                 resume_msg = await asyncio.to_thread(self._build_resume_message, parent)
+                parent._finished_watch_ids.difference_update(finished_snap)
+                watch_key = finished_snap or None
                 # Re-validate before dispatching. Both awaits above are
                 # to_thread hops, and neither cancel route takes this lock, so a
                 # cancel that landed during the transcript read is invisible to
@@ -3710,7 +3733,7 @@ class SessionManager:
                         "Session %s: worker resume queued — the suspended turn is still settling",
                         parent.session_id[:12],
                     )
-                    parent.pending_messages.append(PendingMessage(resume_msg, None, False))
+                    parent.pending_messages.append(PendingMessage(resume_msg, None, False, watch_key=watch_key))
                     deferred_task = parent.task
                 elif current_v2 is sv2.SessionStateV2.AWAITING_WORKERS:
                     # Parent is suspended waiting — start a new agent turn directly.
@@ -3729,7 +3752,7 @@ class SessionManager:
                 elif current_v2 is sv2.SessionStateV2.IDLE_READY:
                     # Parent already returned to idle; push as a pending message so
                     # it's processed on the next available slot (Gap 1 auto-resume).
-                    parent.pending_messages.append(PendingMessage(resume_msg, None, False))
+                    parent.pending_messages.append(PendingMessage(resume_msg, None, False, watch_key=watch_key))
                     # _process_pending acquires lock itself, so release first.
         except asyncio.CancelledError:
             # The ordinary resume runs inside the finishing worker's own
@@ -3803,6 +3826,14 @@ class SessionManager:
                     session.session_id[:12],
                 )
                 return
+            # A resume built for one batch of workers that waited in the queue
+            # while the parent parked on a NEW batch describes the old batch.
+            # Starting it now would open a turn on a parent that is waiting on
+            # live workers. Dropped: the new batch's own resume lists any of
+            # the old batch's results that are still unread.
+            if self._drop_stale_resumes(session):
+                if not session.pending_messages:
+                    return
             # A resume queued while the turn was still running (it was blocked
             # in await_workers, watching the same workers) is redundant once
             # that turn read every result — the same check the idle path in
@@ -3921,6 +3952,43 @@ class SessionManager:
                     )
                 except Exception as _e:
                     logger.warning("Continuation %s settle failed: %s", entry.continuation_id, _e)
+
+    def _drop_stale_resumes(self, session: AgentSession) -> int:
+        """Drop queued worker resumes whose watch-set is no longer the one
+        the parent waits on. Only when the parent is parked in
+        AWAITING_WORKERS on a different, non-empty set: that set will
+        produce its own resume, so nothing is left without one."""
+        if sv2._current_state(session) is not sv2.SessionStateV2.AWAITING_WORKERS:
+            return 0
+        watching = frozenset(session._watched_worker_ids)
+        if not watching:
+            return 0
+        kept, dropped = [], []
+        for raw in session.pending_messages:
+            entry = PendingMessage.coerce(raw)
+            if _is_worker_resume(entry) and entry.watch_key is not None and entry.watch_key != watching:
+                dropped.append(entry)
+            else:
+                kept.append(raw)
+        if not dropped:
+            return 0
+        session.pending_messages.clear()
+        session.pending_messages.extend(kept)
+        for entry in dropped:
+            logger.info(
+                "Session %s: queued worker resume dropped — built for %s, parent now waits on %s",
+                session.session_id[:12],
+                sorted(w[:8] for w in entry.watch_key),
+                sorted(w[:8] for w in watching),
+            )
+            session.emit_event(
+                {
+                    "type": "workers.resume_skipped",
+                    "workers": sorted(entry.watch_key),
+                    "reason": "stale-watch-set",
+                }
+            )
+        return len(dropped)
 
     async def _admit_continuation(self, session: AgentSession, entry: PendingMessage) -> bool:
         """Claim a durable continuation immediately before it runs.
