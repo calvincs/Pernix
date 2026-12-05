@@ -1105,6 +1105,10 @@ async def _run_deferred_reflect(session_obj, snap: _DeferredGrade, next_user_mes
             # What the verdict rests on: the grader alone, or the grader plus
             # the user's own reply to this turn.
             "outcome_source": "next_turn" if next_user_message else "llm",
+            # The turn this grade belongs to. It is written minutes later,
+            # often inside the next turn, so the timeline cannot place it by
+            # time alone.
+            "graded_turn_id": snap.turn_id,
         }
         await asyncio.to_thread(db.add_message, session_id, "reflect", json.dumps(reflect_event))
 

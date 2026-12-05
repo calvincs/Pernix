@@ -1602,6 +1602,28 @@ def _turn_tool_call_index(rows: list[dict]) -> dict:
     return index
 
 
+def _turn_pin_graded(msgs: list[dict], page: list[dict]) -> None:
+    """Move each reflect row that names the turn it graded onto that turn.
+
+    A deferred grade is written minutes after its turn, often while the next
+    turn runs, so the time window puts it under the wrong turn. The row's
+    `graded_turn_id` is the state-log turn id it was taken for; a graded turn
+    that is not on this page gets None. Rows without the field keep the
+    window's answer."""
+    index = {t["turn_id"]: i for i, t in enumerate(page)}
+    for msg in msgs:
+        if msg.get("role") != "reflect":
+            continue
+        body, _ = _turn_json_body(msg.get("content"))
+        graded = body.get("graded_turn_id") if isinstance(body, dict) else None
+        if graded is None:
+            continue
+        try:
+            msg["_turn"] = index.get(int(graded))
+        except (TypeError, ValueError):
+            continue
+
+
 def _turn_assign(
     msgs: list[dict], starts: list[int], his: list[int], next_start_ms: int | None, win_lo_ms: int
 ) -> None:
@@ -1939,6 +1961,7 @@ def get_turns(session_id: str, before_turn: int = 0, limit: int = 20) -> dict:
         msg["_ms"] = _turn_stamp_to_ms(msg["created_at"])
         msg["_meta"], _ = _turn_json_body(msg["metadata"])
     _turn_assign(msgs, starts, his, next_start_ms, win_lo_ms)
+    _turn_pin_graded(msgs, page)
 
     for row in usage_rows:
         row["_ms"] = _turn_stamp_to_ms(row["created_at"])

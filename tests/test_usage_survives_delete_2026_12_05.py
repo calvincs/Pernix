@@ -30,7 +30,12 @@ def test_deleted_normal_session_keeps_its_paid_row():
     sid = db.create_session(title="paid work")
     bystander = db.create_session(title="other")
     db.add_token_usage(
-        session_id=sid, model="paid-model", prompt_tokens=100, completion_tokens=50, total_tokens=150, cost_estimate=0.42
+        session_id=sid,
+        model="paid-model",
+        prompt_tokens=100,
+        completion_tokens=50,
+        total_tokens=150,
+        cost_estimate=0.42,
     )
     db.add_token_usage(session_id=bystander, model="local-model", total_tokens=10)
     since = (datetime.now(timezone.utc) - timedelta(hours=1)).isoformat()
