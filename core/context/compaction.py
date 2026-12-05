@@ -630,6 +630,10 @@ async def _record_usage(session_id: str, model: str, response) -> None:
     a paid backup's cost when the local model failed, were invisible. A
     failed write never fails the compaction.
     """
+    # The LLM layer may already have booked this call; a second row would
+    # double-count it.
+    if getattr(response, "usage_recorded", False):
+        return
     try:
         from core.llm.stream_ladder import estimate_cost
 
