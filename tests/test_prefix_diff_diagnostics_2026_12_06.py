@@ -4,7 +4,7 @@ Several full prefix-cache misses landed within a minute of the previous call
 with nothing in the log to say why. Each live compile now hashes the system
 prompt, the tool schemas and every message once, compares them with the
 session's previous payload, and logs one line only when something before
-the last two rows changed. The same fields ride on the payload metadata.
+the previous volatile tail changed. The same fields ride on the payload metadata.
 """
 
 from __future__ import annotations
@@ -114,13 +114,16 @@ def test_compiles_outside_a_turn_are_not_tracked(session, caplog):
     assert _diff_lines(caplog) == []
 
 
-def test_helper_only_counts_changes_before_the_last_two_rows(caplog):
+def test_helper_only_skips_the_previous_volatile_tail(caplog):
     caplog.set_level(logging.INFO, logger=LOGGER)
     _prefix_diff("helper-a", _msgs("sys", "a", "b", "c", "tail1"), None)
-    # The old tail slot and the one before it may change: no report.
-    d = _prefix_diff("helper-a", _msgs("sys", "a", "b", "x", "y", "tail2"), None)
+    # Only the old volatile tail may change: no report.
+    d = _prefix_diff("helper-a", _msgs("sys", "a", "b", "c", "y", "tail2"), None)
     assert d["first_changed_msg"] == -1 and _diff_lines(caplog) == []
-    d = _prefix_diff("helper-a", _msgs("sys", "A", "b", "x", "y", "tail3"), None)
+    # The previous payload's last history row changing is reported.
+    d = _prefix_diff("helper-a", _msgs("sys", "a", "b", "c", "Y", "tail3"), None)
+    assert d["first_changed_msg"] == 4
+    d = _prefix_diff("helper-a", _msgs("sys", "A", "b", "c", "Y", "tail4"), None)
     assert d["first_changed_msg"] == 1
     # A shorter payload (rows dropped) is a change too.
     d = _prefix_diff("helper-a", _msgs("sys", "A"), None)

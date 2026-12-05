@@ -1254,7 +1254,14 @@ def _stepwise_view_prune(history: list[dict], history_chars: int, pressure_chars
     min_chars = int(getattr(settings, "view_prune_min_chars", 2000))
 
     block = max(1, int(keep_recent * step_frac))
-    boundary = max(0, ((len(history) - keep_recent) // block) * block)
+    # Counted over non-system rows only: an ephemeral system notice expiring
+    # shrinks the history by one, and at a block edge a plain row count would
+    # step the boundary back a whole block for a round (un-stub, then re-stub
+    # next round: two cache breaks). Only tool rows are ever stubbed, so where
+    # system rows sit does not matter.
+    real = [i for i, m in enumerate(history) if m.get("role") != "system"]
+    q = max(0, ((len(real) - keep_recent) // block) * block)
+    boundary = real[q] if q < len(real) else len(history)
     last_assistant = max((i for i, m in enumerate(history) if m.get("role") == "assistant"), default=-1)
     boundary = min(boundary, last_assistant + 1) if last_assistant >= 0 else 0
     if boundary <= 0:
@@ -1296,9 +1303,9 @@ def _prefix_diff(session_id: str, messages: list[dict], tools: list[dict] | None
     """Compare this payload with the session's previous one; log a prefix break.
 
     Each message is serialized and hashed once. Returns None when there is
-    no previous payload for the session, else the diff fields. The last two
-    rows of the previous payload are expected to change (the volatile tail
-    and the slot the new rows land in), so only a change before them counts.
+    no previous payload for the session, else the diff fields. The last row
+    of the previous payload is the volatile tail and is expected to change,
+    so only a change before it counts.
     """
     tools_h = _short_hash(tools) if tools else ""
     msg_h = tuple(_short_hash(m) for m in messages)
@@ -1313,7 +1320,7 @@ def _prefix_diff(session_id: str, messages: list[dict], tools: list[dict] | None
     sys_changed = prev_msgs[:1] != msg_h[:1]  # messages[0] is the system prompt
     tools_changed = prev_tools != tools_h
     first = -1
-    for i in range(1, max(1, len(prev_msgs) - 2)):
+    for i in range(1, max(1, len(prev_msgs) - 1)):
         if i >= len(msg_h) or prev_msgs[i] != msg_h[i]:
             first = i
             break

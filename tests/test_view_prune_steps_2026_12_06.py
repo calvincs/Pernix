@@ -132,3 +132,23 @@ def test_the_live_round_and_the_ask_are_never_stubbed(prune_cfg):
     live = [c for c in contents if c.startswith("output 99.")]
     assert len(live) == 12
     assert any(m["role"] == "user" and str(m["content"]).startswith("the ask") for m in payload.messages)
+
+
+def test_an_expiring_system_notice_does_not_move_the_cut(prune_cfg):
+    from core.context.compiler import _stepwise_view_prune
+
+    hist = [{"id": 1, "role": "user", "content": "go"}]
+    for i in range(10):
+        hist.append({"id": 2 * i + 2, "role": "assistant", "content": "", "tool_calls": "[]"})
+        hist.append({"id": 2 * i + 3, "role": "tool", "content": "word " * 2_000})
+    notice = {"id": 99, "role": "system", "content": "a one-round notice"}
+    # With the notice: 22 rows; without it: 21. A plain row count put the
+    # block boundary at 16 vs 14 here, un-stubbing a round for one compile.
+    with_notice = hist[:12] + [notice] + hist[12:]
+
+    def pruned(rows):
+        out = _stepwise_view_prune(rows, 10**9, 10.0)
+        return {m["id"] for m in out if m.get("_view_pruned")}
+
+    assert pruned(with_notice) == pruned(hist)
+    assert pruned(hist)
