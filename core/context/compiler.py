@@ -2092,10 +2092,14 @@ def attach_cache_breakpoints(
 
     No-op unless: provider is openrouter, model is anthropic/*, the flag is
     on, the offset is usable, and messages[0] is a plain-string system head.
-    When conditions DON'T hold but messages[0] carries our breakpoint parts
-    (a mid-turn fallback to a non-Anthropic model), the parts are flattened
-    back to a plain string — some backends reject unknown part keys.
-    sanitize_for_fallback independently flattens for the Ollama path.
+    When conditions DON'T hold but any message carries our breakpoint parts
+    (a mid-turn fallback to a non-Anthropic model: the ladder reuses the
+    list), every mark is removed and plain strings come back — some backends
+    reject unknown part keys. sanitize_for_fallback independently flattens
+    for the Ollama path.
+
+    With `openrouter_cache_rolling` on, two more marks roll with the
+    conversation (see _mark_rolling), four in all, the provider's limit.
     """
     eligible = (
         settings.openrouter_cache_control
@@ -2104,14 +2108,13 @@ def attach_cache_breakpoints(
         and bool(messages)
         and messages[0].get("role") == "system"
     )
-    content = messages[0].get("content") if messages else None
-    if isinstance(content, list) and any(isinstance(p, dict) and "cache_control" in p for p in content):
+    if any(_has_cache_mark(m.get("content")) for m in messages):
         if eligible:
             return messages  # already in parts form for an eligible model
-        flat = "".join(p.get("text", "") for p in content if isinstance(p, dict))
-        return [{**messages[0], "content": flat}, *messages[1:]]
+        return _strip_cache_marks(messages)
     if not eligible:
         return messages
+    content = messages[0].get("content")
     if not isinstance(content, str) or static_prefix_chars <= 0 or static_prefix_chars > len(content):
         return messages
 
@@ -2121,7 +2124,93 @@ def attach_cache_breakpoints(
     if turn_part.strip():
         parts.append({"type": "text", "text": turn_part, "cache_control": {"type": "ephemeral"}})
     head = {**messages[0], "content": parts}
-    return [head, *messages[1:]]
+    out = [head, *messages[1:]]
+    if getattr(settings, "openrouter_cache_rolling", True):
+        out = _mark_rolling(out, 4 - len(parts))
+    return out
+
+
+_CACHE_MARK = {"type": "ephemeral"}
+# The per-call state message; it changes on every call, so a breakpoint on it
+# writes a cache entry no later request can read.
+_VOLATILE_TAIL_PREFIX = "[CURRENT STATE]"
+
+
+def _has_cache_mark(content) -> bool:
+    return isinstance(content, list) and any(isinstance(p, dict) and "cache_control" in p for p in content)
+
+
+def _strip_cache_marks(messages: list[dict]) -> list[dict]:
+    """Every breakpoint removed, for a model that is not eligible.
+
+    The lead system message and a message that was a plain string go back to
+    one string (some backends reject unknown part keys); a message with image
+    parts keeps its parts, minus the marks.
+    """
+    out = []
+    for i, m in enumerate(messages):
+        content = m.get("content")
+        if not _has_cache_mark(content):
+            out.append(m)
+            continue
+        parts = [{k: v for k, v in p.items() if k != "cache_control"} if isinstance(p, dict) else p for p in content]
+        texts_only = all(isinstance(p, dict) and p.get("type") == "text" for p in parts)
+        if i == 0 or (texts_only and len(parts) == 1):
+            out.append({**m, "content": "".join(p.get("text", "") for p in parts if isinstance(p, dict))})
+        else:
+            out.append({**m, "content": parts})
+    return out
+
+
+def _markable(m: dict) -> bool:
+    # User role only: OpenRouter documents cache_control on system and user
+    # content parts; it does not document it on tool or assistant messages,
+    # and a rejected part shape would fail every call. Mid-turn system rows
+    # are user-role carriers by now (normalize_for_openrouter).
+    if m.get("role") != "user":
+        return False
+    content = m.get("content")
+    if isinstance(content, str):
+        return bool(content.strip()) and not content.startswith(_VOLATILE_TAIL_PREFIX)
+    if isinstance(content, list):
+        return any(isinstance(p, dict) and p.get("type") == "text" and (p.get("text") or "").strip() for p in content)
+    return False
+
+
+def _with_mark(m: dict) -> dict:
+    content = m.get("content")
+    if isinstance(content, str):
+        return {**m, "content": [{"type": "text", "text": content, "cache_control": dict(_CACHE_MARK)}]}
+    parts = [dict(p) if isinstance(p, dict) else p for p in content]
+    for p in reversed(parts):
+        if isinstance(p, dict) and p.get("type") == "text" and (p.get("text") or "").strip():
+            p["cache_control"] = dict(_CACHE_MARK)
+            break
+    return {**m, "content": parts}
+
+
+def _mark_rolling(messages: list[dict], room: int) -> list[dict]:
+    """Rolling breakpoints in the conversation, so the history is cached too.
+
+    Two marks: the newest markable message, and the newest markable message
+    before the final assistant message, which is where the previous request
+    put its newest mark. Each request then reads what the one before wrote,
+    and writes what the next will read. The system head holds the other two
+    of the provider's four.
+    """
+    if room <= 0 or len(messages) < 2:
+        return messages
+    last_assistant = max((i for i, m in enumerate(messages) if m.get("role") == "assistant"), default=-1)
+    newest = next((i for i in range(len(messages) - 1, 0, -1) if _markable(messages[i])), None)
+    previous = next((i for i in range(last_assistant - 1, 0, -1) if _markable(messages[i])), None)
+    targets = []
+    for idx in (newest, previous):
+        if idx is not None and idx not in targets:
+            targets.append(idx)
+    out = list(messages)
+    for idx in targets[:room]:
+        out[idx] = _with_mark(out[idx])
+    return out
 
 
 def normalize_for_openrouter(messages: list[dict]) -> list[dict]:
