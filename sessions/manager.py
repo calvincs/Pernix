@@ -2677,6 +2677,7 @@ class SessionManager:
                     await self._on_watched_worker_done(session)
                 except Exception as _e:
                     logger.error("Cancel-path watcher notify failed: %s", _e)
+                await self._stamp_cancelled_worker(session)
             # A prompt that landed between the cancel endpoint clearing the
             # queue and the task unwinding is a new request, not part of
             # the cancelled turn; without this it sat in an IDLE_READY
@@ -2812,6 +2813,7 @@ class SessionManager:
                     await self._on_watched_worker_done(session)
                 except Exception as _e:
                     logger.error("Retry-cancel watcher notify failed: %s", _e)
+                await self._stamp_cancelled_worker(session)
             return
 
         # Stamp the worker's terminal summary file AFTER all reflect retries.
@@ -2970,6 +2972,19 @@ class SessionManager:
     # trailing marker to keep the file from ballooning for verbose workers.
     _STAMP_MAX_CHARS = 8000
 
+    async def _stamp_cancelled_worker(self, session: AgentSession) -> None:
+        """Write a cancelled worker's stamp: a CANCELLED header, its last
+        text and the files it wrote. Runs after the cancel settled and the
+        parent was told, never before, so a failure here cannot hold either
+        up. A report the worker wrote itself is left alone."""
+        try:
+            await self._finalize_worker(session)
+        except asyncio.CancelledError:
+            logger.info("Cancelled-worker stamp interrupted for %s", session.session_id[:12])
+            raise
+        except Exception as _e:
+            logger.error("Cancelled-worker stamp failed for %s: %s", session.session_id, _e)
+
     async def _finalize_worker(self, session: AgentSession) -> None:
         """Ensure a worker's run ends with a report at the path its record names.
 
@@ -3059,6 +3074,22 @@ class SessionManager:
         body = last_text[: self._STAMP_MAX_CHARS] if last_text else "(no assistant output)"
         if truncated:
             body += "\n[truncated]"
+        # The last message alone did not say what the worker produced: a
+        # parent read "(no assistant output)" over a run that had written its
+        # files, and redid them. The stamp names the files this run wrote.
+        from core.extensions.orchestration import written_files_block as _files_block
+
+        files_block = await asyncio.to_thread(_files_block, session.session_id)
+        if files_block:
+            body += "\n\n" + files_block
+
+        # A cancelled worker is stamped after its cancel settled, so a
+        # resume_worker can have opened the next run meanwhile. Writing now
+        # would put this run's stamp at the new run's report path.
+        _run_now = await asyncio.to_thread(_wreport.load_run, session.session_id)
+        if (_run or {}).get("seq") != (_run_now or {}).get("seq"):
+            logger.info("Worker %s: stamp skipped — a new run opened meanwhile", session.session_id[:12])
+            return
 
         def _write() -> None:
             workspace.mkdir(parents=True, exist_ok=True)

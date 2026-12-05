@@ -14,6 +14,7 @@ import threading
 import time
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
+from pathlib import Path
 
 from config import settings
 from db import models as db
@@ -393,6 +394,8 @@ _END_PHRASES = {
     "error": "ended on an error",
 }
 _FILE_WRITERS = ("file_write", "file_edit", "multiedit")
+# Run endings after which get_worker_result lists the files a worker wrote.
+_STOPPED_REASONS = ("cancelled", "reasoning_cap")
 
 
 def _work_evidence(wid: str) -> dict:
@@ -445,6 +448,102 @@ def _work_evidence(wid: str) -> dict:
                 if path and path not in files:
                     files.append(path)
     return {"calls": calls, "notes": notes, "files": files}
+
+
+_WRITTEN_FILES_CAP = 20
+
+
+def written_files(wid: str, *, since_msg_id: int | None = None) -> tuple[list[str], int]:
+    """(paths, total) of files this worker wrote with a file tool that did not
+    fail, in this run only (rows above the run boundary), first write first.
+
+    Paths under the worker's workspace are shown relative to it. Capped at
+    _WRITTEN_FILES_CAP; `total` says how many there were. A stamp or result
+    that names the files lets the parent read the work instead of redoing it.
+    """
+    if since_msg_id is None:
+        try:
+            from core.extensions.orchestration import report as _report
+
+            since_msg_id = _report.run_boundary(wid) or 0
+        except Exception:
+            since_msg_id = 0
+    try:
+        messages = db.get_messages(wid)
+    except Exception:
+        return [], 0
+    results: dict[str, str] = {}
+    for m in messages:
+        if m.get("role") == "tool" and m.get("tool_call_id"):
+            results[str(m["tool_call_id"])] = str(m.get("content") or "")
+    roots: list[str] = []
+    try:
+        row = db.get_session(wid) or {}
+        from core.extensions.orchestration import report as _report
+
+        run = _report.load_run(wid) or {}
+        if run.get("report_path"):
+            roots.append(str(Path(run["report_path"]).parent))
+        if row.get("workspace_home"):
+            roots.append(str(row["workspace_home"]))
+    except Exception:
+        pass
+    roots.append(str(settings.workspace_dir))
+    roots = [r.rstrip("/") + "/" for r in roots if r]
+
+    files: list[str] = []
+    for m in messages:
+        if m.get("role") != "assistant" or not m.get("tool_calls"):
+            continue
+        if int(m.get("id") or 0) <= since_msg_id:
+            continue
+        raw = m["tool_calls"]
+        try:
+            tcs = json.loads(raw) if isinstance(raw, str) else raw
+        except (ValueError, TypeError):
+            continue
+        for tc in tcs if isinstance(tcs, list) else []:
+            if not isinstance(tc, dict):
+                continue
+            fn = tc.get("function") if isinstance(tc.get("function"), dict) else {}
+            name = fn.get("name") or tc.get("name") or ""
+            args = fn.get("arguments") if fn else tc.get("arguments")
+            try:
+                args = json.loads(args) if isinstance(args, str) else args
+            except (ValueError, TypeError):
+                args = None
+            if not isinstance(args, dict):
+                continue
+            if name == "use_tool" and isinstance(args.get("arguments"), dict):
+                name, args = str(args.get("name") or ""), args["arguments"]
+            if name not in _FILE_WRITERS:
+                continue
+            outcome = results.get(str(tc.get("id") or ""))
+            if outcome is None or outcome.lstrip().startswith("Error"):
+                continue  # never returned, or failed: nothing was written
+            path = str(args.get("path") or args.get("file_path") or "").strip()
+            for root in roots:
+                if path.startswith(root):
+                    path = path[len(root) :]
+                    break
+            if path and path not in files:
+                files.append(path)
+    return files[:_WRITTEN_FILES_CAP], len(files)
+
+
+def written_files_block(wid: str) -> str:
+    """'Files this worker wrote:' lines, or "" when it wrote none."""
+    try:
+        files, total = written_files(wid)
+    except Exception as e:  # noqa: BLE001 — a listing must never break a report
+        logger.debug("written files lookup failed for %s: %s", wid, e)
+        return ""
+    if not files:
+        return ""
+    lines = ["Files this worker wrote:"] + [f"- {f}" for f in files]
+    if total > len(files):
+        lines.append(f"(+{total - len(files)} more)")
+    return "\n".join(lines) + "\n"
 
 
 def _silent_end(wid: str, term_reason: str | None = None) -> tuple[str, dict]:
@@ -558,6 +657,7 @@ def _model_progress(wid: str, worker_obj, row: dict | None, idle: int) -> list[s
         if model:
             parts.append(f"model {model}")
         parts.append(f"{replies} model repl{'y' if replies == 1 else 'ies'} in {age}s")
+        parts.extend(_turn_progress(wid, worker_obj))
         if worker_obj is not None and _worker_has_live_process(worker_obj):
             return parts
         slow = (replies == 0 and idle >= _SLOW_MODEL_WAIT_S) or (
@@ -572,6 +672,64 @@ def _model_progress(wid: str, worker_obj, row: dict | None, idle: int) -> list[s
             parts.append("no reply from the model for a long time; check it with get_worker_transcript")
     except Exception as e:  # noqa: BLE001 — a status line must never fail the check
         logger.debug("worker model progress skipped for %s: %s", wid, e)
+    return parts
+
+
+def _turn_progress(wid: str, worker_obj) -> list[str]:
+    """`round k/cap`, the tool running now with its elapsed seconds, and the
+    last tool timeout, for a worker mid-turn.
+
+    "processing | idle 40s" did not say whether a worker was on round 3 or
+    round 290, or that it had sat in one bash call for ten minutes. Read from
+    its own rows and its event buffer; nothing here is new state.
+    """
+    parts: list[str] = []
+    if worker_obj is None:
+        return parts
+    try:
+        root = int(getattr(worker_obj, "current_turn_user_msg_id", 0) or 0)
+        if root:
+            rounds = sum(
+                1 for m in db.get_messages(wid) if m.get("role") == "assistant" and int(m.get("id") or 0) > root
+            )
+            parts.append(f"round {rounds}/{settings.max_tool_rounds}")
+        lock = getattr(worker_obj, "_event_lock", None)
+        if lock is not None:
+            with lock:
+                events = list(worker_obj.events)[-300:]
+        else:
+            events = list(getattr(worker_obj, "events", []))[-300:]
+        finished: dict[str, int] = {}
+        running = None
+        timeout_note = ""
+        # Newest first. A tool is running when its start has no result after
+        # it and no model call came since; the scan ends at the turn's start.
+        past_model_call = False
+        for ev in reversed(events):
+            kind = ev.get("type")
+            name = ev.get("name") or "?"
+            if kind == "turn.complete":
+                break
+            if kind == "stream.done":
+                past_model_call = True
+            elif kind == "tool.call":
+                finished[name] = finished.get(name, 0) + 1
+                result = str(ev.get("result") or "")
+                if not timeout_note and result.startswith("Error: Tool ") and " timed out after " in result:
+                    timeout_note = "last tool timeout: " + result[len("Error: Tool ") :].split("\n", 1)[0][:80]
+            elif kind == "tool.start" and running is None and not past_model_call:
+                if finished.get(name):
+                    finished[name] -= 1
+                else:
+                    running = (name, ev.get("timestamp"))
+        if running is not None:
+            name, ts = running
+            elapsed = f" for {int(time.time() - float(ts))}s" if ts else ""
+            parts.append(f"running {name}{elapsed}")
+        if timeout_note:
+            parts.append(timeout_note)
+    except Exception as e:  # noqa: BLE001 — a status line must never fail the check
+        logger.debug("worker turn progress skipped for %s: %s", wid, e)
     return parts
 
 
@@ -1039,10 +1197,18 @@ def get_worker_result(worker_id: str, _context: dict | None = None) -> str:
             return _served(ref.label + trust.header() + _kind_warn(body) + _cap(body, ref) + trust.footer())
 
     # Fallback: last assistant message, always wrapped in a quality header.
+    # A run that was stopped (cancelled, or out of output budget) also names
+    # the files it wrote: its last message is rarely the deliverable.
+    files_note = ""
+    if term_reason in _STOPPED_REASONS:
+        block = written_files_block(worker_id)
+        files_note = f"\n\n{block}" if block else ""
     messages = db.get_messages(worker_id)
     for m in reversed(messages):
         if m["role"] == "assistant" and m.get("content"):
-            return _served(trust.header() + _kind_warn(m["content"]) + _cap(m["content"]) + trust.footer())
+            return _served(
+                trust.header() + _kind_warn(m["content"]) + _cap(m["content"]) + files_note + trust.footer()
+            )
 
     # Retention took the transcript, but not the work. Checked before the "no
     # output" line below, which is what the parent used to be told about a
