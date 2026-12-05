@@ -3919,10 +3919,10 @@ def _build_resource_status(
     if context_tokens is not None and budget:
         window = (
             f"Context window: {context_tokens:,}/{budget:,} tokens "
-            f"({context_tokens / budget * 100:.0f}% full, auto-compacted)"
+            f"({context_tokens / budget * 100:.0f}% full; compacts automatically when full)"
         )
     else:
-        window = f"Context window: {budget:,} tokens (auto-compacted)"
+        window = f"Context window: {budget:,} tokens (compacts automatically when full)"
     remaining = settings.max_tool_rounds - tool_round
     renewals = max(0, int(renewals_remaining or 0))
     if renewals:
