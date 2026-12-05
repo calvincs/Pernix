@@ -783,7 +783,8 @@ def _grade_lock(session_obj) -> asyncio.Lock:
 
 def _row_origin(row: dict) -> str:
     """Who wrote a user-role row: "user" for a person, else the harness
-    source ("worker", "correction", "scheduled", "injected", "resume").
+    source ("worker", "scheduled", "resume", or the delivery kind of an
+    injected row).
 
     Worker rows are recognized by metadata (origin / delivery_kind) and by the
     "[Worker " content prefix, so rows written before that metadata existed
@@ -806,7 +807,9 @@ def _row_origin(row: dict) -> str:
     if meta.get("injected"):
         return str(meta.get("delivery_kind") or "injected")
     kind = meta.get("delivery_kind")
-    if kind and kind != "user":
+    # A correction or a question answer that arrived as its own message was
+    # typed by the person, like any other prompt.
+    if kind and kind not in ("user", "correction", "answer"):
         return str(kind)
     return "user"
 

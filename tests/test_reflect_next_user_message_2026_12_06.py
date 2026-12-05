@@ -87,3 +87,10 @@ async def test_no_reply_notification_for_a_worker_started_turn(monkeypatch):
     last2 = db.add_message(sid2, "assistant", "partly")
     await _run_deferred_reflect(AgentSession(session_id=sid2), _snap(sid2, u, last2))
     assert len(sent) == 1
+
+
+def test_queued_correction_and_answer_count_as_the_user():
+    assert _row_origin({"content": "fix x", "metadata": json.dumps({"delivery_kind": "correction"})}) == "user"
+    assert _row_origin({"content": "yes", "metadata": json.dumps({"delivery_kind": "answer"})}) == "user"
+    injected = json.dumps({"injected": True, "delivery_kind": "correction"})
+    assert _row_origin({"content": "fix x", "metadata": injected}) == "correction"
