@@ -3101,7 +3101,8 @@ class SessionManager:
                 basis = "checks passed" if trust.verdict == "pass" else "no automated checks applied"
             else:
                 basis = f"reflect={trust.verdict}" if trust.verdict else "no grade"
-            header = f"# AUTO-STAMPED ({basis}; worker did not write an explicit summary)\n"
+            # Neutral wording: "AUTO-STAMPED" read to models as a warning.
+            header = _wreport.stamp_header(basis)
 
         truncated = len(last_text) > self._STAMP_MAX_CHARS
         body = last_text[: self._STAMP_MAX_CHARS] if last_text else "(no assistant output)"

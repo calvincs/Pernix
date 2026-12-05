@@ -230,6 +230,7 @@ def test_the_finalize_stamp_says_so_too(mgr):
     stamp = Path(wreport.load_run(wid)["report_path"]).read_text()
     assert stamp.startswith("# PASS BUT UNVERIFIED")
     assert "AUTO-STAMPED (reflect=pass" not in stamp
+    assert "# Worker result (" not in stamp
 
 
 def test_the_resume_manifest_says_so_too(mgr):
@@ -250,7 +251,7 @@ def test_a_verified_pass_stays_clean_everywhere(mgr):
     parent, wid, w = _worker(mgr, grade)
     assert not get_worker_result(wid).startswith("#")
     asyncio.run(mgr._finalize_worker(w))
-    assert Path(wreport.load_run(wid)["report_path"]).read_text().startswith("# AUTO-STAMPED")
+    assert Path(wreport.load_run(wid)["report_path"]).read_text().startswith("# Worker result (")
     line = [ln for ln in mgr._build_resume_message(mgr.get(parent)).splitlines() if wid in ln][0]
     assert line.strip().endswith("pass")
 
