@@ -4,6 +4,7 @@ The model read that as "the window was already compacted" and refused to quote a
 document that was still in its context. The label must describe the policy, not
 claim an event.
 """
+
 import pytest
 
 from core import agent

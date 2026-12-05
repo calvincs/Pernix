@@ -158,9 +158,7 @@ async def test_a_queued_resume_is_dropped_once_the_parent_parks_on_new_workers(m
     assert turns == [], "a resume for batch 1 must not start while the parent waits on batch 2"
     assert not parent.pending_messages
     assert sv2._current_state(parent) is sv2.S.AWAITING_WORKERS
-    skipped = [
-        e for e in list(parent.events)[events_before:] if e.get("type") == "workers.resume_skipped"
-    ]
+    skipped = [e for e in list(parent.events)[events_before:] if e.get("type") == "workers.resume_skipped"]
     assert skipped and skipped[0]["reason"] == "stale-watch-set"
 
     # Batch 2's own resume fires, and still lists batch 1's unread result.

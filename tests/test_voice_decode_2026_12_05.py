@@ -25,8 +25,7 @@ def _version_tuple(text):
 
 def _write_wav(path, seconds=1, rate=16000):
     frames = b"".join(
-        struct.pack("<h", int(8000 * math.sin(2 * math.pi * 440 * i / rate)))
-        for i in range(seconds * rate)
+        struct.pack("<h", int(8000 * math.sin(2 * math.pi * 440 * i / rate))) for i in range(seconds * rate)
     )
     with wave.open(str(path), "wb") as w:
         w.setnchannels(1)
@@ -49,9 +48,7 @@ def test_installed_av_in_supported_range():
     import av
 
     ver = _version_tuple(av.__version__)
-    assert AV_MIN <= ver < AV_MAX_EXCLUSIVE, (
-        f"av {av.__version__} is outside >=11,<19; faster-whisper decode will fail"
-    )
+    assert AV_MIN <= ver < AV_MAX_EXCLUSIVE, f"av {av.__version__} is outside >=11,<19; faster-whisper decode will fail"
 
 
 def test_decode_audio_on_tiny_wav(tmp_path):

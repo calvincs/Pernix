@@ -1131,14 +1131,12 @@ def _dispute_distilled(session_id: str, snap: _DeferredGrade) -> None:
     if snap.turn_user_msg_id is None or snap.turn_last_msg_id is None:
         return
     try:
-        from core.memory.distill import dispute_turn_entries
         from core.extensions.orchestration.report import _epoch
+        from core.memory.distill import dispute_turn_entries
 
         after = before = None
         with db.connect_sessions() as conn:
-            row = conn.execute(
-                "SELECT created_at FROM messages WHERE id = ?", (int(snap.turn_last_msg_id),)
-            ).fetchone()
+            row = conn.execute("SELECT created_at FROM messages WHERE id = ?", (int(snap.turn_last_msg_id),)).fetchone()
         if row and row[0]:
             after = _epoch(row[0])
         nxt = db.user_messages_after(session_id, int(snap.turn_last_msg_id), limit=1)

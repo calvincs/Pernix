@@ -203,9 +203,9 @@ async def test_a_worker_steer_does_not_interrupt(fast, monkeypatch):
 
     assert not any(e.get("reason") == "user_correction" for e in events)
     rows = db.get_messages(sid)
-    assert any(m["role"] == "assistant" and PARTIAL in (m.get("content") or "") for m in rows), (
-        "the first call must have run to its end and been saved"
-    )
+    assert any(
+        m["role"] == "assistant" and PARTIAL in (m.get("content") or "") for m in rows
+    ), "the first call must have run to its end and been saved"
 
 
 async def test_turn_cancel_during_the_wait_propagates_and_closes_the_stream(fast, monkeypatch):

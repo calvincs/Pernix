@@ -83,9 +83,7 @@ def test_home_root_searched_first(tmp_path):
     shared.mkdir()
     (home / "a.md").write_text("home")
     (shared / "a.md").write_text("shared")
-    checks = run_checks(
-        "w", task="Write a.md", final_reply="", attempt_msgs=[], workspace=shared, roots=[home, shared]
-    )
+    checks = run_checks("w", task="Write a.md", final_reply="", attempt_msgs=[], workspace=shared, roots=[home, shared])
     assert checks["deliverables_found"]["a.md"] == str(home / "a.md")
 
 

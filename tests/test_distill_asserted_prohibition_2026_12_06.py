@@ -6,7 +6,7 @@ import json
 import pytest
 
 from core.llm.types import ChatResponse, TokenUsage
-from core.memory.distill import distill_session, dispute_turn_entries
+from core.memory.distill import dispute_turn_entries, distill_session
 
 
 @pytest.fixture
@@ -56,8 +56,17 @@ async def test_asserted_prohibition_at_high_is_stored_normal(mock_llm_client, st
 
     sid, u, a, _ = _session(db)
     mock_llm_client.responses = [
-        _reply([{"type": "decision", "content": "Never deploy builds to staging; it is forbidden.",
-                 "file": "pernix.lessons", "weight": "high", "source_msgs": [a]}])
+        _reply(
+            [
+                {
+                    "type": "decision",
+                    "content": "Never deploy builds to staging; it is forbidden.",
+                    "file": "pernix.lessons",
+                    "weight": "high",
+                    "source_msgs": [a],
+                }
+            ]
+        )
     ]
     await distill_session(sid, title="t", messages=db.get_messages(sid))
     e = _find(store, "Never deploy builds")
@@ -70,8 +79,17 @@ async def test_prohibition_citing_the_user_keeps_high(mock_llm_client, store):
 
     sid, u, a, _ = _session(db)
     mock_llm_client.responses = [
-        _reply([{"type": "decision", "content": "Never deploy builds to production without asking.",
-                 "file": "pernix.lessons", "weight": "high", "source_msgs": [u]}])
+        _reply(
+            [
+                {
+                    "type": "decision",
+                    "content": "Never deploy builds to production without asking.",
+                    "file": "pernix.lessons",
+                    "weight": "high",
+                    "source_msgs": [u],
+                }
+            ]
+        )
     ]
     await distill_session(sid, title="t", messages=db.get_messages(sid))
     e = _find(store, "Never deploy builds")
@@ -84,8 +102,17 @@ async def test_tool_verified_is_untouched(mock_llm_client, store):
 
     sid, u, a, t = _session(db, tool=True)
     mock_llm_client.responses = [
-        _reply([{"type": "finding", "content": "Do not skip the copy step: deploy wrote 14 files.",
-                 "file": "pernix.lessons", "weight": "high", "source_msgs": [t]}])
+        _reply(
+            [
+                {
+                    "type": "finding",
+                    "content": "Do not skip the copy step: deploy wrote 14 files.",
+                    "file": "pernix.lessons",
+                    "weight": "high",
+                    "source_msgs": [t],
+                }
+            ]
+        )
     ]
     await distill_session(sid, title="t", messages=db.get_messages(sid))
     e = _find(store, "copy step")
@@ -104,8 +131,17 @@ def test_cap_setting_off_keeps_weight(monkeypatch):
 async def _stored(mock_llm_client, store, db):
     sid, u, a, _ = _session(db)
     mock_llm_client.responses = [
-        _reply([{"type": "note", "content": "The staging folder cannot be written by this agent.",
-                 "file": "pernix.lessons", "weight": "high", "source_msgs": [a]}])
+        _reply(
+            [
+                {
+                    "type": "note",
+                    "content": "The staging folder cannot be written by this agent.",
+                    "file": "pernix.lessons",
+                    "weight": "high",
+                    "source_msgs": [a],
+                }
+            ]
+        )
     ]
     await distill_session(sid, title="t", messages=db.get_messages(sid))
     return sid, u, a
@@ -117,7 +153,7 @@ async def test_retry_verdict_marks_entry_disputed_and_low(mock_llm_client, store
     sid, u, a = await _stored(mock_llm_client, store, db)
     assert dispute_turn_entries(sid, u, a) == 1
     e = _find(store, "staging folder cannot")
-    assert e.content.startswith("DISPUTED (the turn this came from was graded \"retry\"): ")
+    assert e.content.startswith('DISPUTED (the turn this came from was graded "retry"): ')
     assert e.weight == "low" and "retry-graded" in e.tags
     # Idempotent.
     assert dispute_turn_entries(sid, u, a) == 0
@@ -125,8 +161,8 @@ async def test_retry_verdict_marks_entry_disputed_and_low(mock_llm_client, store
 
 async def _grade(monkeypatch, sid, u, a, verdict, cause):
     from core.reflect import ReflectResult
-    from sessions.state import AgentSession
     from sessions.hooks import _DeferredGrade, _run_deferred_reflect
+    from sessions.state import AgentSession
 
     async def _reflect(*args, **kw):
         return ReflectResult(verdict=verdict, reasoning="r", failure_cause=cause)
@@ -137,9 +173,7 @@ async def _grade(monkeypatch, sid, u, a, verdict, cause):
     monkeypatch.setattr("core.reflect.reflect_on_session", _reflect)
     monkeypatch.setattr("sessions.hooks._recall_lesson_evidence", _no_lessons)
     monkeypatch.setattr("sessions.hooks._deferred_verdict_notification", lambda *x, **k: None)
-    snap = _DeferredGrade(
-        session_id=sid, ticket=1, turn_id=1, turn_user_msg_id=u, attempt=1, turn_last_msg_id=a
-    )
+    snap = _DeferredGrade(session_id=sid, ticket=1, turn_id=1, turn_user_msg_id=u, attempt=1, turn_last_msg_id=a)
     await _run_deferred_reflect(AgentSession(session_id=sid), snap)
 
 
@@ -177,8 +211,17 @@ async def test_distill_after_a_retry_grade_stores_disputed(mock_llm_client, stor
     sid, u, a, _ = _session(db)
     db.add_message(sid, "reflect", json.dumps({"verdict": "retry", "failure_cause": "agent"}))
     mock_llm_client.responses = [
-        _reply([{"type": "note", "content": "Staging deploys are refused by the agent.",
-                 "file": "pernix.lessons", "weight": "high", "source_msgs": [a]}])
+        _reply(
+            [
+                {
+                    "type": "note",
+                    "content": "Staging deploys are refused by the agent.",
+                    "file": "pernix.lessons",
+                    "weight": "high",
+                    "source_msgs": [a],
+                }
+            ]
+        )
     ]
     await distill_session(sid, title="t", messages=db.get_messages(sid))
     e = _find(store, "Staging deploys are refused")
@@ -192,11 +235,24 @@ def test_graded_ranges_use_the_grade_own_turn_ids():
         {"id": 1, "role": "user"},
         {"id": 2, "role": "assistant"},
         {"id": 3, "role": "user"},  # next turn; the deferred grade lands inside it
-        {"id": 4, "role": "reflect", "content": json.dumps(
-            {"verdict": "retry", "failure_cause": "agent", "reflect_mode": "deferred",
-             "turn_user_msg_id": 1, "turn_last_msg_id": 2})},
-        {"id": 5, "role": "reflect", "content": json.dumps(
-            {"verdict": "retry", "failure_cause": "agent", "reflect_mode": "deferred"})},
+        {
+            "id": 4,
+            "role": "reflect",
+            "content": json.dumps(
+                {
+                    "verdict": "retry",
+                    "failure_cause": "agent",
+                    "reflect_mode": "deferred",
+                    "turn_user_msg_id": 1,
+                    "turn_last_msg_id": 2,
+                }
+            ),
+        },
+        {
+            "id": 5,
+            "role": "reflect",
+            "content": json.dumps({"verdict": "retry", "failure_cause": "agent", "reflect_mode": "deferred"}),
+        },
     ]
     assert _graded_ranges(msgs) == [(1, 2)]
 

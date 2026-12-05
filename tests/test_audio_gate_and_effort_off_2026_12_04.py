@@ -17,13 +17,17 @@ def _kinds(blocks):
 
 
 def test_vision_only_model_gets_the_image_not_the_wav(tmp_path, monkeypatch):
-    blocks, _ = _expand_user_message_with_attachments(_files(tmp_path, monkeypatch), 10_000_000, images=True, audio=False)
+    blocks, _ = _expand_user_message_with_attachments(
+        _files(tmp_path, monkeypatch), 10_000_000, images=True, audio=False
+    )
     assert _kinds(blocks) == ["data:image/png"]
     assert "[attached: voice.wav]" in blocks[0]["text"]  # stays a text marker
 
 
 def test_audio_only_model_gets_the_wav_not_the_image(tmp_path, monkeypatch):
-    blocks, _ = _expand_user_message_with_attachments(_files(tmp_path, monkeypatch), 10_000_000, images=False, audio=True)
+    blocks, _ = _expand_user_message_with_attachments(
+        _files(tmp_path, monkeypatch), 10_000_000, images=False, audio=True
+    )
     assert _kinds(blocks) == ["data:audio/wav"]
 
 

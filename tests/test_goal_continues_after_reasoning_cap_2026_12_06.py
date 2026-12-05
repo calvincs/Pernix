@@ -1,6 +1,7 @@
 """A turn that ended on two reasoning caps in a row must not silently halt an
 active goal: before the reasoning-cap retry existed the same turn ended as
 "complete" and the goal continued."""
+
 import inspect
 
 from sessions import manager

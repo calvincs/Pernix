@@ -31,7 +31,9 @@ def test_mid_turn_correction_is_not_the_reply():
 
 def test_worker_notification_is_not_the_reply():
     sid, root, last = _turn()
-    db.add_message(sid, "user", "[Worker abc123 finished] summary ready", metadata=json.dumps({"delivery_kind": "worker"}))
+    db.add_message(
+        sid, "user", "[Worker abc123 finished] summary ready", metadata=json.dumps({"delivery_kind": "worker"})
+    )
     db.add_message(sid, "user", "[Worker def456 finished] old-style row without metadata")
     assert _next_user_message(_snap(sid, root, last)) == ""
 

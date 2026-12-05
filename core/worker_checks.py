@@ -34,9 +34,7 @@ logger = logging.getLogger("pernix.worker_checks")
 # before it (within the same short window) is a write cue, not a read cue.
 # Field case afa58208c13a: the task put the path under an "Output file
 # requirements" heading as "- Path: /app/docs/x.md" — no verb in that clause.
-_EXT = (
-    r"(?:md|markdown|txt|json|jsonl|csv|tsv|yaml|yml|html|xml|py|sh|sql|log|toml|ini|png|svg|lean|tex|ipynb)"
-)
+_EXT = r"(?:md|markdown|txt|json|jsonl|csv|tsv|yaml|yml|html|xml|py|sh|sql|log|toml|ini|png|svg|lean|tex|ipynb)"
 _PATH_RE = re.compile(
     rf"(?<![\w/:.])(?P<path>(?:~|\.{{1,2}})?/?[\w.\-]+(?:/[\w.\-]+)*\.{_EXT})(?![\w/])", re.IGNORECASE
 )

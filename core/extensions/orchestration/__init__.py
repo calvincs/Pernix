@@ -1290,9 +1290,7 @@ def get_worker_result(worker_id: str, _context: dict | None = None) -> str:
     messages = db.get_messages(worker_id)
     for m in reversed(messages):
         if m["role"] == "assistant" and m.get("content"):
-            return _served(
-                trust.header() + _kind_warn(m["content"]) + _cap(m["content"]) + files_note + trust.footer()
-            )
+            return _served(trust.header() + _kind_warn(m["content"]) + _cap(m["content"]) + files_note + trust.footer())
 
     # Retention took the transcript, but not the work. Checked before the "no
     # output" line below, which is what the parent used to be told about a
@@ -1741,7 +1739,7 @@ def await_workers(
 
 
 def _unread_injection(parent) -> str:
-    """"user" or "worker" when the parent's current turn holds an injected
+    """ "user" or "worker" when the parent's current turn holds an injected
     row not yet read by a model call (user wins), else ""."""
     root = int(getattr(parent, "current_turn_user_msg_id", 0) or 0)
     if not root:

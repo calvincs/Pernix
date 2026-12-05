@@ -2982,7 +2982,11 @@ def turn_notice_count(session_id: str, root_msg_id: int) -> int:
             meta = json.loads(r["metadata"] or "{}")
         except (TypeError, ValueError):
             continue
-        if isinstance(meta, dict) and meta.get("ephemeral_turn") == int(root_msg_id) and not meta.get("ephemeral_rounds"):
+        if (
+            isinstance(meta, dict)
+            and meta.get("ephemeral_turn") == int(root_msg_id)
+            and not meta.get("ephemeral_rounds")
+        ):
             n += 1
     return n
 

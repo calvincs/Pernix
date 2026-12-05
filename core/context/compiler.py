@@ -1565,10 +1565,7 @@ def compile_context(
 
     def _echoes(m: dict) -> bool:
         return (
-            echo_reasoning
-            and in_echo_scope(m, _echo_floor)
-            and bool(model_name)
-            and reasoning_source(m) == model_name
+            echo_reasoning and in_echo_scope(m, _echo_floor) and bool(model_name) and reasoning_source(m) == model_name
         )
 
     _history_chars = sum(len(str(m.get("content") or "")) for m in history)

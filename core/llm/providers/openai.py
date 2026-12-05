@@ -320,7 +320,10 @@ class OpenAIProvider:
         self._effort_allowed[model] = allowed
         logger.info(
             "Model %s does not take reasoning_effort=%r; it takes %s, sending %r instead",
-            model, m.group(1), ", ".join(allowed), nearest_effort(m.group(1), allowed),
+            model,
+            m.group(1),
+            ", ".join(allowed),
+            nearest_effort(m.group(1), allowed),
         )
         return True
 
