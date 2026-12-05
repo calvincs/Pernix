@@ -194,3 +194,26 @@ async def test_a_failed_in_turn_fold_stays_sticky(monkeypatch):
     await ctl.recheck_refusal()
     assert ctl.cannot_help
     assert not ctl.proactive_due(9)
+
+
+async def test_too_few_rows_in_the_live_turn_lapses_too(monkeypatch):
+    """compact_with_llm marks in_turn before its "fewer than four foldable
+    rows" return; that refusal is NOTHING_TO_SUMMARIZE and must lapse."""
+    from db import models as db
+
+    ctl, sid, payload, calls = _controller(monkeypatch, db, "in_turn_fail")
+
+    async def _few_rows(session_id, messages, **kwargs):
+        calls.append(1)
+        outcome = kwargs["outcome"]
+        outcome.in_turn = True
+        outcome.reason = NOTHING_TO_SUMMARIZE
+        return False
+
+    monkeypatch.setattr("core.agent.compact_with_llm", _few_rows)
+    await ctl.run(payload, transition_reason="compact-proactive", tool_round=0)
+    assert ctl.cannot_help
+    _add_rows(db, sid, 8)
+    await ctl.recheck_refusal()
+    assert not ctl.cannot_help
+    assert ctl.proactive_due(1)

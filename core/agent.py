@@ -1629,9 +1629,11 @@ class _CompactionController:
         if not compacted and outcome.in_turn:
             # A failed fold of the live turn's own rounds is the old refusal
             # case: keep the turn on the compiler's trim, stop compacting.
+            # "Too few foldable rows" also reports in_turn, with the
+            # NOTHING_TO_SUMMARIZE reason; that one lapses like any refusal.
             self._refused = True
-            self._refused_sticky = True
-        elif self._refused:
+            self._refused_sticky = outcome.reason != NOTHING_TO_SUMMARIZE
+        if self._refused and not self._refused_sticky:
             try:
                 self._refused_at_rows = await asyncio.to_thread(db.count_messages, self._session_id)
             except Exception:
