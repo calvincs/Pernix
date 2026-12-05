@@ -20,7 +20,7 @@ from core.context.compaction import (
     apply_view_pruning,
     exclude_orphans,
     in_echo_scope,
-    kept_root_id_of,
+    kept_ids_of,
     reasoning_echo_floor,
     reasoning_source,
 )
@@ -1414,10 +1414,11 @@ def compile_context(
     # Find compaction boundary
     compaction_summary = None
     compacted_up_to = 0
-    # A turn root the marker passed over without summarizing it (a pasted
-    # document): shown verbatim on later turns until the next compaction
-    # folds it. Not pinned, so trim may still drop it under pressure.
-    kept_root_id: int | None = None
+    # Rows the marker passed over without summarizing them: a turn root (a
+    # pasted document) and the consumed corrections of its turn. Shown
+    # verbatim, on later turns too, until the next compaction folds them.
+    # Not pinned, so trim may still drop them under pressure.
+    kept_ids: set[int] = set()
     has_compaction = False
     for msg in reversed(raw_messages):
         if msg["role"] == "compaction":
@@ -1428,7 +1429,7 @@ def compile_context(
                 raw_meta = msg.get("metadata") or msg.get("tool_calls") or "{}"
                 meta = json.loads(raw_meta)
                 compacted_up_to = int(meta.get("compacted_up_to", 0))
-                kept_root_id = kept_root_id_of(meta)
+                kept_ids = set(kept_ids_of(meta))
             except (json.JSONDecodeError, TypeError, ValueError, AttributeError):
                 pass
             break
@@ -1503,7 +1504,7 @@ def compile_context(
             or _delivery_pending(m)
             # The live turn's ask survives compaction of its own rounds.
             or (turn_user_msg_id is not None and m["id"] == turn_user_msg_id and m["role"] == "user")
-            or (kept_root_id is not None and m["id"] == kept_root_id and m["role"] == "user")
+            or (m["id"] in kept_ids and m["role"] == "user")
         )
         and not (
             turn_user_msg_id is not None and m["role"] == "user" and m["id"] > turn_user_msg_id and not _is_injected(m)

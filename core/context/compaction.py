@@ -297,9 +297,9 @@ def _clamp_boundary_to_live_turn(convo: list[dict], boundary_idx: int, turn_user
     single long turn — 20 videos, 156 rounds, 2026-11-06 — otherwise held
     ~140k tokens for its whole life, each round 2.5x slower than at 58k,
     because nothing older than its root existed to fold. Two rows still stop
-    it: any user row after the root (a queued message, or an injected
-    correction — the compiler filters on id, so folding one would lose it),
-    and a tool row at the cut, which would leave a result without its call.
+    it: a user row after the root that is still pending or queued for a later
+    turn (the compiler filters on id, so folding one would lose it), and a
+    tool row at the cut, which would leave a result without its call.
 
     Without a known root (the manual /compact endpoint), never advance past
     the live turn's root.
@@ -311,6 +311,13 @@ def _clamp_boundary_to_live_turn(convo: list[dict], boundary_idx: int, turn_user
     user message as the root — `/api/chat/inject` puts one between two
     tool rounds — and folded the real ask and its earlier rounds into the
     summary, so the agent resumed with no verbatim request.
+
+    A consumed correction (2026-12-06) does not stop it either: it is kept
+    verbatim like the root and listed in the marker's kept_ids. Before, one
+    answered correction froze compaction for the rest of a long turn. When
+    the root itself was already folded (and is carried as kept), the start
+    of the slice is inside the live turn: the positional guess is not used,
+    because it took the correction for the root.
     """
     root_idx = -1
     if turn_user_msg_id is not None:
@@ -318,14 +325,19 @@ def _clamp_boundary_to_live_turn(convo: list[dict], boundary_idx: int, turn_user
             if m.get("id") == turn_user_msg_id and m.get("role") == "user":
                 root_idx = i
                 break
-    if root_idx >= 0:
+    # Root folded already: every row here is newer than it. An id that is
+    # simply unknown (newer than the slice) keeps the positional fallback.
+    root_folded = (
+        root_idx < 0 and turn_user_msg_id is not None and bool(convo) and turn_user_msg_id < (convo[0].get("id") or 0)
+    )
+    if root_idx >= 0 or root_folded:
         for i in range(root_idx + 1, min(boundary_idx, len(convo))):
-            if convo[i].get("role") == "user":
+            if convo[i].get("role") == "user" and not _is_consumed_correction(convo[i]):
                 boundary_idx = i
                 break
         while root_idx < boundary_idx < len(convo) and convo[boundary_idx].get("role") == "tool":
             boundary_idx -= 1
-        return boundary_idx
+        return max(boundary_idx, 0)
     root_idx = _active_turn_root_index(convo)
     return root_idx if 0 <= root_idx < boundary_idx else boundary_idx
 
@@ -394,6 +406,26 @@ class CompactionOutcome:
 _KEPT_VERBATIM = "_kept_verbatim"
 # A kept root is folded even as the only foldable row only above this size.
 _REFOLD_ALONE_MIN_TOKENS = 1_000
+# A row folded past the kept-corrections cap: summarized with its whole body.
+# It was the user's own words, kept verbatim until now; a clip would lose
+# part of an instruction the summary has to carry.
+_FULL_BODY = "_full_body"
+# Kept corrections of one turn, beyond the root, before the oldest are folded.
+_KEPT_CORRECTIONS_MAX_ROWS = 8
+_KEPT_CORRECTIONS_MAX_TOKENS = 4_000
+
+
+def _over_kept_cap(rows: list[dict]) -> list[dict]:
+    """The oldest of `rows` (kept corrections) that must be folded to fit the cap."""
+    estimator = get_estimator()
+    ordered = sorted(rows, key=lambda r: r.get("id") or 0)
+    sizes = [estimator.count_message(r) for r in ordered]
+    total = sum(sizes)
+    out: list[dict] = []
+    while ordered and (len(ordered) > _KEPT_CORRECTIONS_MAX_ROWS or total > _KEPT_CORRECTIONS_MAX_TOKENS):
+        out.append(ordered.pop(0))
+        total -= sizes.pop(0)
+    return out
 
 
 @dataclass
@@ -530,6 +562,8 @@ def _serialize_group(group: list[dict], clips: list[dict], body_limit: int = _BO
         else:
             if msg.get(_KEPT_VERBATIM):
                 lines.append(f"[{role} {tag}] (kept verbatim in the context, not summarized)")
+            elif msg.get(_FULL_BODY):
+                lines.append(f"[{role} {tag}] {body}")
             else:
                 lines.append(f"[{role} {tag}] {_clip(body, body_limit, mid, role, clips)}")
     return "\n".join(lines)
@@ -675,6 +709,44 @@ def in_echo_scope(row: dict, floor: int | None) -> bool:
         return False
 
 
+def kept_ids_of(meta: dict) -> list[int]:
+    """Every row a compaction marker passed over but kept verbatim.
+
+    The turn root and the consumed corrections of its turn (`kept_ids`).
+    A marker written before kept_ids existed holds only `kept_root_id`.
+    """
+    if not isinstance(meta, dict):
+        return []
+    coverage = meta.get("coverage")
+    if not isinstance(coverage, dict):
+        return []
+    out: list[int] = []
+    raw = coverage.get("kept_ids")
+    if isinstance(raw, list):
+        for value in raw:
+            try:
+                out.append(int(value))
+            except (TypeError, ValueError):
+                continue
+    root = kept_root_id_of(meta)
+    if root is not None and root not in out:
+        out.append(root)
+    return sorted(out)
+
+
+def _is_consumed_correction(row: dict) -> bool:
+    """A mid-turn correction the model has already answered a request with.
+
+    Folding one is safe once it is kept verbatim like the root: the compiler
+    shows kept rows by id. A pending row (not yet delivered) or a queued
+    request for a later turn is not this.
+    """
+    if row.get("role") != "user":
+        return False
+    meta = _row_meta(row)
+    return bool(meta.get("injected")) and meta.get("delivery_status") == "consumed"
+
+
 async def _record_usage(session_id: str, model: str, response) -> None:
     """Book one summarizer call to token_usage (source 'compaction').
 
@@ -753,7 +825,7 @@ async def compact_with_llm(
     # added since it, carry its summary forward for merging, and never rewind
     # the pointer (which would re-summarize already-folded history).
     prev_compacted_up_to = 0
-    prev_kept_root_id: int | None = None
+    prev_kept_ids: list[int] = []
     if existing_summary is None:
         for m in reversed(raw):
             if m["role"] == "compaction":
@@ -762,7 +834,7 @@ async def compact_with_llm(
                     raw_meta = m.get("metadata") or m.get("tool_calls") or "{}"
                     meta = json.loads(raw_meta)
                     prev_compacted_up_to = int(meta.get("compacted_up_to", 0))
-                    prev_kept_root_id = kept_root_id_of(meta)
+                    prev_kept_ids = kept_ids_of(meta)
                 except (json.JSONDecodeError, TypeError, ValueError, AttributeError):
                     prev_compacted_up_to = 0
                 break
@@ -770,19 +842,30 @@ async def compact_with_llm(
     # Conversational messages not yet folded into a summary, oldest -> newest.
     convo = [m for m in raw if m["role"] not in _MARKER_ROLES and m["id"] > prev_compacted_up_to]
 
-    # A turn root the previous marker passed over but kept verbatim. Same turn:
-    # it stays kept (the new marker carries it). A later turn: summarize it
-    # now, or it would vanish when this marker replaces the old one.
-    carry_kept_root_id: int | None = None
-    refold_id: int | None = None
-    if prev_kept_root_id is not None and prev_kept_root_id <= prev_compacted_up_to:
-        if turn_user_msg_id is not None and prev_kept_root_id == turn_user_msg_id:
-            carry_kept_root_id = prev_kept_root_id
-        else:
-            kept_row = next((m for m in raw if m["id"] == prev_kept_root_id and m["role"] == "user"), None)
-            if kept_row is not None:
-                convo.insert(0, kept_row)
-                refold_id = prev_kept_root_id
+    # Rows the previous marker passed over but kept verbatim: the turn root
+    # and the consumed corrections of its turn. Same turn: they stay kept
+    # (the new marker carries them). A later turn: summarize them now, all
+    # of them, or they would vanish when this marker replaces the old one.
+    carried: list[dict] = []
+    refold_rows: list[dict] = []
+    by_id = {m["id"]: m for m in raw if m["role"] == "user"}
+    for kid in prev_kept_ids:
+        row = by_id.get(kid)
+        if row is None or kid > prev_compacted_up_to:
+            continue
+        same_turn = turn_user_msg_id is not None and (
+            kid == turn_user_msg_id or _row_meta(row).get("parent_user_msg_id") == turn_user_msg_id
+        )
+        (carried if same_turn else refold_rows).append(row)
+    # Too many kept corrections cost the window what folding was meant to
+    # save: past the cap the oldest are folded, in full (see below).
+    for row in _over_kept_cap([r for r in carried if r["id"] != turn_user_msg_id]):
+        carried.remove(row)
+        refold_rows.append({**row, _FULL_BODY: True})
+    refold_rows.sort(key=lambda r: r["id"])
+    convo[:0] = refold_rows
+    n_refold = len(refold_rows)
+    refold_ids = {r["id"] for r in refold_rows}
 
     # Find compaction boundary: keep recent messages totaling keep_tokens
     keep_tokens = _resolve_keep_tokens(session_id, history_budget)
@@ -813,11 +896,12 @@ async def compact_with_llm(
         total += tokens
 
     # Hard floor: whatever the token arithmetic says, the live turn stays.
-    if refold_id is not None and turn_user_msg_id is None and boundary_idx >= 1:
-        # The refolded row sits at convo[0] and is an old turn's root, not the
-        # live one; the positional guess must not see it, or a manual compact
-        # clamps to 0 and never folds anything again.
-        clamped = 1 + _clamp_boundary_to_live_turn(convo[1:], boundary_idx - 1, None)
+    if n_refold and boundary_idx >= n_refold:
+        # The refolded rows sit at the front and belong to an older turn (or
+        # are past the kept cap); the clamp must not see them, or a manual
+        # compact clamps to 0 and never folds anything again, and the agent
+        # loop takes a refolded correction for a stop.
+        clamped = n_refold + _clamp_boundary_to_live_turn(convo[n_refold:], boundary_idx - n_refold, turn_user_msg_id)
     else:
         clamped = _clamp_boundary_to_live_turn(convo, boundary_idx, turn_user_msg_id)
     if clamped != boundary_idx:
@@ -836,24 +920,44 @@ async def compact_with_llm(
     # good on the next turn. As the last row of the slice it simply stays in
     # the window; with rows after it, a one-line stand-in takes its place and
     # the marker records it as kept, so the compiler keeps showing it.
+    #
+    # Consumed corrections of the live turn are kept the same way (kept_ids).
     root_pos = None
     if turn_user_msg_id is not None:
-        root_pos = next(
-            (i for i, m in enumerate(to_summarize) if m.get("id") == turn_user_msg_id and m.get("role") == "user"),
-            None,
-        )
-        if root_pos is not None and root_pos == len(to_summarize) - 1:
+
+        def _keep(i: int, m: dict) -> bool:
+            if i < n_refold or m.get("role") != "user":
+                return False
+            return m.get("id") == turn_user_msg_id or _is_consumed_correction(m)
+
+        # A kept row at the end of the slice simply stays in the window.
+        while to_summarize and len(to_summarize) > n_refold and _keep(len(to_summarize) - 1, to_summarize[-1]):
             to_summarize.pop()
-            root_pos = None
-        if root_pos is not None:
-            to_summarize[root_pos] = {**to_summarize[root_pos], _KEPT_VERBATIM: True}
-        outcome.in_turn = root_pos is not None
+        new_kept = [i for i, m in enumerate(to_summarize) if _keep(i, m)]
+        root_pos = next((i for i in new_kept if to_summarize[i].get("id") == turn_user_msg_id), None)
+        corrections = [to_summarize[i] for i in new_kept if i != root_pos]
+        over = _over_kept_cap([r for r in carried if r["id"] != turn_user_msg_id] + corrections)
+        over_ids = {id(r) for r in over}
+        for i in new_kept:
+            if id(to_summarize[i]) in over_ids:
+                to_summarize[i] = {**to_summarize[i], _FULL_BODY: True}
+            else:
+                to_summarize[i] = {**to_summarize[i], _KEPT_VERBATIM: True}
+        # Carried corrections past the cap (the oldest go first) are folded
+        # now, in full, ahead of the slice like any refolded row.
+        spill = sorted((r for r in over if any(r is c for c in carried)), key=lambda r: r["id"])
+        for row in spill:
+            carried = [c for c in carried if c is not row]
+            refold_ids.add(row["id"])
+        to_summarize[:0] = [{**r, _FULL_BODY: True} for r in spill]
+        root_carried = not any(m.get("id") == turn_user_msg_id for m in convo)
+        outcome.in_turn = root_pos is not None or (root_carried and bool(to_summarize))
     foldable = [m for m in to_summarize if not m.get(_KEPT_VERBATIM)]
     # An earlier turn's kept root may be folded on its own when it is large:
     # it can be most of the window, and leaving it for "enough rows" kept it
     # there for turns. A small one is not worth a summarizer call by itself.
-    refolding = refold_id is not None and any(
-        m.get("id") == refold_id and estimator.count_message(m) > _REFOLD_ALONE_MIN_TOKENS for m in foldable
+    refolding = bool(refold_ids) and any(
+        m.get("id") in refold_ids and estimator.count_message(m) > _REFOLD_ALONE_MIN_TOKENS for m in foldable
     )
     if len(foldable) < 4 and not refolding:
         # Not a failure: there is nothing older than the live turn that this
@@ -961,7 +1065,7 @@ async def compact_with_llm(
             break
         last_summarized_id = mid
         original_count += 1
-    refolded = refold_id is not None and refold_id in covered_set and original_count > 0
+    refolded = bool(refold_ids & covered_set) and original_count > 0
     if last_summarized_id <= prev_compacted_up_to and not refolded:
         logger.warning("Compaction covered nothing new (boundary would not advance), rejected")
         outcome.reason = COMPACTION_FAILED
@@ -970,9 +1074,11 @@ async def compact_with_llm(
     last_summarized_id = max(last_summarized_id, prev_compacted_up_to)
 
     covered_prefix = [m["id"] for m in to_summarize[:original_count]]
-    kept_root_id = carry_kept_root_id
-    if root_pos is not None and turn_user_msg_id in covered_prefix:
-        kept_root_id = turn_user_msg_id
+    kept_ids = sorted(
+        {r["id"] for r in carried}
+        | {m["id"] for m in to_summarize[:original_count] if m.get(_KEPT_VERBATIM) and m.get("id") is not None}
+    )
+    kept_root_id = turn_user_msg_id if turn_user_msg_id in kept_ids else None
     kept_clips = [c for c in clips if c.get("msg_id") in covered_set]
     groups_left = len(all_groups) - len(_group_messages(to_summarize[:original_count]))
     summary += _coverage_footer(covered_prefix, kept_clips, chunks_used, groups_left)
@@ -997,6 +1103,7 @@ async def compact_with_llm(
             "clipped": kept_clips[:_META_CLIPS],
             "clipped_total": len(kept_clips),
             **({"kept_root_id": kept_root_id} if kept_root_id is not None else {}),
+            **({"kept_ids": kept_ids} if kept_ids else {}),
         },
     )
 
