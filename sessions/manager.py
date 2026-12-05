@@ -3651,6 +3651,7 @@ class SessionManager:
         # what the reaper reads to decide a parked session is stuck. A
         # cancelled turn wants neither.
         parent._watched_worker_ids.clear()
+        parent._finished_watch_ids.clear()
         self._persist_watched(parent)
         parent.emit_event({"type": "turn.complete"})
         try:
@@ -3729,6 +3730,7 @@ class SessionManager:
                         parent.session_id[:12],
                     )
                     parent._watched_worker_ids.clear()
+                    parent._finished_watch_ids.clear()
                     self._persist_watched(parent)
                     parent.emit_event(
                         {
@@ -3880,6 +3882,7 @@ class SessionManager:
                 session.pending_messages.clear()
                 session.pending_messages.extend(_keep)
                 session._watched_worker_ids.clear()
+                session._finished_watch_ids.clear()
                 self._persist_watched(session)
                 logger.info(
                     "Session %s: queued worker resume dropped — results already collected this turn",
