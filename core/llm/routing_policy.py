@@ -204,8 +204,10 @@ def _named(d: dict | None) -> str:
 def _refuse(model: str, why: str, cheapest: dict | None) -> tuple[bool, str]:
     return (
         False,
-        f"Paid model {model} not accepted: {why}.\n{POLICY} Cheapest capable: {_named(cheapest)}. "
-        "Leave model empty to use the local model.",
+        "Next step: call spawn_worker again with the same task and NO model argument; it runs on the "
+        f"local model for free. Do not retry {model}.\n"
+        f"Why: paid model {model} not accepted: {why}.\n{POLICY} Cheapest capable if one is later "
+        f"justified: {_named(cheapest)}.",
     )
 
 
