@@ -362,3 +362,17 @@ async def test_a_message_already_read_does_not_end_the_wait(mgr):
     finally:
         await busy.close()
 
+
+async def test_a_user_message_is_not_folded_into_a_queued_worker_notification(mgr):
+    parent_id = mgr.create_session(title="P")
+    parent = mgr.get(parent_id)
+    wid = _worker(mgr, parent_id)
+    _set_state(parent, sv2.S.AWAITING_WORKERS)
+    await _notify(wid, "half way")
+    note_id = parent.pending_messages[0].msg_id
+
+    admission = await mgr.prompt(parent_id, "and also this")
+
+    assert admission.outcome == "queued", admission
+    assert "and also this" not in db.get_message(note_id)["content"]
+    assert len(parent.pending_messages) == 2

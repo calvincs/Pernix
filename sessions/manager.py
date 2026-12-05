@@ -2126,8 +2126,12 @@ class SessionManager:
                         idempotency_key=idempotency_key,
                         metadata=json.dumps({"delivery_kind": origin, "delivery_status": "pending"}),
                     )
-                    session.last_user_msg_id = msg_id
-                    session.last_user_msg_at = now
+                    # Only a person's row may become the rapid-fire fold
+                    # target: a user message folded into a worker's
+                    # notification would read as the worker's words.
+                    if origin == "user":
+                        session.last_user_msg_id = msg_id
+                        session.last_user_msg_at = now
                 session.pending_messages.append(PendingMessage(message, system_prompt, True, now, msg_id))
                 # The options and the outcome handle ride with the row, not
                 # with the session: they come back out when _process_pending
@@ -2247,8 +2251,9 @@ class SessionManager:
                         idempotency_key=idempotency_key,
                         metadata=json.dumps({"delivery_kind": origin, "delivery_status": "pending"}),
                     )
-                    session.last_user_msg_id = _new_id
-                    session.last_user_msg_at = _time.monotonic()
+                    if origin == "user":
+                        session.last_user_msg_id = _new_id
+                        session.last_user_msg_at = _time.monotonic()
                     session.pending_messages.append(
                         PendingMessage(message, system_prompt, True, _time.monotonic(), _new_id)
                     )
@@ -2272,8 +2277,9 @@ class SessionManager:
                     idempotency_key=idempotency_key,
                     metadata=json.dumps({"delivery_kind": origin, "delivery_status": "pending"}),
                 )
-                session.last_user_msg_id = _new_id
-                session.last_user_msg_at = _time.monotonic()
+                if origin == "user":
+                    session.last_user_msg_id = _new_id
+                    session.last_user_msg_at = _time.monotonic()
                 session.current_turn_user_msg_id = _new_id
                 _started_id = _new_id
             # Last gate, after the persistence hop and still under the lock:
