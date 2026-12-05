@@ -388,6 +388,7 @@ _END_PHRASES = {
     "cancelled": "was CANCELLED (stopped by the user or by its parent) — it did not fail",
     "round_ceiling": "hit its round limit",
     "budget_exhausted": "ran out of its time or token budget",
+    "reasoning_cap": "spent its whole output budget on reasoning, twice, and wrote no answer",
     "stuck_loop": "was stopped as stuck in a loop",
     "compaction_failed": "ended when its context could not be compacted",
     "scout_error": "ended on a planning error",
@@ -903,7 +904,7 @@ class TrustState:
     # the legacy LLM grade's reflect_mode ("sync"/"deferred") otherwise.
     source: str = ""
 
-    _CAPS = ("round_ceiling", "stuck_loop", "budget_exhausted")
+    _CAPS = ("round_ceiling", "stuck_loop", "budget_exhausted", "reasoning_cap")
 
     def interruption_note(self) -> str:
         """How the turn ended, when it did not end by finishing. Emitted

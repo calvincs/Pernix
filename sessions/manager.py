@@ -331,6 +331,10 @@ TERMINATION_TO_V2: dict[str, tuple[str, sv2.TerminationReason]] = {
     # the state log so post-mortem queries can distinguish "agent ran
     # out of LLM time mid-turn" from a genuine "complete" outcome.
     "budget_exhausted": ("loop-complete", sv2.TerminationReason.BUDGET_EXHAUSTED),
+    # The model spent its whole output budget on reasoning twice and wrote no
+    # answer. The v2 enum has no value of its own for it; the nearest durable
+    # class is a spent budget, and the in-memory reason keeps the exact name.
+    "reasoning_cap": ("loop-complete", sv2.TerminationReason.BUDGET_EXHAUSTED),
 }
 
 
@@ -3531,7 +3535,7 @@ class SessionManager:
             elif verdict == "stale":
                 lines.append(f"  - {wid}{suffix}: UNVERIFIED (its last grade was of an earlier run)")
                 problem_workers.append(wid)
-            elif tr in ("round_ceiling", "stuck_loop", "budget_exhausted", "compaction_failed"):
+            elif tr in ("round_ceiling", "stuck_loop", "budget_exhausted", "compaction_failed", "reasoning_cap"):
                 lines.append(f"  - {wid}{suffix}: INCOMPLETE ({tr} — a hard cap, not completion)")
                 problem_workers.append(wid)
             elif verdict == "pass" and verification and verification != "verified":
