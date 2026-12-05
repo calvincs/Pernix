@@ -613,6 +613,7 @@ class Settings:
     session_delete_archived_days: int = 0
     # Token-usage rows (the cost ledger) older than this are pruned. Rows
     # outlive their session on purpose, so deleting a chat keeps its spend.
+    # 0 or less keeps the ledger forever.
     token_usage_retention_days: int = 400
     # The agent's scratch folder, <workspace>/tmp (its TMPDIR), lives in the
     # bind-mounted data dir and survives rebuilds, so snooze deletes its
