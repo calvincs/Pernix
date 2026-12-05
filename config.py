@@ -246,8 +246,9 @@ class Settings:
     # Shed old thinking in steps of this fraction of the budget, so the cut
     # point stays put for many rounds and the prompt cache survives.
     thinking_shed_step: float = 0.35
-    # Prune old tool-result views in steps of this fraction of the budget,
-    # so the cut point holds for many rounds and the prompt cache survives.
+    # Prune old tool-result views in steps of this fraction of the
+    # view-prune pressure line, so the cut point holds for many rounds and
+    # the prompt cache survives. 0 = the old rule (no stepping).
     view_prune_step: float = 0.35
     # A reply that is all thinking and hits the output cap gets one retry at
     # low reasoning effort before the turn ends.

@@ -304,10 +304,10 @@ _SETTING_BOUNDS = {
     "paid_spend_alert_usd": (0, 1_000_000),  # 0 = alert off
     "rlm_worker_timeout_seconds": (0, 86_400),
     "call_model_max_tokens": (1, 200_000),
-    "thinking_shed_step": (0.05, 0.9),
+    "thinking_shed_step": (0, 0.9),  # 0 = off (the old rule)
     "steer_interrupt_stream_after_s": (0, 600),  # 0 = off
     "model_price_refresh_hours": (0, 8760),
-    "view_prune_step": (0.05, 0.9),
+    "view_prune_step": (0, 0.9),  # 0 = off (the old rule)
 }
 
 # Bounded settings refused outright with a 400 that names the range, before
@@ -341,9 +341,15 @@ def _validate_strict_bounds(body: dict) -> None:
             raise HTTPException(400, detail=f"{key} must be a number from {lo} to {hi}") from None
         if not math.isfinite(val) or val < lo or val > hi:
             raise HTTPException(400, detail=f"{key} must be from {lo} to {hi}; got {raw}")
-        if isinstance(getattr(settings, key, None), int) and not isinstance(getattr(settings, key), bool):
+        current = getattr(settings, key, None)
+        if isinstance(current, int) and not isinstance(current, bool):
             if val != int(val):
                 raise HTTPException(400, detail=f"{key} must be a whole number from {lo} to {hi}; got {raw}")
+            # "8192.0" or 8192.0 is the whole number 8192: save it as such
+            # rather than letting int("8192.0") drop it later.
+            body[key] = int(val)
+        else:
+            body[key] = val
 
 
 _RESTART_FIELDS = {"network_enabled", "ssl_mode", "ssl_cert_path", "ssl_key_path", "cors_origins"}

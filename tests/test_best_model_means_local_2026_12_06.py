@@ -68,11 +68,12 @@ def test_headline_names_the_configured_local_model(catalog):
     assert pricing.default_choice_line(_models()) == HEADLINE
 
 
-def test_headline_falls_back_to_a_local_model_when_the_default_is_paid(catalog, monkeypatch):
+def test_paid_default_names_a_free_local_choice_not_a_best_one(catalog, monkeypatch):
     monkeypatch.setattr("config.settings.llm_model", PAID)
     line = pricing.default_choice_line(_models())
-    assert line.startswith("Default and best choice for this machine: ")
-    assert PAID not in line.split(". Paid")[0]
+    # Widest window wins between the two local models.
+    assert line.startswith("Free local choice: local-model. Paid models: only when")
+    assert "best" not in line
 
 
 def test_no_headline_without_a_local_model(catalog):

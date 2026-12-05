@@ -72,13 +72,12 @@ def _per_million(value) -> float | None:
 def _clean_price(v: float) -> float:
     """Drop float noise from a per-1M price (0.09999999999999999 -> 0.1).
 
-    Four decimals, or four significant digits for a price smaller than that,
-    so a tiny real price never rounds to free.
+    Four decimals, or four significant digits below 0.001, so a tiny real
+    price keeps its precision and never rounds to free.
     """
-    r = round(v, 4)
-    if r == 0 and v > 0:
+    if 0 < v < 0.001:
         return float(f"{v:.4g}")
-    return r
+    return round(v, 4)
 
 
 def prices_from_catalog(models) -> dict[str, dict]:
@@ -466,16 +465,19 @@ def default_choice_line(models, preferred: str = "") -> str:
 
     "Use the best model you have" means the local one: a live turn read that
     as a request for the priciest model it could list. Names the configured
-    model when it is local, else the first local model; "" when none is.
+    model when it is local, else the widest-window local model as a free
+    choice (never "best"); "" when no model is local.
     """
     preferred = preferred or getattr(settings, "llm_model", "") or ""
     local = [d for d in (describe(m) for m in models or []) if not d["paid"]]
     if not local:
         return ""
-    pick = next((d["id"] for d in local if d["id"] == preferred), None)
-    if pick is None:
-        pick = sorted(local, key=_sort_key)[0]["id"]
-    return f"Default and best choice for this machine: {pick} (free). {PAID_RULE}"
+    if any(d["id"] == preferred for d in local):
+        return f"Default and best choice for this machine: {preferred} (free). {PAID_RULE}"
+    # The configured model is paid or unlisted: name a free option without
+    # calling an arbitrary local model "best". Widest window first.
+    pick = sorted(local, key=lambda d: (-d["ctx"], d["id"]))[0]["id"]
+    return f"Free local choice: {pick}. {PAID_RULE}"
 
 
 def cheapest_capable(needs=(), min_ctx: int = 0, min_tier: int = 0, models=None):

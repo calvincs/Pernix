@@ -15,10 +15,10 @@ KEYS = {
     "paid_spend_alert_usd": (-0.01, 0, 25.5),
     "rlm_worker_timeout_seconds": (86_401, 0, 1800),
     "call_model_max_tokens": (0, 1, 200_000),
-    "thinking_shed_step": (0.95, 0.05, 0.9),
+    "thinking_shed_step": (0.95, 0, 0.9),
     "steer_interrupt_stream_after_s": (601, 0, 600),
     "model_price_refresh_hours": (8761, 0, 8760),
-    "view_prune_step": (0.01, 0.05, 0.5),
+    "view_prune_step": (-0.01, 0, 0.9),
 }
 
 
@@ -90,7 +90,7 @@ async def test_schema_publishes_the_new_ranges():
         schema = (await client.get("/api/settings/schema")).json()
     fields = schema.get("fields", schema)
     entry = fields["view_prune_step"]
-    assert entry["min"] == 0.05 and entry["max"] == 0.9
+    assert entry["min"] == 0 and entry["max"] == 0.9
 
 
 def _json(obj):
@@ -107,6 +107,8 @@ def _json(obj):
         ("0.000003", 3.0),
         ("0.00000375", 3.75),
         ("0.0000000000123456", 0.00001235),
+        ("0.0000000001234567", 0.0001235),
+        ("0.00000000123456", 0.0012),
     ],
 )
 def test_catalog_prices_are_clean(per_token, expected):
@@ -123,3 +125,12 @@ def test_clean_prices_keep_the_cost_math():
     assert pricing._clean_price(0.09999999999999999) == 0.1
     assert pricing._clean_price(0.0) == 0.0
     assert pricing._clean_price(15.0) == 15.0
+
+
+@pytest.mark.parametrize("raw", ["8192.0", 8192.0, "8192"])
+async def test_whole_number_strings_are_saved_as_ints(raw):
+    async with _client() as client:
+        resp = await client.post("/api/settings", json={"call_model_max_tokens": raw})
+    assert resp.status_code == 200
+    assert "call_model_max_tokens" in resp.json()["updated"]
+    assert settings.call_model_max_tokens == 8192 and isinstance(settings.call_model_max_tokens, int)
