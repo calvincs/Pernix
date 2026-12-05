@@ -299,7 +299,51 @@ _SETTING_BOUNDS = {
     "mcp_max_tools_per_server": (1, 200),
     "mcp_max_description_chars": (200, 8000),
     "mcp_refresh_interval_s": (0, 86_400),  # 0 = manual reload only
+    # Cost and context knobs. These are refused with a 400 (see
+    # _STRICT_BOUNDED) rather than dropped, so a bad value says why.
+    "paid_spend_alert_usd": (0, 1_000_000),  # 0 = alert off
+    "rlm_worker_timeout_seconds": (0, 86_400),
+    "call_model_max_tokens": (1, 200_000),
+    "thinking_shed_step": (0.05, 0.9),
+    "steer_interrupt_stream_after_s": (0, 600),  # 0 = off
+    "model_price_refresh_hours": (0, 8760),
+    "view_prune_step": (0.05, 0.9),
 }
+
+# Bounded settings refused outright with a 400 that names the range, before
+# anything in the request is applied. The older keys above keep the quiet
+# drop the Settings page already reports as "rejected and reverted".
+_STRICT_BOUNDED = (
+    "paid_spend_alert_usd",
+    "rlm_worker_timeout_seconds",
+    "call_model_max_tokens",
+    "thinking_shed_step",
+    "steer_interrupt_stream_after_s",
+    "model_price_refresh_hours",
+    "view_prune_step",
+)
+
+
+def _validate_strict_bounds(body: dict) -> None:
+    """400 on an out-of-range or non-numeric value for a _STRICT_BOUNDED key."""
+    import math
+
+    for key in _STRICT_BOUNDED:
+        if key not in body:
+            continue
+        lo, hi = _SETTING_BOUNDS[key]
+        raw = body[key]
+        try:
+            if isinstance(raw, bool):
+                raise ValueError
+            val = float(raw)
+        except (TypeError, ValueError):
+            raise HTTPException(400, detail=f"{key} must be a number from {lo} to {hi}") from None
+        if not math.isfinite(val) or val < lo or val > hi:
+            raise HTTPException(400, detail=f"{key} must be from {lo} to {hi}; got {raw}")
+        if isinstance(getattr(settings, key, None), int) and not isinstance(getattr(settings, key), bool):
+            if val != int(val):
+                raise HTTPException(400, detail=f"{key} must be a whole number from {lo} to {hi}; got {raw}")
 
 
 _RESTART_FIELDS = {"network_enabled", "ssl_mode", "ssl_cert_path", "ssl_key_path", "cors_origins"}
@@ -469,6 +513,7 @@ async def update_settings(body: dict):
     # Rejected outright (not skipped) before anything is applied, so a bad
     # override never half-saves the rest of the request.
     _validate_notify_settings(body)
+    _validate_strict_bounds(body)
     updated = []
     for key, value in body.items():
         if key not in valid_fields:

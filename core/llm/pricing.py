@@ -66,7 +66,19 @@ def _per_million(value) -> float | None:
         return None
     if v != v or v < 0:  # NaN, or OpenRouter's -1 for "not fixed"
         return None
-    return v * 1_000_000.0
+    return _clean_price(v * 1_000_000.0)
+
+
+def _clean_price(v: float) -> float:
+    """Drop float noise from a per-1M price (0.09999999999999999 -> 0.1).
+
+    Four decimals, or four significant digits for a price smaller than that,
+    so a tiny real price never rounds to free.
+    """
+    r = round(v, 4)
+    if r == 0 and v > 0:
+        return float(f"{v:.4g}")
+    return r
 
 
 def prices_from_catalog(models) -> dict[str, dict]:
