@@ -236,6 +236,58 @@ def _note_egress(session_id: str, model: str, provider: str, *, failover: bool =
         logger.debug("egress notice skipped: %s", type(e).__name__)
 
 
+def _record_interrupted_usage(
+    *,
+    client,
+    session_id: str,
+    model: str,
+    messages: list[dict],
+    tools,
+    content: str,
+    reasoning: str,
+    tool_calls: list[dict],
+    goal_id: int | None,
+    requested_model: str,
+    tried_fallback: bool,
+) -> None:
+    """Write one estimated usage row for a call stopped mid-stream.
+
+    Synchronous on purpose: it runs inside the CancelledError handler, where
+    an await could be cancelled again. Never raises; the cancel must go on.
+    """
+    try:
+        import json
+
+        from core.context.tokens import get_estimator, model_factor
+
+        est = get_estimator()
+        factor = model_factor(model)
+        prompt_tokens = est.count_messages(messages)
+        if tools:
+            prompt_tokens += est.count(json.dumps(tools, default=str))
+        completion_tokens = est.count(content) + est.count(reasoning)
+        if tool_calls:
+            completion_tokens += est.count(json.dumps(tool_calls, default=str))
+        prompt_tokens = int(prompt_tokens * factor)
+        completion_tokens = int(completion_tokens * factor)
+        db.add_token_usage(
+            session_id=session_id,
+            model=model,
+            prompt_tokens=prompt_tokens,
+            completion_tokens=completion_tokens,
+            total_tokens=prompt_tokens + completion_tokens,
+            cost_estimate=estimate_cost(model, prompt_tokens, completion_tokens),
+            source="provider",
+            provider=serving_provider(client, model),
+            goal_id=goal_id,
+            requested_model=requested_model,
+            routing_reason="automatic_failover" if tried_fallback else "selected",
+            failure_reason="interrupted",
+        )
+    except Exception as e:
+        logger.debug("interrupted usage row skipped: %s", type(e).__name__)
+
+
 async def stream_with_failover(
     *,
     client,
@@ -304,6 +356,9 @@ async def stream_with_failover(
         finish_reason: str | None = None
         attempt_failure_reason = "provider_stream_error"
         started_at = time.monotonic()
+        # Set once this attempt's provider usage row is on its way, so a
+        # cancel that lands afterwards does not write a second one.
+        usage_row_written = False
 
         # Incognito: say where this attempt's model runs when it is not this
         # machine. A notice only; the model is never changed for it.
@@ -350,6 +405,7 @@ async def stream_with_failover(
                     # to swap the model a level lower without telling anyone,
                     # and these rows then billed a local answer to the remote
                     # primary's price list.
+                    usage_row_written = True
                     await asyncio.to_thread(
                         db.add_token_usage,
                         session_id=session_id,
@@ -389,6 +445,26 @@ async def stream_with_failover(
                     # max_tokens truncation and continue in-turn instead of
                     # paying for a full reflect-retry.
                     finish_reason = event.finish_reason
+
+        except asyncio.CancelledError:
+            # A stopped call (user interrupt, turn cancel) never sees the
+            # usage frame, which only comes at stream end. Without this the
+            # tokens it already spent, paid ones included, go unrecorded.
+            if not usage_row_written and (content or reasoning or tool_calls):
+                _record_interrupted_usage(
+                    client=client,
+                    session_id=session_id,
+                    model=current_model,
+                    messages=current_messages,
+                    tools=tools,
+                    content=content,
+                    reasoning=reasoning,
+                    tool_calls=tool_calls,
+                    goal_id=goal_id,
+                    requested_model=requested_model,
+                    tried_fallback=tried_fallback,
+                )
+            raise
 
         except FailoverError as fe:
             attempt_failure_reason = fe.reason.value
