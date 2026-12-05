@@ -1219,6 +1219,61 @@ def _count_text_cached(text: str, estimator) -> int:
     return cached
 
 
+# Fraction of the pressure line that view pruning sheds per step. Under
+# pressure the old rule stubbed every large tool result outside the newest
+# `view_prune_keep_recent` rows, so the cut slid one row each round and the
+# prompt changed from there: a prefix-cache miss nearly every round. Now the
+# amount shed is a whole number of steps, so the stubs stay put until the
+# history grows by another step. <= 0 restores the old rule.
+VIEW_PRUNE_STEP = 0.35
+
+
+def _stepwise_view_prune(history: list[dict], history_chars: int, pressure_chars: float) -> list[dict]:
+    """Stub old tool results in whole steps so the cut holds across rounds.
+
+    A pure function of the rows and the sizes: the same history gives the
+    same stubs on every compile. Shed target is the overflow above the
+    pressure line rounded up to the next whole step of `step x pressure`, so
+    the history lands between `pressure x (1 - step)` and the line. Stubs go
+    oldest first until the target is met. The protected window at the tail
+    (`view_prune_keep_recent` rows) moves in blocks rather than one row at a
+    time, and tool results after the last assistant row (the live round)
+    are never stubbed. User rows are never stubbed at all.
+    """
+    try:
+        step_frac = float(getattr(settings, "view_prune_step", VIEW_PRUNE_STEP))
+    except (TypeError, ValueError):
+        step_frac = VIEW_PRUNE_STEP
+    if step_frac <= 0:
+        return apply_view_pruning(history)
+    step_frac = min(step_frac, 0.9)
+    keep_recent = max(0, int(getattr(settings, "view_prune_keep_recent", 30)))
+    min_chars = int(getattr(settings, "view_prune_min_chars", 2000))
+
+    block = max(1, int(keep_recent * step_frac))
+    boundary = max(0, ((len(history) - keep_recent) // block) * block)
+    last_assistant = max((i for i, m in enumerate(history) if m.get("role") == "assistant"), default=-1)
+    boundary = min(boundary, last_assistant + 1) if last_assistant >= 0 else 0
+    if boundary <= 0:
+        return list(history)
+
+    step_chars = max(1.0, step_frac * pressure_chars)
+    over = max(0.0, history_chars - pressure_chars)
+    target = (int(over // step_chars) + 1) * step_chars
+
+    stubbed = apply_view_pruning(history[:boundary], keep_recent=0, min_chars=min_chars)
+    result = list(history)
+    removed = 0
+    for i, cand in enumerate(stubbed):
+        if removed >= target:
+            break
+        if not cand.get("_view_pruned"):
+            continue
+        removed += len(history[i].get("content") or "") - len(cand.get("content") or "")
+        result[i] = cand
+    return result
+
+
 @dataclass
 class ContextPayload:
     """Fully assembled context ready for an LLM call."""
@@ -1572,7 +1627,7 @@ def compile_context(
     _history_chars += sum(len(str(m.get("reasoning") or "")) for m in history if _echoes(m))
     _pressure_chars = _budget_tokens * 4 * float(getattr(settings, "view_prune_pressure", 0.5))
     if _history_chars > _pressure_chars:
-        history = apply_view_pruning(history)
+        history = _stepwise_view_prune(history, _history_chars, _pressure_chars)
         _pruned_n = sum(1 for m in history if m.get("_view_pruned"))
         if _pruned_n:
             logger.info(
