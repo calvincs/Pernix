@@ -60,11 +60,24 @@ def _current_batch(parent_id: str, parent=None) -> str:
 
     turn = int(getattr(parent, "_turn_id", 0) or 0)
     with _batch_lock:
+        _prune_batches_locked(keep=parent_id)
         cur = _open_batches.get(parent_id)
         if cur is None or cur[0] != turn:
             cur = (turn, uuid.uuid4().hex[:12])
             _open_batches[parent_id] = cur
         return cur[1]
+
+
+def _prune_batches_locked(keep: str) -> None:
+    """Drop open batches of parents that no longer exist (deleted sessions).
+    Caller holds _batch_lock."""
+    for pid in [p for p in _open_batches if p != keep]:
+        try:
+            gone = db.get_session(pid) is None
+        except Exception:
+            gone = False
+        if gone:
+            _open_batches.pop(pid, None)
 
 
 def _close_batch(parent_id: str) -> None:
@@ -1237,13 +1250,16 @@ def _resolve_worker_id(worker_id: str, _context: dict | None = None) -> tuple[st
     return wid, f"Error: no worker of this session matches id '{wid}'. Call check_workers for the full ids."
 
 
-def get_worker_result(worker_id: str, _context: dict | None = None) -> str:
+def get_worker_result(worker_id: str, _context: dict | None = None, _mark_consumed: bool = True) -> str:
     """Get the final output from a completed worker.
 
     Quality gate: the header is built from records — how the turn ended, the
     grade recorded for THIS run, and whether the artifact still matches the
     bytes that grade read. A verdict from an earlier run is reported as
     history, never applied as certification.
+
+    _mark_consumed=False reads without recording consumption: a harness
+    peek (sibling findings) is not the parent collecting the result.
     """
     worker_id, _id_err = _resolve_worker_id(worker_id, _context)
     if _id_err:
@@ -1294,6 +1310,8 @@ def get_worker_result(worker_id: str, _context: dict | None = None) -> str:
         that actually return a result — telling the parent "no output" is not
         a reason to start anyone's deletion clock.
         """
+        if not _mark_consumed:
+            return body
         try:
             db.mark_worker_result_consumed(worker_id)
         except Exception as e:
@@ -2105,7 +2123,15 @@ def message_worker(worker_id: str, message: str, _context: dict | None = None) -
         if current is sv2.SessionStateV2.IDLE_READY:
             from core.extensions.orchestration import report as _report
 
-            _report.begin_run(worker_id, workspace_home=worker.workspace_home, reason="message_worker")
+            # A re-prompted worker runs alongside what the parent spawns now,
+            # so it joins the parent's open batch, as a revived one does.
+            _parent_id = ctx.get("session_id", "")
+            _report.begin_run(
+                worker_id,
+                workspace_home=worker.workspace_home,
+                reason="message_worker",
+                batch=_current_batch(_parent_id, manager.get(_parent_id)) if _parent_id else None,
+            )
         asyncio.run_coroutine_threadsafe(manager.prompt(worker_id, message), loop)
         return f"Message sent to worker {worker_id[:8]} (will start new turn)"
 
@@ -2474,6 +2500,41 @@ def set_worker_state(worker_id: str, paused: bool, _context: dict | None = None)
     return resume_worker(worker_id, _context=_context)
 
 
+def _sibling_finding_text(wid: str) -> tuple[str | None, bool]:
+    """What a finished worker would share with its siblings, and whether it
+    is a harness stamp of its last reply.
+
+    A stamp is read from the stored file, not through get_worker_result:
+    the served text adds a label, a written-files block and a footer, which
+    is boilerplate to a sibling and would pad a one-line reply past the
+    length floor. Nothing here marks the result consumed.
+    """
+    from core.extensions.orchestration import report as _report
+
+    try:
+        ref = _report.resolve_report(wid)
+    except Exception:
+        ref = None
+    if ref is not None:
+        try:
+            raw = ref.read()
+        except OSError:
+            raw = ""
+        first = raw.split("\n", 1)[0]
+        if raw and (_report.is_stamp_header(first) or _report.is_our_stamp(wid, ref)):
+            body, _found = _report.strip_stamp_header(raw)
+            cut = body.find("Files this worker wrote:")
+            if cut != -1:
+                body = body[:cut]
+            return body.replace("[truncated]", "").strip(), True
+
+    result = get_worker_result(wid, _mark_consumed=False)
+    if not result or result.startswith("Worker "):
+        return None, False
+    content, stamped = _report.strip_stamp_header(result)
+    return content, stamped
+
+
 def cross_pollinate(_context: dict | None = None) -> str:
     """Share completed worker findings with still-running siblings.
 
@@ -2592,20 +2653,11 @@ def cross_pollinate(_context: dict | None = None) -> str:
             )
             continue
 
-        # Get a brief summary of the completed worker's output
-        result = get_worker_result(cwid)
-        if not result or result.startswith("Worker "):
+        content, stamped = _sibling_finding_text(cwid)
+        if content is None:
             continue  # No useful output or error message
-
-        # The stamp header is ours, not the worker's finding: drop it. A
-        # stamped last reply with little in it ("A done") is not worth an
+        # A stamped last reply with little in it ("A done") is not worth an
         # interruption, and one with nothing beyond the header never is.
-        content, stamped = _report.strip_stamp_header(result)
-        if not stamped:
-            try:
-                stamped = _report.is_our_stamp(cwid, _report.resolve_report(cwid))
-            except Exception:
-                stamped = False
         if not content or (stamped and len(content) < _SIBLING_MIN_STAMP_CHARS):
             logger.info("Skipping cross-pollination from worker %s — stamped reply too short", cwid[:8])
             continue
