@@ -1834,6 +1834,7 @@ async def run_agent(
     )
     did_tool_calls = False
     _action_claim_checked = False
+    _turn_root_from_user: bool | None = None  # read once, on first need
     _sources_checked = False
     compaction = _CompactionController(session, session_id)
     compaction.turn_user_msg_id = _turn_user_msg_id
@@ -2357,8 +2358,13 @@ async def run_agent(
 
             # A reply claiming work on a turn with no tool call. Graded live as
             # "Reran" with nothing run: the most trust-breaking failure left.
+            # A turn opened by a worker notification or a schedule restates
+            # work an earlier turn did; "no tool ran" is true and irrelevant.
+            if _turn_root_from_user is None:
+                _turn_root_from_user = await asyncio.to_thread(_turn_root_is_from_user, _turn_user_msg_id)
             if (
                 not _action_claim_checked
+                and _turn_root_from_user
                 and collected_content
                 and tool_round < settings.max_tool_rounds - 2
                 and not session.cancel_requested
@@ -3497,6 +3503,34 @@ def _is_recovery_move(
 
 
 HARNESS_NOTE_PREFIX = "Harness note (not from the user): "
+
+# Rows that open a turn on someone's behalf other than the user's. The
+# content prefixes cover rows written before the origin metadata existed.
+_NON_USER_DELIVERY_KINDS = frozenset({"worker", "scheduled"})
+_NON_USER_ROOT_PREFIXES = ("[Worker ", "[Watched workers have completed")
+
+
+def _turn_root_is_from_user(msg_id: int | None) -> bool:
+    """Whether the turn's root row was written by the user. Unknown = yes,
+    so a read failure keeps today's checks."""
+    if msg_id is None:
+        return True
+    try:
+        row = db.get_message(int(msg_id))
+    except Exception:
+        logger.debug("turn root read failed for %s", msg_id, exc_info=True)
+        return True
+    if not row:
+        return True
+    try:
+        meta = json.loads(row.get("metadata") or "{}")
+    except (TypeError, ValueError):
+        meta = {}
+    if isinstance(meta, dict) and (
+        meta.get("delivery_kind") in _NON_USER_DELIVERY_KINDS or meta.get("origin") == "worker"
+    ):
+        return False
+    return not str(row.get("content") or "").startswith(_NON_USER_ROOT_PREFIXES)
 
 
 def _call_label(tc: dict | None) -> str:
