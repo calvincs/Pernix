@@ -37,6 +37,41 @@ _WORKER_INACTIVE_STATUSES = frozenset({"idle", "error", "deleted", "unknown"})
 
 _TASK_PREVIEW_CHARS = 1500
 
+# Sibling findings (cross_pollinate). A finding is shared only between workers
+# of one spawn batch: the workers a parent spawns in one turn before its next
+# await_workers. A worker that finished in an older batch is working on a
+# different subtask, and its result is noise to the new ones.
+_SIBLING_MAX_PER_RUN = 2  # sibling messages a worker receives per run, at most
+_SIBLING_MIN_STAMP_CHARS = 200  # a stamped last reply shorter than this is skipped
+_SIBLING_PREVIEW_CHARS = 300
+
+_batch_lock = threading.Lock()
+# parent id -> (parent turn id, batch token). In memory on purpose: a restart
+# starts new batches, so a worker from before it is never matched by accident.
+_open_batches: dict[str, tuple[int, str]] = {}
+
+
+def _current_batch(parent_id: str, parent=None) -> str:
+    """The batch token new workers of this parent join.
+
+    A batch ends when the parent calls await_workers or starts another turn.
+    """
+    import uuid
+
+    turn = int(getattr(parent, "_turn_id", 0) or 0)
+    with _batch_lock:
+        cur = _open_batches.get(parent_id)
+        if cur is None or cur[0] != turn:
+            cur = (turn, uuid.uuid4().hex[:12])
+            _open_batches[parent_id] = cur
+        return cur[1]
+
+
+def _close_batch(parent_id: str) -> None:
+    """End the open batch: workers spawned after this start a new one."""
+    with _batch_lock:
+        _open_batches.pop(parent_id, None)
+
 
 def _count_active_workers(manager, parent) -> int:
     """Workers of `parent` still occupying a slot.
@@ -197,7 +232,12 @@ def spawn_worker(
     from core.extensions.orchestration import report as _report
 
     _worker_home = getattr(manager.get(worker_id), "workspace_home", None)
-    _run = _report.begin_run(worker_id, workspace_home=_worker_home, reason="spawn")
+    _run = _report.begin_run(
+        worker_id,
+        workspace_home=_worker_home,
+        reason="spawn",
+        batch=_current_batch(parent_id, parent),
+    )
     summary_file = _run["report_name"]
     system_prompt = (
         f"You are a focused worker agent. Your task:\n{task_description}\n\n"
@@ -1563,6 +1603,9 @@ def await_workers(
     parent = manager.get(parent_id)
     if not parent:
         return "No workers to wait for."
+    # Waiting ends the spawn batch: workers spawned after this are a new round,
+    # and sibling findings are not shared across rounds.
+    _close_batch(parent_id)
     # Taken before any waiting, so a message that lands during the start-up
     # drains below still wakes the blocking wait.
     notify_seq0 = getattr(parent, "worker_notify_seq", 0)
@@ -2369,7 +2412,14 @@ def resume_worker(
         # which is what stops run N's verdict certifying run N+1's output.
         from core.extensions.orchestration import report as _report
 
-        _new_run = _report.begin_run(worker_id, workspace_home=w.workspace_home, reason="resume_worker")
+        # A revived worker runs alongside whatever the parent spawns now, so it
+        # joins the parent's open batch, not the one it first ran in.
+        _new_run = _report.begin_run(
+            worker_id,
+            workspace_home=w.workspace_home,
+            reason="resume_worker",
+            batch=_current_batch(parent_id, parent) if parent_id else None,
+        )
 
         prior = w.termination_reason or ("unknown — memory was reaped or the server restarted")
         w.termination_reason = None
@@ -2435,6 +2485,11 @@ def cross_pollinate(_context: dict | None = None) -> str:
     so it appears in the next context compilation. Uses session_messages table
     to track what was already sent (dedup).
 
+    Limits: only between workers of one spawn batch (see _current_batch); a
+    stamped last reply under _SIBLING_MIN_STAMP_CHARS, or one with nothing
+    beyond its header, is not shared; the stamp header itself is stripped;
+    a worker receives at most _SIBLING_MAX_PER_RUN findings per run.
+
     NOTE: cross_pollinate writes directly to `session_messages` (memory/DB only).
     It does NOT go through `manager.prompt()`, does NOT trigger a new turn, and
     does NOT produce a state_v2 transition. A future maintainer wondering why
@@ -2482,15 +2537,49 @@ def cross_pollinate(_context: dict | None = None) -> str:
         for r in rows:
             already_sent.add((r["sender_id"], r["recipient_id"]))
 
+    from core.extensions.orchestration import report as _report
+
+    def _batch_of(wid: str) -> str:
+        return ((_report.load_run(wid) or {}).get("batch")) or ""
+
+    # Only siblings of one spawn batch share findings. A worker with no batch
+    # on record (spawned before batches existed) shares with no one.
+    running_batch = {rwid: _batch_of(rwid) for rwid in running}
+    running = [rwid for rwid in running if running_batch[rwid]]
+    if not running:
+        return "No new findings to cross-pollinate."
+
+    # How many sibling findings each running worker has had in its current run.
+    received: dict[str, int] = {}
+    with connect_sessions() as conn:
+        for rwid in running:
+            started = (_report.load_run(rwid) or {}).get("started_at") or ""
+            row = conn.execute(
+                """SELECT COUNT(*) AS n FROM session_messages
+                   WHERE message_type = 'cross_pollinate'
+                   AND recipient_id = ? AND created_at >= ?""",
+                (rwid, started),
+            ).fetchone()
+            received[rwid] = int(row["n"] if row else 0)
+
     # Extract key findings from completed workers and deliver to running ones.
     # Quality gate: only cross-pollinate from workers whose reflect verdict was
     # 'pass'. An escalated / retry / missing reflect means the work isn't
     # trusted — broadcasting it poisons siblings (real case: a preamble-only
     # worker was cross-pollinated and seeded confusion in parallel workers).
     sent_count = 0
-    from core.extensions.orchestration import report as _report
 
     for cwid in completed:
+        batch = _batch_of(cwid)
+        targets = [
+            rwid
+            for rwid in running
+            if running_batch[rwid] == batch
+            and (cwid, rwid) not in already_sent
+            and received[rwid] < _SIBLING_MAX_PER_RUN
+        ]
+        if not batch or not targets:
+            continue
         # Run-scoped, like every other reader: a pass that graded an earlier
         # run of a resumed worker is not a licence to broadcast this run's
         # findings to its siblings.
@@ -2508,12 +2597,25 @@ def cross_pollinate(_context: dict | None = None) -> str:
         if not result or result.startswith("Worker "):
             continue  # No useful output or error message
 
+        # The stamp header is ours, not the worker's finding: drop it. A
+        # stamped last reply with little in it ("A done") is not worth an
+        # interruption, and one with nothing beyond the header never is.
+        content, stamped = _report.strip_stamp_header(result)
+        if not stamped:
+            try:
+                stamped = _report.is_our_stamp(cwid, _report.resolve_report(cwid))
+            except Exception:
+                stamped = False
+        if not content or (stamped and len(content) < _SIBLING_MIN_STAMP_CHARS):
+            logger.info("Skipping cross-pollination from worker %s — stamped reply too short", cwid[:8])
+            continue
+
         session_info = db.get_session(cwid)
         title = session_info.get("title", "worker") if session_info else "worker"
-        summary = result[:300]
+        summary = content[:_SIBLING_PREVIEW_CHARS]
 
-        for rwid in running:
-            if (cwid, rwid) in already_sent:
+        for rwid in targets:
+            if received[rwid] >= _SIBLING_MAX_PER_RUN:
                 continue
 
             finding_msg = (
@@ -2531,6 +2633,7 @@ def cross_pollinate(_context: dict | None = None) -> str:
                 message_type="cross_pollinate",
                 payload=title,
             )
+            received[rwid] += 1
             sent_count += 1
 
     if sent_count:

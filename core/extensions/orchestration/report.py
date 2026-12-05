@@ -119,7 +119,13 @@ def save_run(worker_id: str, run: dict) -> None:
         logger.error("save_run failed for %s: %s", worker_id, e)
 
 
-def begin_run(worker_id: str, *, workspace_home: str | None, reason: str = "") -> dict:
+def begin_run(
+    worker_id: str,
+    *,
+    workspace_home: str | None,
+    reason: str = "",
+    batch: str | None = None,
+) -> dict:
     """Open a new run and return its record.
 
     `workspace_home` is the worker's own soft default root — the space home
@@ -167,6 +173,9 @@ def begin_run(worker_id: str, *, workspace_home: str | None, reason: str = "") -
         "report_name": name,
         "retired": retired[-5:],
     }
+    carried = batch if batch is not None else prior.get("batch")
+    if carried:
+        run["batch"] = carried
     save_run(worker_id, run)
     logger.info(
         "Worker %s run %d opened (%s) — report %s",
