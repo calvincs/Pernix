@@ -785,7 +785,7 @@ async def _await_deferred_grade(session_obj, snap: _DeferredGrade) -> str:
     deadline = started + delay
     while True:
         remaining = deadline - time.monotonic()
-        if remaining <= 0 or _real_turn_started(session_obj, snap):
+        if remaining <= 0 or _real_turn_started(session_obj, snap) or _session_unloaded(snap):
             break
         await asyncio.sleep(min(_GRADE_POLL_S, remaining))
     # The quiet period ran out, but the harness is still finishing this task
@@ -796,12 +796,20 @@ async def _await_deferred_grade(session_obj, snap: _DeferredGrade) -> str:
     # minutes into the work that finished it). Bounded, so a worker that never
     # ends cannot hold the grade forever.
     while not _real_turn_started(session_obj, snap):
-        if time.monotonic() - started >= _RESUME_CHAIN_MAX_WAIT_S:
+        if time.monotonic() - started >= _RESUME_CHAIN_MAX_WAIT_S or _session_unloaded(snap):
             break
         if not await asyncio.to_thread(_resume_chain_live, session_obj):
             break
         await asyncio.sleep(_RESUME_CHAIN_POLL_S)
     return await asyncio.to_thread(_next_user_message, snap)
+
+
+def _session_unloaded(snap: _DeferredGrade) -> bool:
+    """True once the session is gone from the manager (deleted). The body
+    then confirms against the DB before skipping the grade."""
+    from sessions.manager import get_manager
+
+    return get_manager().get(snap.session_id) is None
 
 
 # How long a pending grade waits on a live resume chain before grading anyway,
@@ -959,6 +967,13 @@ async def _deferred_reflect_task(session_obj, snap: _DeferredGrade) -> None:
 
 async def _deferred_reflect_body(session_obj, snap: _DeferredGrade) -> None:
     next_user_message = await _await_deferred_grade(session_obj, snap)
+
+    # Deleted while the grade waited: there is nothing to grade or write to.
+    # Grading anyway paid for a reflect call and then failed every write on
+    # the session's foreign key.
+    if await asyncio.to_thread(db.get_session, snap.session_id) is None:
+        logger.debug("Deferred reflect skipped for %s: session was deleted", snap.session_id)
+        return
 
     async with _grade_lock(session_obj):
         stale = _deferred_grade_superseded(session_obj, snap)
