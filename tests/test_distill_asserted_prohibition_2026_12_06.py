@@ -221,3 +221,23 @@ async def test_deferred_event_records_its_turn_window(mock_llm_client, store, mo
     await _grade(monkeypatch, sid, u, a, "pass", "")
     row = json.loads([m for m in db.get_messages(sid) if m["role"] == "reflect"][-1]["content"])
     assert row["turn_user_msg_id"] == u and row["turn_last_msg_id"] == a
+
+
+def test_set_entry_weight_updates_markdown_and_index(store):
+    import re as _re
+
+    store.add_entry("weight probe entry about build flags", file_name="pernix.lessons", weight="high", tags="a")
+    raw = store.read_file("pernix.lessons")
+    epoch = int(_re.findall(r"@epoch: (\d+)", raw)[-1])
+    assert store.set_entry_weight("pernix.lessons", epoch, "low", add_tags=("retry-graded",))
+    e = store.get_entry("pernix.lessons", epoch)
+    assert e.weight == "low" and "retry-graded" in e.tags and "a" in e.tags
+    conn = store._connect()
+    try:
+        row = conn.execute(
+            "SELECT weight, tags FROM memory_fts WHERE file_name = ? AND epoch = ?", ("pernix.lessons", str(epoch))
+        ).fetchone()
+    finally:
+        conn.close()
+    assert row[0] == "low" and "retry-graded" in row[1]
+    assert not store.set_entry_weight("pernix.lessons", epoch, "low", add_tags=("retry-graded",))

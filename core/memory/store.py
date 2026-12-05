@@ -1076,7 +1076,9 @@ class MemoryStore:
         if weight not in ("high", "normal", "low"):
             raise ValueError(f"Invalid weight: {weight}")
         marker = f"<!-- @epoch: {epoch} -->"
-        changed = {"n": 0, "raw": ""}
+        md_path = self._dir / f"{file_name}.md"
+        if not md_path.exists():
+            return False
 
         def edit(sec: str) -> str:
             sec = re.sub(r"\n?<!-- @weight:\s*\w+\s*-->", "", sec)
@@ -1093,28 +1095,21 @@ class MemoryStore:
                     sec = re.sub(r"(<!-- @type:[^\n]*-->)", rf"\1\n<!-- @tags: {','.join(extra)} -->", sec, count=1)
             return sec
 
-        def transform(raw: str) -> str | None:
-            out = []
-            hits = 0
-            for sec in raw.split("\n---\n"):
-                if marker in sec and "<!-- @archived: true -->" not in sec:
-                    hits += 1
-                    new = edit(sec)
-                    if new != sec:
-                        changed["n"] += 1
-                        sec = new
-                out.append(sec)
-            if hits != 1 or changed["n"] != 1:
-                return None
-            changed["raw"] = "\n---\n".join(out)
-            return changed["raw"]
-
-        if not self.rewrite_file(file_name, transform):
-            return False
-        # The index carries weight and tags; rebuild this file's rows from
-        # the markdown just written (the source of truth).
-        current = self.read_file(file_name)
-        self._reindex_commit(file_name, current if current is not None else changed["raw"])
+        # Read, edit, write and re-index under one lock (the update_entry
+        # pattern): a writer landing between the write and the re-index
+        # would otherwise be missing from the index.
+        with self._lock:
+            raw = md_path.read_text(encoding="utf-8")
+            sections = raw.split("\n---\n")
+            idx = [i for i, sec in enumerate(sections) if marker in sec and "<!-- @archived: true -->" not in sec]
+            if len(idx) != 1:
+                return False
+            new = edit(sections[idx[0]])
+            if new == sections[idx[0]]:
+                return False
+            sections[idx[0]] = new
+            new_raw = "\n---\n".join(sections)
+            self._write_locked(md_path, new_raw, on_written=lambda: self._reindex_commit(file_name, new_raw))
         return True
 
     def delete_entry(self, file_name: str, epoch: int) -> str:
