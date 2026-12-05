@@ -411,3 +411,79 @@ def test_window_query_sums_cost():
     db.add_token_usage(sid, model=BIG, total_tokens=10, cost_estimate=0.75, routing_reason="selected")
     [row] = db.token_usage_by_model_since("2000-01-01T00:00:00+00:00")
     assert row["cost"] == pytest.approx(2.0)
+
+
+# review fixes --------------------------------------------------------------
+
+
+def test_user_request_matches_name_tokens_not_bare_generic_words(catalog, monkeypatch):
+    sonnet = "anthropic/claude-sonnet-4.5"
+    models = _models() + [ModelInfo(id=sonnet, provider="openrouter", context_length=200_000)]
+    router = _Router(models)
+    monkeypatch.setattr(pricing, "_router", lambda: router)
+    assert routing_policy.check_worker_model(sonnet, "user_request", _parent("use Claude Sonnet for this"))[0]
+    assert routing_policy.check_worker_model(sonnet, "user_request", _parent("ask anthropic"))[0]
+    assert routing_policy.check_worker_model(BIG, "user_request", _parent("use a stronger model here"))[0]
+    assert routing_policy.check_worker_model(BIG, "user_request", _parent("try a cloud model"))[0]
+    for text in ("I paid the invoice", "check the external drive", "make it better", "summarize the chat"):
+        assert not routing_policy.check_worker_model(sonnet, "user_request", _parent(text))[0], text
+
+
+def test_a_resume_or_continuation_row_is_not_the_turn_root(catalog):
+    from db import models as db
+
+    sid = _parent("run this on vendor/big please")
+    db.add_message(sid, "user", "[Watched workers have completed] results follow")
+    db.add_message(sid, "user", "[goal continuation 1/3] The goal is still active")
+    db.add_message(sid, "user", "[Worker abcd1234 says] done", metadata=json.dumps({"delivery_kind": "worker"}))
+    rows = db.turn_user_rows(sid)
+    assert [r["content"] for r in rows] == ["run this on vendor/big please"]
+    assert routing_policy.check_worker_model(BIG, "user_request", sid)[0]
+
+
+def test_local_vision_override_tags_the_local_row(catalog, monkeypatch):
+    monkeypatch.setattr("config.settings.vision_model_overrides", [LOCAL])
+    ok, text = routing_policy.check_worker_model(CHEAP, "capability", _parent())
+    assert not ok and "already has" in text
+
+
+def test_paid_notice_root_is_cached(catalog, monkeypatch):
+    from core import egress
+    from db import models as db
+
+    root = db.create_session()
+    worker = db.create_session(session_type="worker", parent_session_id=root)
+    try:
+        egress.note_model_call(worker, BIG, "openrouter")
+        calls = []
+        real = db.get_session
+        monkeypatch.setattr(db, "get_session", lambda s: calls.append(s) or real(s))
+        egress.note_model_call(worker, BIG, "openrouter")
+        assert calls == [] and len(_notices(root)) == 1
+    finally:
+        egress.forget(root)
+
+
+def test_refetch_backs_off_after_a_failure(catalog, monkeypatch):
+    import asyncio
+
+    calls = []
+
+    class _Provider:
+        available = True
+
+        async def refresh_catalog(self):
+            calls.append(1)
+            return False
+
+    router = _Router(_models())
+    router._openrouter = _Provider()
+    monkeypatch.setattr("core.llm.client.get_llm_client", lambda: type("C", (), {"router": router})())
+    monkeypatch.setattr(pricing, "disk_age_hours", lambda: 99.0)
+    monkeypatch.setattr(pricing, "_last_failed_at", 0.0)
+    assert asyncio.run(pricing.maybe_refresh()) is False
+    assert asyncio.run(pricing.maybe_refresh()) is False
+    assert len(calls) == 1
+    monkeypatch.setattr(pricing, "_last_failed_at", pricing._last_failed_at - pricing.REFETCH_BACKOFF_S - 1)
+    asyncio.run(pricing.maybe_refresh())
+    assert len(calls) == 2

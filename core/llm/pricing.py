@@ -42,6 +42,10 @@ _catalog: dict[str, dict] = {}  # prices from the catalog this process fetched
 _disk: dict = {}  # last disk copy read: {"fetched_at": float, "prices": {...}}
 _disk_mtime: float = -1.0
 _refresh_task: asyncio.Task | None = None
+_last_failed_at: float = 0.0
+# After a failed refetch (offline box, provider down) wait this long before
+# trying again, so a stale copy does not cost a request on every scout run.
+REFETCH_BACKOFF_S = 600.0
 
 
 def cache_path() -> Path:
@@ -160,6 +164,9 @@ async def maybe_refresh(force: bool = False) -> bool:
     age = disk_age_hours()
     if not force and age is not None and age < hours:
         return False
+    global _last_failed_at
+    if not force and time.monotonic() - _last_failed_at < REFETCH_BACKOFF_S and _last_failed_at:
+        return False
     try:
         from core.llm.client import get_llm_client
 
@@ -169,10 +176,12 @@ async def maybe_refresh(force: bool = False) -> bool:
         refresh = getattr(provider, "refresh_catalog", None)
         if refresh is None:
             return False
-        return bool(await refresh())
+        ok = bool(await refresh())
     except Exception as e:
         logger.debug("model price refresh failed: %s", e)
-        return False
+        ok = False
+    _last_failed_at = 0.0 if ok else time.monotonic()
+    return ok
 
 
 def schedule_refresh() -> None:
@@ -349,7 +358,9 @@ def describe(info) -> dict:
     if paid and price is None and getattr(info, "price_in", None) is not None:
         price = {"in": float(info.price_in), "out": float(info.price_out or 0.0)}
     tags = set()
-    if getattr(info, "supports_vision", False):
+    # Same sources the agent uses to send images: the registry's flag, which
+    # for a self-hosted server comes from settings.vision_model_overrides.
+    if getattr(info, "supports_vision", False) or mid in (getattr(settings, "vision_model_overrides", None) or []):
         tags.add("vision")
     if getattr(info, "supports_audio", False):
         tags.add("audio")

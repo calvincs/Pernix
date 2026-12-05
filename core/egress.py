@@ -236,6 +236,8 @@ def forget(root_id: str | None) -> None:
     with _seen_lock:
         for key in [k for k in _seen if k[0] == root_id]:
             _seen.discard(key)
+    for sid in [k for k, v in _paid_roots.items() if v[0] == root_id or k == root_id]:
+        _paid_roots.pop(sid, None)
 
 
 def _root_for(session_id: str | None) -> str | None:
@@ -375,6 +377,29 @@ def _top_ancestor(session_id: str) -> str | None:
     return current
 
 
+# session id -> (top-level root, root's selected model). A worker's parent
+# never changes, and the root's own model is read once per process: a paid
+# call then costs no database read once its notice was shown.
+_paid_roots: dict[str, tuple[str, str]] = {}
+
+
+def _paid_root(session_id: str) -> tuple[str, str] | None:
+    cached = _paid_roots.get(session_id)
+    if cached is not None:
+        return cached
+    from db import models as db
+
+    root = _top_ancestor(session_id)
+    if not root:
+        return None
+    row = db.get_session(root) or {}
+    found = (root, row.get("model_override") or "")
+    if len(_paid_roots) > 4096:
+        _paid_roots.clear()
+    _paid_roots[session_id] = found
+    return found
+
+
 def note_paid_model(session_id: str | None, model: str, provider: str = "", *, source: str = "") -> bool:
     """Tell an ordinary session that a paid external model is working for it.
 
@@ -391,15 +416,25 @@ def note_paid_model(session_id: str | None, model: str, provider: str = "", *, s
 
         if not pricing.is_paid(model, provider):
             return False
-        root = _top_ancestor(session_id)
-        if not root:
+        found = _paid_root(session_id)
+        if not found:
             return False
+        root, selected = found
+        dedupe = (root, "paid-model", model.lower())
+        with _seen_lock:
+            if dedupe in _seen:
+                return False
+        if model in {selected or settings.llm_model, settings.background_model}:
+            # The cached pick can be stale after a switch: read it fresh
+            # before deciding this model needs no notice.
+            from db import models as db
+
+            current = (db.get_session(root) or {}).get("model_override") or ""
+            _paid_roots[session_id] = (root, current)
+            if model in {current or settings.llm_model, settings.background_model}:
+                return False
         from db import models as db
 
-        row = db.get_session(root) or {}
-        if model in {row.get("model_override") or settings.llm_model, settings.background_model}:
-            return False
-        dedupe = (root, "paid-model", model.lower())
         with _seen_lock:
             if dedupe in _seen:
                 return False

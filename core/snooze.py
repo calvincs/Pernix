@@ -1720,12 +1720,13 @@ Output valid JSON only. No markdown fences. /no_think"""
                 await asyncio.to_thread(notices.resolve, "system.fallback_burn")
             is_new = await asyncio.to_thread(db.update_fallback_incident, body)
             if is_new:
+                paid = (finding or {}).get("kind") == "paid_selected"
                 nid = await asyncio.to_thread(
                     notices.notify,
                     "system.fallback_burn",
-                    "Automatic failover usage is elevated",
+                    "Paid model spend is elevated" if paid else "Automatic failover usage is elevated",
                     body,
-                    subject="automatic_failover",
+                    subject="paid_selected" if paid else "automatic_failover",
                 )
                 if nid:
                     self._bump("fallback_burn_alerts", 1)
