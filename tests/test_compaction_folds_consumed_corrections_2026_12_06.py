@@ -221,3 +221,46 @@ async def test_many_corrections_fold_the_oldest_in_full(small_keep):
     # The two oldest were folded with their whole text, the rest kept.
     assert f"[user #{corrs[0]}] CORR-0 " in sent and f"[user #{corrs[1]}] CORR-1 " in sent
     assert set(corrs[2:]) <= set(kept)
+
+
+@pytest.mark.asyncio
+async def test_a_refolded_row_no_chunk_covered_stays_kept(small_keep):
+    """Next turn: the big old root alone fills the refold; the kept
+    correction after it is not covered and must stay listed as kept."""
+    from db import models as db
+
+    sid = db.create_session(title="partial refold")
+    root1 = db.add_message(sid, "user", "ROOT1-DOC " + "word " * 6000)
+    db.add_message(sid, "assistant", "ok", metadata=json.dumps({"parent_user_msg_id": root1}))
+    corr = _correction(db, sid, root1, text="CORR-OLD never touch prod")
+    last = db.add_message(sid, "assistant", "done", metadata=json.dumps({"parent_user_msg_id": root1}))
+    db.add_compaction(
+        sid,
+        "old summary of stuff",
+        compacted_up_to=last,
+        original_count=4,
+        coverage={"kept_root_id": root1, "kept_ids": [root1, corr]},
+    )
+    root2 = db.add_message(sid, "user", "ROOT2 next ask")
+    db.add_message(sid, "assistant", "working", metadata=json.dumps({"parent_user_msg_id": root2}))
+    assert await compact_with_llm(sid, [], history_budget=4_000, turn_user_msg_id=root2) is True
+    kept = _markers(db, sid)[-1]["coverage"].get("kept_ids", [])
+    assert "CORR-OLD" in _sent(small_keep) or corr in kept
+    assert "CORR-OLD" in _sent(small_keep) or "CORR-OLD" in _window(sid, root2)
+
+
+@pytest.mark.asyncio
+async def test_an_earlier_turns_correction_is_folded_not_kept(small_keep):
+    from db import models as db
+
+    sid = db.create_session(title="earlier turn correction")
+    root1 = db.add_message(sid, "user", "ROOT1 ask")
+    _rounds(db, sid, root1, 0, 3)
+    corr = _correction(db, sid, root1, text="CORR-OLD stop doing that")
+    _rounds(db, sid, root1, 3, 3)
+    db.add_message(sid, "assistant", "final", metadata=json.dumps({"parent_user_msg_id": root1}))
+    root2 = db.add_message(sid, "user", "ROOT2 ask")
+    _rounds(db, sid, root2, 10, 10)
+    assert await compact_with_llm(sid, [], history_budget=4_000, turn_user_msg_id=root2) is True
+    assert corr not in (_markers(db, sid)[-1]["coverage"].get("kept_ids") or [])
+    assert "CORR-OLD" in _sent(small_keep)

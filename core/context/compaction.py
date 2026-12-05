@@ -928,7 +928,14 @@ async def compact_with_llm(
         def _keep(i: int, m: dict) -> bool:
             if i < n_refold or m.get("role") != "user":
                 return False
-            return m.get("id") == turn_user_msg_id or _is_consumed_correction(m)
+            if m.get("id") == turn_user_msg_id:
+                return True
+            # Only the live turn's corrections: an earlier turn's is folded
+            # with its rounds like any other row of that turn.
+            in_turn = (m.get("id") or 0) > turn_user_msg_id or _row_meta(m).get(
+                "parent_user_msg_id"
+            ) == turn_user_msg_id
+            return in_turn and _is_consumed_correction(m)
 
         # A kept row at the end of the slice simply stays in the window.
         while to_summarize and len(to_summarize) > n_refold and _keep(len(to_summarize) - 1, to_summarize[-1]):
@@ -1074,9 +1081,14 @@ async def compact_with_llm(
     last_summarized_id = max(last_summarized_id, prev_compacted_up_to)
 
     covered_prefix = [m["id"] for m in to_summarize[:original_count]]
+    # A refolded row (an older turn's kept row, or one past the kept cap)
+    # sits at or below the old pointer: if no accepted chunk covered it, it
+    # must stay listed as kept, or it is neither summarized nor shown.
+    covered_ids = {m.get("id") for m in to_summarize[:original_count]}
     kept_ids = sorted(
         {r["id"] for r in carried}
         | {m["id"] for m in to_summarize[:original_count] if m.get(_KEPT_VERBATIM) and m.get("id") is not None}
+        | (refold_ids - covered_ids)
     )
     kept_root_id = turn_user_msg_id if turn_user_msg_id in kept_ids else None
     kept_clips = [c for c in clips if c.get("msg_id") in covered_set]
