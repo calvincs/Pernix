@@ -134,7 +134,7 @@ def _chatting_client(replies: dict[str, object]):
     fake.router.registry.get_model_info = lambda m: MagicMock()
     fake.calls = []
 
-    async def chat(messages, model="", max_tokens=0):
+    async def chat(messages, model="", max_tokens=0, **_kw):
         fake.calls.append(model)
         reply = replies[model]
         if isinstance(reply, Exception):

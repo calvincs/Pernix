@@ -24,7 +24,7 @@ _FATAL = "fatal"
 _TRANSIENT = "transient"
 
 
-def _dispatch_chat(client, loop, model: str, messages: list) -> tuple[str, str | None]:
+def _dispatch_chat(client, loop, model: str, messages: list, session_id: str = "") -> tuple[str, str | None]:
     """One chat attempt. Returns (text, None) on success or (reason, class)
     on failure, where class is `_FATAL` or `_TRANSIENT`.
 
@@ -34,14 +34,34 @@ def _dispatch_chat(client, loop, model: str, messages: list) -> tuple[str, str |
     could not distinguish from an answer.
     """
     try:
-        future = asyncio.run_coroutine_threadsafe(client.chat(messages, model=model, max_tokens=4096), loop)
+        # The call's usage row is booked by LLMClient.chat under this
+        # session, tagged call_model.
+        future = asyncio.run_coroutine_threadsafe(
+            client.chat(
+                messages,
+                model=model,
+                max_tokens=int(getattr(settings, "call_model_max_tokens", 8192) or 8192),
+                session_id=session_id,
+                usage_source="call_model",
+            ),
+            loop,
+        )
         resp = future.result(timeout=120)
     except Exception as e:
         msg = str(e) or e.__class__.__name__
         cls = _FATAL if any(tok in msg.lower() for tok in _BAD_MODEL_ERR) else _TRANSIENT
         return f"calling {model} failed — {msg}", cls
     if not (resp.content or "").strip():
-        return f"calling {model} returned an empty response", _TRANSIENT
+        usage = getattr(resp, "usage", None)
+        finish = getattr(resp, "finish_reason", "") or "unknown"
+        text = (
+            f"calling {model} returned an empty response (finish_reason={finish}, "
+            f"prompt={int(getattr(usage, 'prompt_tokens', 0) or 0)}, "
+            f"completion={int(getattr(usage, 'completion_tokens', 0) or 0)})"
+        )
+        if finish == "length":
+            text += "; the output budget went to reasoning; retry once or pass fallback_model"
+        return text, _TRANSIENT
     return f"[{resp.model} via {resp.provider}{_cost_suffix(resp)}]\n{resp.content}", None
 
 
@@ -193,7 +213,8 @@ def call_model(
     else:
         messages.append({"role": "user", "content": prompt})
 
-    text, err_class = _dispatch_chat(client, loop, model, messages)
+    session_id = ctx.get("session_id", "")
+    text, err_class = _dispatch_chat(client, loop, model, messages, session_id)
     if err_class is None:
         return text
     # "Error:" prefix so the executor records was_error (feeds stuck
@@ -203,7 +224,7 @@ def call_model(
     if err_class == _FATAL:
         return f"Error: {text} [{_FATAL}]\n{_available_model_ids(client, loop)}"
     if fallback_model and fallback_model != model:
-        fb_text, fb_class = _dispatch_chat(client, loop, fallback_model, messages)
+        fb_text, fb_class = _dispatch_chat(client, loop, fallback_model, messages, session_id)
         if fb_class is None:
             return f"(primary {text} [{_TRANSIENT}]; answered by fallback {fallback_model})\n{fb_text}"
         return f"Error: {text} [{_TRANSIENT}]; fallback {fb_text} [{fb_class}]"

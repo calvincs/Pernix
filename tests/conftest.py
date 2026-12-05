@@ -106,11 +106,14 @@ class FakeLLMClient:
         session_priority=2,
         response_format=None,
         tool_choice=None,
+        usage_source="",
     ):
         self.calls.append(
             {
                 "messages": messages,
                 "tool_choice": tool_choice,
+                "usage_source": usage_source,
+                "max_tokens": max_tokens,
                 "tools": tools,
                 "model": model,
                 "session_id": session_id,

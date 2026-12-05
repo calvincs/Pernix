@@ -52,6 +52,9 @@ class ChatResponse:
     # The model's reasoning for this response, when the provider returned
     # it separately. Never part of `content`.
     reasoning: str = ""
+    # Set by LLMClient.chat once it has booked this call to token_usage, so
+    # a caller that records usage itself (compaction) does not book it twice.
+    usage_recorded: bool = False
 
 
 @dataclass

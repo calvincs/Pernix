@@ -418,6 +418,18 @@ class ProviderRouter:
         except Exception as e:
             logger.debug("egress notice skipped: %s", type(e).__name__)
 
+    @staticmethod
+    async def _acquire_timed(sem, provider, sid: str, s_at: float, s_pri: int) -> None:
+        """sem.acquire, logging a wait over a second: a slow call that was
+        really a queue for a busy provider then reads as one."""
+        started = time.monotonic()
+        await sem.acquire(session_id=sid, session_created_at=s_at, priority=s_pri)
+        waited = time.monotonic() - started
+        if waited > 1.0:
+            logger.info(
+                "llm slot wait %.1fs session=%s provider=%s", waited, sid or "-", getattr(provider, "name", "?")
+            )
+
     def _pop_session_kwargs(self, kwargs: dict) -> tuple[str, float, int]:
         """Extract and remove scheduling kwargs; returns (session_id, created_at, priority)."""
         from core.llm.semaphore import PRIORITY_BACKGROUND
@@ -436,7 +448,7 @@ class ProviderRouter:
         sem = self.get_semaphore(provider)
         self._note_egress(sid, model, provider, source=source)
 
-        await sem.acquire(session_id=sid, session_created_at=s_at, priority=s_pri)
+        await self._acquire_timed(sem, provider, sid, s_at, s_pri)
         released = False
         try:
             return await self._chat_local_window(provider, model, messages, kwargs)
@@ -521,7 +533,7 @@ class ProviderRouter:
         sem = self.get_semaphore(provider)
         self._note_egress(sid, model, provider, source=source)
 
-        await sem.acquire(session_id=sid, session_created_at=s_at, priority=s_pri)
+        await self._acquire_timed(sem, provider, sid, s_at, s_pri)
         # Restarting is only safe before the first token reaches the caller,
         # and only the layer that can tell the UI to discard the partial may
         # do it. Past that point this generator reports the failure as an

@@ -559,6 +559,7 @@ def rlm_process(task: str, source, model: str = "", continue_from: str = "", _co
                 session_id=sid,
                 session_created_at=created_at,
                 session_priority=priority,
+                usage_source="rlm",
             ),
             loop,
         )
