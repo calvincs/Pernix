@@ -4061,21 +4061,25 @@ def cleanup_old_partials(max_age_hours: int = 1) -> int:
         return cur.rowcount
 
 
-def prune_orphaned_token_usage(max_age_days: int = 30) -> int:
-    """Delete token_usage rows with NULL session_id or older than max_age_days."""
+def prune_orphaned_token_usage(max_age_days: int = 400) -> int:
+    """Delete token_usage rows older than max_age_days.
+
+    Rows whose session was deleted keep a NULL session_id (FK ON DELETE SET
+    NULL) and are kept: they are the only record of what that work cost, and
+    usage-by-model totals must not drop when a session is deleted. Incognito
+    purges remove their own rows elsewhere.
+    """
     from datetime import timedelta
 
-    cutoff = (datetime.now(timezone.utc) - timedelta(days=max_age_days)).isoformat()
+    # created_at is SQLite's CURRENT_TIMESTAMP ("YYYY-MM-DD HH:MM:SS"); an
+    # ISO "T" cutoff would compare wrong for rows written on the cutoff day.
+    cutoff = (datetime.now(timezone.utc) - timedelta(days=max_age_days)).strftime("%Y-%m-%d %H:%M:%S")
     with connect_sessions() as conn:
-        # Orphaned rows (session deleted, FK set to NULL). Rows billed to a
-        # LIVE goal are exempt — a long-lived goal must not lose its
-        # accounting base to the 30-day TTL (plan 3b).
+        # Rows billed to a LIVE goal are exempt: a long-lived goal must not
+        # lose its accounting base to the retention TTL.
         live_goal = "(goal_id IS NULL OR goal_id NOT IN (SELECT id FROM session_goals WHERE status IN ('active', 'paused', 'budget_limited')))"
-        cur1 = conn.execute(f"DELETE FROM token_usage WHERE session_id IS NULL AND {live_goal}")
-        # Old rows beyond retention
-        cur2 = conn.execute(f"DELETE FROM token_usage WHERE created_at < ? AND {live_goal}", (cutoff,))
-        total = (cur1.rowcount or 0) + (cur2.rowcount or 0)
-        return total
+        cur = conn.execute(f"DELETE FROM token_usage WHERE created_at < ? AND {live_goal}", (cutoff,))
+        return cur.rowcount or 0
 
 
 def prune_old_session_messages(max_age_days: int = 7) -> int:

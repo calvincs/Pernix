@@ -447,7 +447,9 @@ class MaintenanceRunner:
         from db.exclusive import writing
 
         with writing("maintenance:prune-hygiene", wait=DB_GATE_WAIT_S):
-            token_usage = db.prune_orphaned_token_usage(max_age_days=30)
+            token_usage = db.prune_orphaned_token_usage(
+                max_age_days=int(getattr(settings, "token_usage_retention_days", 400))
+            )
             messages = db.prune_old_session_messages(max_age_days=7)
             questions = db.prune_old_questions(max_age_days=7)
             # This tier runs even with snooze disabled — same reason the cron
