@@ -206,3 +206,65 @@ def test_a_finished_tool_is_not_reported_as_running(mgr):
     out = orch.check_workers({"session_id": parent_id})
 
     assert "running bash" not in out
+
+
+# ---------------------------------------------------------------------------
+# A worker being deleted or purged is never stamped
+# ---------------------------------------------------------------------------
+
+
+def _mark_incognito_purging(root_id: str, wid: str) -> None:
+    from db.database import connect_sessions
+
+    with connect_sessions() as conn:
+        conn.execute("UPDATE sessions SET incognito_root = ? WHERE id IN (?, ?)", (root_id, root_id, wid))
+    db.mark_purging(root_id)
+
+
+async def test_a_worker_cancelled_by_its_delete_is_not_stamped(mgr):
+    _parent, wid = _worker(mgr)
+    _report.begin_run(wid, workspace_home=None, reason="spawn")
+    db.add_message(wid, "user", "go")
+    db.add_message(wid, "assistant", "private last words")
+    w = mgr.get(wid)
+    _set_state(w, sv2.S.CANCELLING)
+    stamp = _stamp_path(wid)
+
+    mgr._delete_session_phase1(wid)  # pops the session, as delete does
+    await mgr._finalize_turn(w, "go", "", was_cancelled=True)
+
+    assert not stamp.exists()
+
+
+async def test_a_worker_in_a_purging_incognito_family_is_not_stamped(mgr):
+    parent_id, wid = _worker(mgr)
+    _report.begin_run(wid, workspace_home=None, reason="spawn")
+    db.add_message(wid, "user", "go")
+    db.add_message(wid, "assistant", "private last words")
+    _mark_incognito_purging(parent_id, wid)
+    w = mgr.get(wid)
+    _set_state(w, sv2.S.CANCELLING)
+
+    await mgr._finalize_turn(w, "go", "", was_cancelled=True)
+
+    assert not _stamp_path(wid).exists()
+
+
+async def test_a_purge_that_starts_while_the_stamp_is_built_stops_the_write(mgr, monkeypatch):
+    parent_id, wid = _worker(mgr)
+    _report.begin_run(wid, workspace_home=None, reason="spawn")
+    db.add_message(wid, "user", "go")
+    db.add_message(wid, "assistant", "private last words")
+    w = mgr.get(wid)
+    w.termination_reason = "cancelled"
+
+    real_block = orch.written_files_block
+
+    def block_then_purge(worker_id):
+        _mark_incognito_purging(parent_id, worker_id)
+        return real_block(worker_id)
+
+    monkeypatch.setattr(orch, "written_files_block", block_then_purge)
+    await mgr._finalize_worker(w)
+
+    assert not _stamp_path(wid).exists()

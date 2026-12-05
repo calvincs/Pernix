@@ -2976,11 +2976,34 @@ class SessionManager:
     # trailing marker to keep the file from ballooning for verbose workers.
     _STAMP_MAX_CHARS = 8000
 
+    def _may_stamp(self, session: AgentSession) -> bool:
+        """False once the worker is being deleted or its incognito family is
+        being purged. Delete pops the session before its cancel unwinds and
+        unlinks the summary file; a stamp written after that would put the
+        worker's last text back on disk, past the purge."""
+        if self._sessions.get(session.session_id) is not session:
+            return False
+        try:
+            row = db.get_session(session.session_id)
+            if row is None:
+                return False
+            root = row.get("incognito_root")
+            if root:
+                root_row = row if root == session.session_id else db.get_session(root)
+                if root_row is None or root_row.get("purging_at"):
+                    return False
+        except Exception as e:  # noqa: BLE001 — unknown means do not write
+            logger.debug("stamp check failed for %s: %s", session.session_id[:12], e)
+            return False
+        return True
+
     async def _stamp_cancelled_worker(self, session: AgentSession) -> None:
         """Write a cancelled worker's stamp: a CANCELLED header, its last
         text and the files it wrote. Runs after the cancel settled and the
         parent was told, never before, so a failure here cannot hold either
         up. A report the worker wrote itself is left alone."""
+        if not self._may_stamp(session):
+            return
         try:
             await self._finalize_worker(session)
         except asyncio.CancelledError:
@@ -3093,6 +3116,10 @@ class SessionManager:
         _run_now = await asyncio.to_thread(_wreport.load_run, session.session_id)
         if (_run or {}).get("seq") != (_run_now or {}).get("seq"):
             logger.info("Worker %s: stamp skipped — a new run opened meanwhile", session.session_id[:12])
+            return
+        # A delete or purge can start during the awaits above.
+        if not await asyncio.to_thread(self._may_stamp, session):
+            logger.info("Worker %s: stamp skipped — the session is being deleted", session.session_id[:12])
             return
 
         def _write() -> None:
