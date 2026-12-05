@@ -1839,6 +1839,12 @@ async def run_agent(
     _length_continuation_count = 0
     LENGTH_CONTINUATION_LIMIT = 2
 
+    # A reply that spent the whole output budget on reasoning (finish_reason
+    # "length", no answer, no tool call) gets one retry per turn at low
+    # effort. Token counts of the failed tries feed the closing row.
+    _reasoning_cap_tokens: list[int] = []
+    _reasoning_low_next = False
+
     # Round-cap continuation (ARC-3 sweep finding #2): the 100-round ceiling
     # became the binding constraint on deep work — agents burn cognition
     # budgeting rounds and abandon debuggable paths near the cap. A turn that
@@ -2128,27 +2134,37 @@ async def run_agent(
         # _tried_fallback is declared before the outer loop (per-turn sticky).
         # If we already fell back this turn, skip straight to the fallback model
         # rather than re-attempting the rate-limited primary on every round.
-        outcome = await stream_with_failover(
-            client=client,
-            session_id=session_id,
-            emit=session.emit_event,
-            on_activity=session.touch,
-            messages=messages,
-            base_messages=payload.messages,
-            static_prefix_chars=payload.static_prefix_chars,
-            tools=stream_tools,
-            model=settings.fallback_model if _tried_fallback else model,
-            max_output_cap=payload.effective_max_output,
-            goal_id=session.active_goal_id,
-            sched_created_at=_sched_created_at,
-            sched_priority=_sched_priority,
-            tried_fallback=_tried_fallback,
-            requested_model=_routing_requested_model if _tried_fallback else effective_model,
-            failure_reason=_routing_failure_reason,
-            # Only worth surfacing while we can still act on it; once the
-            # budget is spent an overflow is just another fatal stream error.
-            surface_context_overflow=compaction.can_help_with_overflow,
-        )
+        # The retry after a reasoning-cap reply runs this one call at low
+        # effort, then the session's own effort comes back. Same model.
+        _low_effort_call = _reasoning_low_next
+        _reasoning_low_next = False
+        if _low_effort_call:
+            reasoning_mod.set_session_effort("low")
+        try:
+            outcome = await stream_with_failover(
+                client=client,
+                session_id=session_id,
+                emit=session.emit_event,
+                on_activity=session.touch,
+                messages=messages,
+                base_messages=payload.messages,
+                static_prefix_chars=payload.static_prefix_chars,
+                tools=stream_tools,
+                model=settings.fallback_model if _tried_fallback else model,
+                max_output_cap=payload.effective_max_output,
+                goal_id=session.active_goal_id,
+                sched_created_at=_sched_created_at,
+                sched_priority=_sched_priority,
+                tried_fallback=_tried_fallback,
+                requested_model=_routing_requested_model if _tried_fallback else effective_model,
+                failure_reason=_routing_failure_reason,
+                # Only worth surfacing while we can still act on it; once the
+                # budget is spent an overflow is just another fatal stream error.
+                surface_context_overflow=compaction.can_help_with_overflow,
+            )
+        finally:
+            if _low_effort_call:
+                reasoning_mod.set_session_effort(getattr(session, "reasoning_effort", None))
         _routing_requested_model = outcome.requested_model
         _routing_failure_reason = outcome.failure_reason
         _tried_fallback = outcome.tried_fallback
@@ -2236,6 +2252,46 @@ async def run_agent(
                 _stream_current_model,
                 len(collected_reasoning or ""),
             )
+            if getattr(settings, "reasoning_cap_retry", True):
+                _reasoning_cap_tokens.append(
+                    int(outcome.usage.completion_tokens) if outcome.usage else int(payload.effective_max_output or 0)
+                )
+                if len(_reasoning_cap_tokens) == 1:
+                    # One retry: a one-round note and low effort for the next
+                    # call only. Nothing of this round is saved; the note is
+                    # the only trace the model sees.
+                    _note_meta = {"ephemeral_rounds": 1}
+                    if _turn_user_msg_id is not None:
+                        _note_meta["ephemeral_turn"] = int(_turn_user_msg_id)
+                    await asyncio.to_thread(
+                        db.add_message,
+                        session_id,
+                        "system",
+                        "Harness note (not from the user): your last reply spent the whole output budget on "
+                        "reasoning and produced no answer and no tool call. Reason briefly now, then make one "
+                        "tool call or write the answer.",
+                        metadata=json.dumps(_note_meta),
+                    )
+                    _reasoning_low_next = True
+                    session.touch()
+                    tool_round += 1
+                    _rounds_spent += 1
+                    continue
+                # The retry ended the same way. Leave a row so a parent or the
+                # worker stamp has text to read, and end the turn with its own
+                # reason instead of a silent "complete".
+                _n = max(_reasoning_cap_tokens)
+                _cap_text = f"(no answer: the output budget was used up by reasoning twice, {_n} tokens each)"
+                await _save_turn_msg("assistant", _cap_text)
+                session.emit_event(
+                    {
+                        "type": "stream.done",
+                        "usage": _last_usage.__dict__ if _last_usage else {},
+                        "model": _stream_current_model,
+                    }
+                )
+                session.termination_reason = "reasoning_cap"
+                return
 
         # --- Length-truncation continuation ---
         if (
