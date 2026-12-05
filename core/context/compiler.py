@@ -15,7 +15,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 
 from config import settings
-from core.context.compaction import apply_view_pruning, exclude_orphans
+from core.context.compaction import apply_view_pruning, exclude_orphans, kept_root_id_of
 from core.context.tokens import get_estimator
 from core.llm import reasoning as reasoning_mod
 from core.llm.types import extract_tool_call_fields
@@ -1379,6 +1379,10 @@ def compile_context(
     # Find compaction boundary
     compaction_summary = None
     compacted_up_to = 0
+    # A turn root the marker passed over without summarizing it (a pasted
+    # document): shown verbatim on later turns until the next compaction
+    # folds it. Not pinned, so trim may still drop it under pressure.
+    kept_root_id: int | None = None
     has_compaction = False
     for msg in reversed(raw_messages):
         if msg["role"] == "compaction":
@@ -1389,7 +1393,8 @@ def compile_context(
                 raw_meta = msg.get("metadata") or msg.get("tool_calls") or "{}"
                 meta = json.loads(raw_meta)
                 compacted_up_to = int(meta.get("compacted_up_to", 0))
-            except (json.JSONDecodeError, TypeError, ValueError):
+                kept_root_id = kept_root_id_of(meta)
+            except (json.JSONDecodeError, TypeError, ValueError, AttributeError):
                 pass
             break
 
@@ -1450,6 +1455,7 @@ def compile_context(
             or _delivery_pending(m)
             # The live turn's ask survives compaction of its own rounds.
             or (turn_user_msg_id is not None and m["id"] == turn_user_msg_id and m["role"] == "user")
+            or (kept_root_id is not None and m["id"] == kept_root_id and m["role"] == "user")
         )
         and not (
             turn_user_msg_id is not None and m["role"] == "user" and m["id"] > turn_user_msg_id and not _is_injected(m)

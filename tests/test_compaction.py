@@ -136,10 +136,11 @@ def test_serialize_basic():
 def test_serialize_records_a_clipped_body():
     """A clipped body is still covered, but the omission is written down with
     a pointer — a prefix is never silently equated with the whole message."""
-    messages = [{"id": 7, "role": "user", "content": "x" * 9000}]
+    # One long body in the slice gets the widest clip (16,000, 2026-12-05).
+    messages = [{"id": 7, "role": "user", "content": "x" * 20000}]
     chunk = _chunk_slice(messages)[0]
     assert "session_read(7)" in chunk.text
-    assert chunk.clips == [{"msg_id": 7, "role": "user", "kept": 4000, "total": 9000}]
+    assert chunk.clips == [{"msg_id": 7, "role": "user", "kept": 16000, "total": 20000}]
 
 
 def test_serialize_chunks_instead_of_truncating():

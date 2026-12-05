@@ -342,6 +342,12 @@ _CHUNK_CHARS = 60_000
 # Per-body clips. Whatever they cut is written down with the row's id — a
 # prefix is not the message, and the coverage record has to say so.
 _BODY_CLIP_CHARS = 4_000
+# A long user/assistant body (a pasted document) gets a wider clip when the
+# slice holds only a few of them: the per-body limit is this total shared out
+# among the long bodies, between _BODY_CLIP_CHARS and _BODY_CLIP_MAX_CHARS.
+# 120k is two summarizer calls at _CHUNK_CHARS; _MAX_CHUNKS still bounds it.
+_CLIP_BUDGET_CHARS = 120_000
+_BODY_CLIP_MAX_CHARS = 16_000
 _TOOL_CLIP_CHARS = 2_000
 _ARG_CLIP_CHARS = 400
 # A compaction stalls the turn that called it, so bound the calls it may
@@ -382,6 +388,12 @@ class CompactionOutcome:
     in_turn: bool = False
 
 
+# Private flag on a slice row that stands in for the live turn's root user
+# message: it is counted as covered (so the boundary may pass it) but its
+# body is not given to the summarizer. The compiler keeps the row itself.
+_KEPT_VERBATIM = "_kept_verbatim"
+
+
 @dataclass
 class _Chunk:
     """One summarizer call's worth of COMPLETE message groups."""
@@ -410,7 +422,30 @@ def _clip(text: str, limit: int, msg_id, role: str, clips: list[dict]) -> str:
         return text
     clips.append({"msg_id": msg_id, "role": role, "kept": limit, "total": len(text)})
     where = f"session_read({msg_id})" if msg_id is not None else "search_sessions(query)"
-    return f"{text[:limit]} … [clipped {len(text) - limit} chars — {where} for the full body]"
+    # Head and tail: a document's conclusion, a log's final error and a
+    # reply's last line sit at the end, which a prefix cut always lost.
+    head = limit * 2 // 3
+    tail = limit - head
+    return (
+        f"{text[:head]} … [clipped {len(text) - limit} chars — {where} for the full body] … {text[len(text) - tail :]}"
+    )
+
+
+def _body_clip_limit(messages: list[dict]) -> int:
+    """Per-body clip for user/assistant rows in this slice.
+
+    A few long bodies share _CLIP_BUDGET_CHARS (up to _BODY_CLIP_MAX_CHARS
+    each); many fall back to _BODY_CLIP_CHARS, so the slice's total stays
+    bounded either way.
+    """
+    n_long = sum(
+        1
+        for m in messages
+        if m.get("role") in ("user", "assistant") and len(_text_of(m.get("content"))) > _BODY_CLIP_CHARS
+    )
+    if n_long == 0:
+        return _BODY_CLIP_CHARS
+    return max(_BODY_CLIP_CHARS, min(_BODY_CLIP_MAX_CHARS, _CLIP_BUDGET_CHARS // n_long))
 
 
 def _tool_calls_of(msg: dict) -> list[dict]:
@@ -469,7 +504,7 @@ def _call_status(tc: dict, results: dict) -> str:
     return "error" if body.startswith(("Error:", "ERROR", "error:")) else "ok"
 
 
-def _serialize_group(group: list[dict], clips: list[dict]) -> str:
+def _serialize_group(group: list[dict], clips: list[dict], body_limit: int = _BODY_CLIP_CHARS) -> str:
     """Render one atomic group: its rows, its tool identities, its ids."""
     head = group[0]
     calls = _tool_calls_of(head) if head.get("role") == "assistant" else []
@@ -484,14 +519,17 @@ def _serialize_group(group: list[dict], clips: list[dict]) -> str:
         body = _text_of(msg.get("content"))
         if msg is head and calls:
             if body.strip():
-                lines.append(f"[assistant {tag}] {_clip(body, _BODY_CLIP_CHARS, mid, role, clips)}")
+                lines.append(f"[assistant {tag}] {_clip(body, body_limit, mid, role, clips)}")
             for tc in calls:
                 lines.append(f"[tool_call {tag}] {_call_identity(tc)} -> {_call_status(tc, results)}")
         elif role == "tool":
             name = names.get(msg.get("tool_call_id", "")) or "tool"
             lines.append(f"[tool_result {tag} {name}] {_clip(body, _TOOL_CLIP_CHARS, mid, role, clips)}")
         else:
-            lines.append(f"[{role} {tag}] {_clip(body, _BODY_CLIP_CHARS, mid, role, clips)}")
+            if msg.get(_KEPT_VERBATIM):
+                lines.append(f"[{role} {tag}] (kept verbatim in the context, not summarized)")
+            else:
+                lines.append(f"[{role} {tag}] {_clip(body, body_limit, mid, role, clips)}")
     return "\n".join(lines)
 
 
@@ -529,9 +567,10 @@ def _chunk_slice(
     """
     chunks: list[_Chunk] = []
     current = _Chunk()
+    body_limit = _body_clip_limit([m for m in messages if not m.get(_KEPT_VERBATIM)])
     for group in _group_messages(messages):
         clips: list[dict] = []
-        text = _serialize_group(group, clips)
+        text = _serialize_group(group, clips, body_limit)
         ids = [m["id"] for m in group if m.get("id") is not None]
         if current.text and len(current.text) + len(text) + 1 > chunk_chars:
             chunks.append(current)
@@ -566,6 +605,20 @@ def _coverage_footer(covered: list[int], clips: list[dict], chunks_used: int, gr
     if groups_left:
         lines.append(f"{groups_left} later message group(s) were NOT summarized and remain in the live window.")
     return "\n".join(lines)
+
+
+def kept_root_id_of(meta: dict) -> int | None:
+    """The turn root a compaction marker passed over but kept verbatim, if any."""
+    if not isinstance(meta, dict):
+        return None
+    coverage = meta.get("coverage")
+    if not isinstance(coverage, dict):
+        return None
+    try:
+        value = coverage.get("kept_root_id")
+        return int(value) if value is not None else None
+    except (TypeError, ValueError):
+        return None
 
 
 async def compact_with_llm(
@@ -608,19 +661,36 @@ async def compact_with_llm(
     # added since it, carry its summary forward for merging, and never rewind
     # the pointer (which would re-summarize already-folded history).
     prev_compacted_up_to = 0
+    prev_kept_root_id: int | None = None
     if existing_summary is None:
         for m in reversed(raw):
             if m["role"] == "compaction":
                 existing_summary = m["content"]
                 try:
                     raw_meta = m.get("metadata") or m.get("tool_calls") or "{}"
-                    prev_compacted_up_to = int(json.loads(raw_meta).get("compacted_up_to", 0))
-                except (json.JSONDecodeError, TypeError, ValueError):
+                    meta = json.loads(raw_meta)
+                    prev_compacted_up_to = int(meta.get("compacted_up_to", 0))
+                    prev_kept_root_id = kept_root_id_of(meta)
+                except (json.JSONDecodeError, TypeError, ValueError, AttributeError):
                     prev_compacted_up_to = 0
                 break
 
     # Conversational messages not yet folded into a summary, oldest -> newest.
     convo = [m for m in raw if m["role"] not in _MARKER_ROLES and m["id"] > prev_compacted_up_to]
+
+    # A turn root the previous marker passed over but kept verbatim. Same turn:
+    # it stays kept (the new marker carries it). A later turn: summarize it
+    # now, or it would vanish when this marker replaces the old one.
+    carry_kept_root_id: int | None = None
+    refold_id: int | None = None
+    if prev_kept_root_id is not None and prev_kept_root_id <= prev_compacted_up_to:
+        if turn_user_msg_id is not None and prev_kept_root_id == turn_user_msg_id:
+            carry_kept_root_id = prev_kept_root_id
+        else:
+            kept_row = next((m for m in raw if m["id"] == prev_kept_root_id and m["role"] == "user"), None)
+            if kept_row is not None:
+                convo.insert(0, kept_row)
+                refold_id = prev_kept_root_id
 
     # Find compaction boundary: keep recent messages totaling keep_tokens
     keep_tokens = _resolve_keep_tokens(session_id, history_budget)
@@ -644,10 +714,30 @@ async def compact_with_llm(
         )
         boundary_idx = clamped
 
-    to_summarize = convo[:boundary_idx]
+    to_summarize = list(convo[:boundary_idx])
+    # The turn's root user message is never summarized (2026-12-05). A
+    # document pasted in the turn where compaction fires used to reach the
+    # summarizer as its first 4,000 characters and then leave the window for
+    # good on the next turn. As the last row of the slice it simply stays in
+    # the window; with rows after it, a one-line stand-in takes its place and
+    # the marker records it as kept, so the compiler keeps showing it.
+    root_pos = None
     if turn_user_msg_id is not None:
-        outcome.in_turn = any(m.get("id") == turn_user_msg_id for m in to_summarize[:-1])
-    if len(to_summarize) < 4:
+        root_pos = next(
+            (i for i, m in enumerate(to_summarize) if m.get("id") == turn_user_msg_id and m.get("role") == "user"),
+            None,
+        )
+        if root_pos is not None and root_pos == len(to_summarize) - 1:
+            to_summarize.pop()
+            root_pos = None
+        if root_pos is not None:
+            to_summarize[root_pos] = {**to_summarize[root_pos], _KEPT_VERBATIM: True}
+        outcome.in_turn = root_pos is not None
+    foldable = [m for m in to_summarize if not m.get(_KEPT_VERBATIM)]
+    # An earlier turn's kept root may be folded on its own: it can be most of
+    # the window, and leaving it for "enough rows" kept it there for turns.
+    refolding = refold_id is not None and any(m.get("id") == refold_id for m in foldable)
+    if len(foldable) < 4 and not refolding:
         # Not a failure: there is nothing older than the live turn that this
         # compactor is permitted to fold. Callers must not read this as the
         # compactor having tried and lost (see _CompactionController).
@@ -752,12 +842,18 @@ async def compact_with_llm(
             break
         last_summarized_id = mid
         original_count += 1
-    if last_summarized_id <= prev_compacted_up_to:
+    refolded = refold_id is not None and refold_id in covered_set and original_count > 0
+    if last_summarized_id <= prev_compacted_up_to and not refolded:
         logger.warning("Compaction covered nothing new (boundary would not advance), rejected")
         outcome.reason = COMPACTION_FAILED
         return False
+    # A refolded row sits below the old pointer; never move the pointer back.
+    last_summarized_id = max(last_summarized_id, prev_compacted_up_to)
 
     covered_prefix = [m["id"] for m in to_summarize[:original_count]]
+    kept_root_id = carry_kept_root_id
+    if root_pos is not None and turn_user_msg_id in covered_prefix:
+        kept_root_id = turn_user_msg_id
     kept_clips = [c for c in clips if c.get("msg_id") in covered_set]
     groups_left = len(all_groups) - len(_group_messages(to_summarize[:original_count]))
     summary += _coverage_footer(covered_prefix, kept_clips, chunks_used, groups_left)
@@ -781,6 +877,7 @@ async def compact_with_llm(
             "groups_deferred": groups_left,
             "clipped": kept_clips[:_META_CLIPS],
             "clipped_total": len(kept_clips),
+            **({"kept_root_id": kept_root_id} if kept_root_id is not None else {}),
         },
     )
 
