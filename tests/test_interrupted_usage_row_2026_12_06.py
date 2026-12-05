@@ -69,8 +69,20 @@ def _rows(sid):
         ]
 
 
-async def _cancel_when_hanging(client, sid):
-    task = asyncio.create_task(stream_with_failover(**_kwargs(client, sid)))
+async def _settled_rows(sid, want=1, timeout=3.0):
+    """The row is written off-loop after the cancel; wait for it."""
+    deadline = asyncio.get_running_loop().time() + timeout
+    rows = _rows(sid)
+    while len(rows) < want and asyncio.get_running_loop().time() < deadline:
+        await asyncio.sleep(0.02)
+        rows = _rows(sid)
+    return rows
+
+
+async def _cancel_when_hanging(client, sid, **overrides):
+    kwargs = _kwargs(client, sid)
+    kwargs.update(overrides)
+    task = asyncio.create_task(stream_with_failover(**kwargs))
     await asyncio.wait_for(client.reached_hang.wait(), 5)
     task.cancel()
     with pytest.raises(asyncio.CancelledError):
@@ -86,11 +98,11 @@ async def test_cancel_after_output_writes_one_interrupted_row():
         ]
     )
     await _cancel_when_hanging(client, sid)
-    rows = _rows(sid)
+    rows = await _settled_rows(sid)
     assert len(rows) == 1
     row = rows[0]
     assert row["failure_reason"] == "interrupted"
-    assert row["source"] == "provider"
+    assert row["source"] == "estimate"
     assert row["model"] == "test/model"
     assert row["prompt_tokens"] > 0
     assert row["completion_tokens"] > 0
@@ -101,6 +113,7 @@ async def test_cancel_before_any_output_writes_no_row():
     sid = db.create_session(title="interrupted-empty")
     client = _HangingClient([])
     await _cancel_when_hanging(client, sid)
+    await asyncio.sleep(0.2)
     assert _rows(sid) == []
 
 
@@ -113,6 +126,7 @@ async def test_cancel_after_usage_frame_does_not_write_twice():
         ]
     )
     await _cancel_when_hanging(client, sid)
+    await asyncio.sleep(0.2)
     rows = _rows(sid)
     assert len(rows) == 1
     assert rows[0]["failure_reason"] is None
@@ -158,7 +172,35 @@ async def test_interrupted_row_carries_the_price(monkeypatch):
     sid = db.create_session(title="interrupted-paid")
     client = _HangingClient([StreamEvent(type=StreamEventType.TOKEN, content="partial answer")])
     await _cancel_when_hanging(client, sid)
+    await _settled_rows(sid)
     with db.connect_sessions() as conn:
         cost = conn.execute("SELECT cost_estimate FROM token_usage WHERE session_id = ?", (sid,)).fetchone()[0]
     assert cost == 0.25
     assert seen["args"][0] == "test/model" and seen["args"][2] > 0
+
+
+async def test_a_failover_keeps_its_reason():
+    sid = db.create_session(title="interrupted-failover")
+    client = _HangingClient([StreamEvent(type=StreamEventType.TOKEN, content="partial")])
+    await _cancel_when_hanging(client, sid, tried_fallback=True, failure_reason="provider_stream_error")
+    rows = await _settled_rows(sid)
+    assert len(rows) == 1
+    assert rows[0]["failure_reason"] == "provider_stream_error"
+
+
+async def test_the_cancel_is_not_held_up_by_the_row(monkeypatch):
+    import threading
+
+    gate = threading.Event()
+
+    def slow(**kwargs):
+        gate.wait(5)
+
+    monkeypatch.setattr("db.models.add_token_usage", slow)
+    sid = db.create_session(title="interrupted-slow-db")
+    client = _HangingClient([StreamEvent(type=StreamEventType.TOKEN, content="partial")])
+    loop = asyncio.get_running_loop()
+    t0 = loop.time()
+    await _cancel_when_hanging(client, sid)
+    assert loop.time() - t0 < 1.0
+    gate.set()

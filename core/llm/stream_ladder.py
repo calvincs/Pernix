@@ -238,9 +238,9 @@ def _note_egress(session_id: str, model: str, provider: str, *, failover: bool =
 
 def _record_interrupted_usage(
     *,
-    client,
     session_id: str,
     model: str,
+    provider: str,
     messages: list[dict],
     tools,
     content: str,
@@ -249,11 +249,14 @@ def _record_interrupted_usage(
     goal_id: int | None,
     requested_model: str,
     tried_fallback: bool,
+    failure_reason: str | None,
 ) -> None:
     """Write one estimated usage row for a call stopped mid-stream.
 
-    Synchronous on purpose: it runs inside the CancelledError handler, where
-    an await could be cancelled again. Never raises; the cancel must go on.
+    Runs in the default executor, handed off from the CancelledError
+    handler without being awaited: counting a long prompt and the SQLite
+    write stay off the event loop, and the cancel is never held up. Never
+    raises.
     """
     try:
         import json
@@ -277,15 +280,27 @@ def _record_interrupted_usage(
             completion_tokens=completion_tokens,
             total_tokens=prompt_tokens + completion_tokens,
             cost_estimate=estimate_cost(model, prompt_tokens, completion_tokens),
-            source="provider",
-            provider=serving_provider(client, model),
+            source="estimate",
+            provider=provider,
             goal_id=goal_id,
             requested_model=requested_model,
             routing_reason="automatic_failover" if tried_fallback else "selected",
-            failure_reason="interrupted",
+            # A failover keeps the reason the ladder switched for, as the
+            # provider rows do; otherwise the stop itself is the reason.
+            failure_reason=(failure_reason if tried_fallback and failure_reason else "interrupted"),
         )
     except Exception as e:
         logger.debug("interrupted usage row skipped: %s", type(e).__name__)
+
+
+def _schedule_interrupted_usage(client, **kwargs) -> None:
+    """Hand the interrupted-usage row to the executor; never raises."""
+    try:
+        kwargs["provider"] = serving_provider(client, kwargs["model"])
+        loop = asyncio.get_running_loop()
+        loop.run_in_executor(None, lambda: _record_interrupted_usage(**kwargs))
+    except Exception as e:
+        logger.debug("interrupted usage row not scheduled: %s", type(e).__name__)
 
 
 async def stream_with_failover(
@@ -451,18 +466,20 @@ async def stream_with_failover(
             # usage frame, which only comes at stream end. Without this the
             # tokens it already spent, paid ones included, go unrecorded.
             if not usage_row_written and (content or reasoning or tool_calls):
-                _record_interrupted_usage(
-                    client=client,
+                usage_row_written = True
+                _schedule_interrupted_usage(
+                    client,
                     session_id=session_id,
                     model=current_model,
-                    messages=current_messages,
+                    messages=list(current_messages),
                     tools=tools,
                     content=content,
                     reasoning=reasoning,
-                    tool_calls=tool_calls,
+                    tool_calls=list(tool_calls),
                     goal_id=goal_id,
                     requested_model=requested_model,
                     tried_fallback=tried_fallback,
+                    failure_reason=failure_reason,
                 )
             raise
 
