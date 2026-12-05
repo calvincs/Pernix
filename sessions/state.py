@@ -335,6 +335,13 @@ class AgentSession:
     # (settings.shell_user_interrupt_after_s). Read from tool threads; a plain
     # int is enough because only the event loop writes it.
     user_steer_seq: int = 0
+    # Bumped by notify_parent after a worker's message reached this session.
+    # A blocking await_workers compares it with the value it started with and
+    # returns, so the model reads the message instead of waiting on, deaf.
+    worker_notify_seq: int = 0
+    # True while a blocking await_workers call is polling for this session.
+    # notify_parent reads it only to word its reply.
+    blocking_await_active: bool = False
 
     # Monotonic-ish timestamp of the last "workers appear stalled" warning
     # emitted by orchestration.await_workers, which logs at most once a minute.

@@ -1285,7 +1285,11 @@ def await_workers(
     suspend: bool = False,
     _context: dict | None = None,
 ) -> str:
-    """Wait for workers to complete. By default blocks until all done (or timeout).
+    """Wait for workers to complete.
+
+    Blocking mode returns when all are done, on the first finished worker
+    (await_return_on_first, min_done == 0, more than one watched), on a
+    worker's notify_parent, or on a user message — whichever comes first.
 
     worker_ids: optional list of specific worker IDs to watch. Defaults to all
         workers spawned by this session.
@@ -1296,7 +1300,8 @@ def await_workers(
         scout turn) once all watched workers complete. Use with spawn_worker
         auto_resume_parent=True for full async delegation (Gap 2).
 
-    When suspend=False: blocks via polling (3s intervals, max 30 minutes).
+    When suspend=False: blocks via polling (3s intervals, max 30 minutes),
+        returning early as described above.
     When suspend=True: returns immediately after registering the watch-set.
     """
     ctx = _context or {}
@@ -1310,6 +1315,10 @@ def await_workers(
     parent = manager.get(parent_id)
     if not parent:
         return "No workers to wait for."
+    # Taken before any waiting, so a message that lands during the start-up
+    # drains below still wakes the blocking wait.
+    notify_seq0 = getattr(parent, "worker_notify_seq", 0)
+    steer_seq0 = getattr(parent, "user_steer_seq", 0)
 
     # Race #1 (worker_ids.append queued on event loop): spawn_worker uses
     # loop.call_soon_threadsafe to append to parent.worker_ids. The append
@@ -1449,6 +1458,10 @@ def await_workers(
     max_wait = 1800  # 30 minutes
     start = time.time()
     effective_min_done = max(0, min_done)
+    # A blocking wait used to hear nothing for up to 30 minutes: not a
+    # worker's notify_parent, not the user's message, not the first worker
+    # that finished. It now returns on each of those so the model can act.
+    return_on_first = bool(getattr(settings, "await_return_on_first", True))
 
     # Touch the parent session so its idle_seconds reflects that work IS
     # happening, even though there's no user/LLM activity. The reaper
@@ -1457,7 +1470,88 @@ def await_workers(
     # background ref is the primary defense; this is the secondary one, and
     # it keeps diagnostic queries that read idle_seconds honest.)
     parent.touch()
+    parent.blocking_await_active = True
+    try:
+        return _blocking_wait(
+            parent,
+            manager,
+            worker_ids=worker_ids,
+            effective_min_done=effective_min_done,
+            stale_threshold=stale_threshold,
+            return_on_first=return_on_first,
+            notify_seq0=notify_seq0,
+            steer_seq0=steer_seq0,
+            loop=loop,
+            start=start,
+            max_wait=max_wait,
+            _context=_context,
+        )
+    finally:
+        parent.blocking_await_active = False
 
+
+# Poll interval of the blocking wait. A module constant so tests can shorten it.
+_AWAIT_POLL_S = 3
+
+
+def _await_result(worker_snapshot: list, done_ids: set, _context: dict | None) -> str:
+    """check_workers for the watched set plus a warning line per finished
+    worker that failed, was cancelled or left nothing. Only finished workers
+    are judged: a running worker has no output yet, which is not a failure."""
+    fail_ids = []
+    empty_ids = []
+    from sessions.manager import get_manager
+
+    manager = get_manager()
+    for wid in worker_snapshot:
+        if wid not in done_ids:
+            continue
+        w = manager.get(wid)
+        if w and w.error:
+            fail_ids.append(wid)
+        elif not _worker_has_output(wid):
+            empty_ids.append(wid)
+    result = check_workers(_context=_context, _filter_ids=worker_snapshot)
+    if fail_ids:
+        result += f"\n⚠ {len(fail_ids)} FAILED: {', '.join(fail_ids)} — call get_worker_result on each for its task and next step."
+    if empty_ids:
+        ends = {wid: _silent_end(wid)[0] for wid in empty_ids}
+        cancelled_ids = [wid for wid in empty_ids if ends[wid] == "cancelled"]
+        worked_ids = [wid for wid in empty_ids if ends[wid] == "worked"]
+        nothing_ids = [wid for wid in empty_ids if ends[wid] == "empty"]
+        if cancelled_ids:
+            result += (
+                f"\n⚠ {len(cancelled_ids)} CANCELLED before writing a result: {', '.join(cancelled_ids)} — "
+                "stopped by the user or the parent, NOT a failure. Its work so far stands: call "
+                "get_worker_result to see what it did, resume_worker to continue it."
+            )
+        if worked_ids:
+            result += (
+                f"\n⚠ {len(worked_ids)} ended without a written result: {', '.join(worked_ids)} — it did "
+                "work (see the tool-call counts above). Call get_worker_result for what it did and how it ended."
+            )
+        if nothing_ids:
+            result += f"\n⚠ {len(nothing_ids)} produced NO OUTPUT: {', '.join(nothing_ids)} — call get_worker_result on each for its task and next step."
+    return result
+
+
+def _blocking_wait(
+    parent,
+    manager,
+    *,
+    worker_ids,
+    effective_min_done: int,
+    stale_threshold: int,
+    return_on_first: bool,
+    notify_seq0: int,
+    steer_seq0: int,
+    loop,
+    start: float,
+    max_wait: int,
+    _context: dict | None,
+) -> str:
+    """The polling half of await_workers (suspend=False)."""
+    done_at_start: set | None = None
     while time.time() - start < max_wait:
         # Snapshot to avoid RuntimeError from concurrent event-loop appends.
         if worker_ids:
@@ -1470,6 +1564,7 @@ def await_workers(
         done_count = 0
         pending_count = 0
         stalled = []
+        done_ids: set = set()
         # Stale detection only applies to states where the worker is in an
         # interactive tool-call/LLM-streaming loop. Post-terminal states
         # (FINALIZING runs reflect/eval/distill, COMPACTING runs context
@@ -1497,6 +1592,7 @@ def await_workers(
             w = manager.get(wid)
             if w is None:
                 done_count += 1  # reaped = done
+                done_ids.add(wid)
                 continue
             v2 = sv2._current_state(w)
             # Has the worker actually completed at least one turn?
@@ -1514,6 +1610,7 @@ def await_workers(
             # AWAITING_USER is explicitly NOT terminal.
             if v2 is sv2.SessionStateV2.IDLE_READY and has_started:
                 done_count += 1
+                done_ids.add(wid)
                 continue
             # A worker whose spawn FAILED never starts a turn, so has_started
             # stays False and it sat here as "pending" until the caller's
@@ -1523,6 +1620,7 @@ def await_workers(
             # one place that did not.
             if v2 is sv2.SessionStateV2.IDLE_READY and (w.error or w.termination_reason):
                 done_count += 1
+                done_ids.add(wid)
                 continue
             pending_count += 1
             if v2 in STALE_GATED_STATES:
@@ -1532,40 +1630,38 @@ def await_workers(
 
         all_done = pending_count == 0
         min_satisfied = effective_min_done > 0 and done_count >= effective_min_done
+        # Workers already finished on the first pass do not count as news:
+        # calling again after a partial return must wait for the NEXT one.
+        if done_at_start is None:
+            done_at_start = set(done_ids)
+        total = len(worker_snapshot)
+        remaining = total - done_count
 
         if all_done or min_satisfied:
-            fail_ids = []
-            empty_ids = []
-            for wid in worker_snapshot:
-                w = manager.get(wid)
-                if w and w.error:
-                    fail_ids.append(wid)
-                elif not _worker_has_output(wid):
-                    empty_ids.append(wid)
-            result = check_workers(_context=_context, _filter_ids=worker_snapshot)
+            result = _await_result(worker_snapshot, done_ids, _context)
             if min_satisfied and not all_done:
-                result = f"[Partial: {done_count}/{len(worker_snapshot)} done]\n" + result
-            if fail_ids:
-                result += f"\n⚠ {len(fail_ids)} FAILED: {', '.join(fail_ids)} — call get_worker_result on each for its task and next step."
-            if empty_ids:
-                ends = {wid: _silent_end(wid)[0] for wid in empty_ids}
-                cancelled_ids = [wid for wid in empty_ids if ends[wid] == "cancelled"]
-                worked_ids = [wid for wid in empty_ids if ends[wid] == "worked"]
-                nothing_ids = [wid for wid in empty_ids if ends[wid] == "empty"]
-                if cancelled_ids:
-                    result += (
-                        f"\n⚠ {len(cancelled_ids)} CANCELLED before writing a result: {', '.join(cancelled_ids)} — "
-                        "stopped by the user or the parent, NOT a failure. Its work so far stands: call "
-                        "get_worker_result to see what it did, resume_worker to continue it."
-                    )
-                if worked_ids:
-                    result += (
-                        f"\n⚠ {len(worked_ids)} ended without a written result: {', '.join(worked_ids)} — it did "
-                        "work (see the tool-call counts above). Call get_worker_result for what it did and how it ended."
-                    )
-                if nothing_ids:
-                    result += f"\n⚠ {len(nothing_ids)} produced NO OUTPUT: {', '.join(nothing_ids)} — call get_worker_result on each for its task and next step."
+                result = f"[Partial: {done_count}/{total} done]\n" + result
             return result
+
+        if getattr(parent, "worker_notify_seq", 0) != notify_seq0:
+            return (
+                "[Partial: a worker sent a message; it is in your context]\n"
+                + _await_result(worker_snapshot, done_ids, _context)
+                + f"\n{remaining} worker(s) still running: call await_workers again to keep waiting."
+            )
+        if getattr(parent, "user_steer_seq", 0) != steer_seq0:
+            return (
+                "[Interrupted: the user sent a message]\n"
+                + _await_result(worker_snapshot, done_ids, _context)
+                + f"\n{remaining} worker(s) still running. Read the user's message first."
+            )
+        if return_on_first and effective_min_done == 0 and total > 1 and (done_ids - done_at_start):
+            return (
+                f"[Partial: {done_count}/{total} done]\n"
+                + _await_result(worker_snapshot, done_ids, _context)
+                + f"\n{remaining} worker(s) still running: read the finished result(s) now, then call "
+                "await_workers again for the rest."
+            )
 
         if stalled:
             # Only abandon the wave when every pending worker is stalled.
@@ -1611,21 +1707,26 @@ def await_workers(
             # loop is genuinely wedged; fall back to a thread-side sleep so the
             # caller doesn't die — the next iteration will re-check workers.
             try:
-                asyncio.run_coroutine_threadsafe(asyncio.sleep(3), loop).result(30)
+                asyncio.run_coroutine_threadsafe(asyncio.sleep(_AWAIT_POLL_S), loop).result(30)
             except TimeoutError:
                 logger.warning(
                     "await_workers: event-loop sleep exceeded 30s — loop "
                     "appears wedged. Falling back to thread sleep."
                 )
-                time.sleep(3)
+                time.sleep(_AWAIT_POLL_S)
         else:
-            time.sleep(3)
+            time.sleep(_AWAIT_POLL_S)
         # Refresh activity stamp every poll so the reaper's idle_seconds
         # check stays current. (Backup to any background_ref the caller
         # holds — covers callers that hold none.)
         parent.touch()
 
-    return f"Timeout after {max_wait}s.\n" + check_workers(_context=_context)
+    return (
+        f"Timeout after {max_wait}s.\n"
+        + check_workers(_context=_context)
+        + "\nPrefer await_workers(suspend=True) for long work: it spends no time waiting and resumes "
+        "you when the workers finish."
+    )
 
 
 # How long the off-loop caller waits for a steer before giving up on it. A
@@ -2166,9 +2267,10 @@ def notify_parent(
 
     Routing is state-aware (mirrors message_worker in reverse):
       * Parent IDLE_READY / AWAITING_WORKERS / AWAITING_USER → manager.prompt()
-        starts a new turn with the notification as its message.
-      * Parent mid-turn (SCOUTING/PROCESSING/etc.) → direct DB injection so the
-        parent sees it on its next compile_context call without a new turn.
+        with origin="worker" starts (or queues) a turn for the notification.
+      * Parent mid-turn (SCOUTING/PROCESSING/etc.) → manager.steer() with
+        origin="worker": an injected correction the parent reads before its
+        next model call. A parent blocked in await_workers is woken for it.
       * No parent → returns an error.
 
     Only callable from worker sessions (not in any denied_session_types set).
@@ -2190,37 +2292,82 @@ def notify_parent(
     if not parent:
         return f"Error: parent session {parent_id[:8]} not found (may have been reaped)"
 
-    full_msg = message
+    # Always labelled: the parent must be able to tell a worker's words from
+    # the user's, and readers of old rows key on this prefix.
+    full_msg = f"[Worker {session_id[:8]} notification]\n{message}"
     if findings_summary:
-        full_msg = f"[Worker {session_id[:8]} notification]\n" f"{message}\n\n" f"Findings: {findings_summary}"
+        full_msg += f"\n\nFindings: {findings_summary}"
 
     from sessions import state_v2 as sv2
 
     parent_v2 = sv2._current_state(parent)
     loop = ctx.get("_loop")
+    if not loop:
+        return "Error: no event loop in context — cannot deliver to the parent"
 
     idle_states = (
         sv2.SessionStateV2.IDLE_READY,
         sv2.SessionStateV2.AWAITING_WORKERS,
         sv2.SessionStateV2.AWAITING_USER,
     )
+    # Mid-turn, the message goes through steer — the same path a user's
+    # correction takes — so it is stamped injected/pending, the compiler shows
+    # it in the live turn and it is marked consumed once a model call read it.
+    # A bare user row written here used to be hidden by the compiler and later
+    # read as an orphan that opened a stale turn. Idle, it starts (or queues)
+    # a turn of its own, marked as a worker's so nothing takes it for the user.
     if parent_v2 in idle_states:
-        if not loop:
-            return "Error: no event loop in context — cannot schedule parent prompt"
-        asyncio.run_coroutine_threadsafe(manager.prompt(parent_id, full_msg), loop)
-        return f"Notification sent to parent {parent_id[:8]} (will start new turn)"
+        delivery = manager.prompt(parent_id, full_msg, origin="worker")
     else:
-        # Mid-turn injection — visible on next compile_context
-        db.add_message(parent_id, "user", full_msg)
-        parent.emit_event(
-            {
-                "type": "message.injected",
-                "source": "notify_parent",
-                "worker_id": session_id,
-                "preview": full_msg[:120],
-            }
+        delivery = manager.steer(parent_id, full_msg, origin="worker")
+
+    try:
+        current_loop = asyncio.get_running_loop()
+    except RuntimeError:
+        current_loop = None
+    if current_loop is loop:
+        # On the loop the outcome cannot be awaited without deadlocking on the
+        # parent's lock; deliver detached and say so.
+        async def _detached() -> None:
+            try:
+                await delivery
+                parent.worker_notify_seq += 1
+            except Exception as e:  # noqa: BLE001 — logged, the worker already returned
+                logger.warning("notify_parent: detached delivery to %s failed: %s", parent_id[:8], e)
+
+        manager._spawn_detached(_detached(), "notify-parent")
+        return f"Queued for parent {parent_id[:8]}; not yet confirmed delivered."
+
+    future = asyncio.run_coroutine_threadsafe(delivery, loop)
+    try:
+        result = future.result(timeout=STEER_DELIVERY_TIMEOUT)
+    except TimeoutError:
+        future.cancel()
+        return (
+            f"Error: message to parent {parent_id[:8]} was NOT delivered — the delivery timed out "
+            f"after {STEER_DELIVERY_TIMEOUT}s and has been cancelled. Retrying is safe."
         )
-        return f"Message injected into parent {parent_id[:8]} (visible next tool round)"
+    # steer returns a dict, prompt an Admission.
+    if isinstance(result, dict):
+        status, reason = result.get("status"), result.get("reason") or ""
+    else:
+        status, reason = getattr(result, "outcome", ""), getattr(result, "reason", "") or ""
+    if status == "rejected":
+        return f"Refused: the parent did not take the message ({reason}). It is safe to send it again."
+
+    # Bumped only after the row exists, so a woken await always finds it.
+    # steer and prompt emit their own events.
+    parent.worker_notify_seq += 1
+    if status == "injected":
+        if parent.blocking_await_active:
+            return (
+                f"Delivered to parent {parent_id[:8]}: the parent is waiting on workers and is woken "
+                "for it; it reads the message before its next model call."
+            )
+        return f"Delivered to parent {parent_id[:8]}: the parent reads it before its next model call."
+    if status == "started":
+        return f"Delivered to parent {parent_id[:8]}: it starts a new parent turn."
+    return f"Queued for parent {parent_id[:8]}: it reads the message when its current turn ends."
 
 
 def register(reg) -> None:
@@ -2389,11 +2536,12 @@ def register(reg) -> None:
         name="await_workers",
         func=await_workers,
         description=(
-            "Wait for workers to complete. Three modes: "
-            "(1) Default: blocks via 3s polling up to 30 minutes. "
-            "(2) worker_ids + min_done: unblock as soon as N specific workers finish. "
-            "(3) suspend=True: exit agent loop immediately; parent auto-resumes once all "
-            "watched workers complete (requires spawn_worker auto_resume_parent=True)."
+            "Wait for workers to complete. Prefer suspend=True: it exits the agent loop at once, "
+            "spends no time waiting, and you are resumed when all watched workers finish "
+            "(spawn them with auto_resume_parent=True). "
+            "Blocking mode (default) returns on the FIRST finished worker, a worker's message or a "
+            "user message, and says how many are still running; call it again to keep waiting. "
+            "worker_ids + min_done: return once N of those workers finish."
         ),
         parameters={
             "type": "object",
@@ -2427,7 +2575,8 @@ def register(reg) -> None:
         description=(
             "Push a message or findings summary from this worker up to the parent session. "
             "Use when you discover something the parent needs immediately, before all workers finish. "
-            "Parent idle → starts new turn. Parent busy → injects into its context."
+            "Parent idle → starts a new turn. Parent busy → it reads the message before its next "
+            "model call; a parent waiting in await_workers is woken for it."
         ),
         parameters={
             "type": "object",

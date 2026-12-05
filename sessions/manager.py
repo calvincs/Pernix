@@ -1903,7 +1903,15 @@ class SessionManager:
                 live
                 and current in {sv2.S.SCOUTING, sv2.S.PROCESSING, sv2.S.COMPACTING, sv2.S.PAUSE_REQUESTED, sv2.S.PAUSED}
             ) or current is sv2.S.AWAITING_WORKERS:
-                meta = {"injected": True, "delivery_kind": "correction", "delivery_status": "pending"}
+                # origin tells a worker's message apart from a person's: both
+                # are corrections to the live turn, but only one came from the
+                # user, and the readers that judge the user's intent need that.
+                meta = {
+                    "injected": True,
+                    "delivery_kind": "correction",
+                    "delivery_status": "pending",
+                    "origin": origin,
+                }
                 if session.current_turn_user_msg_id is not None:
                     meta["parent_user_msg_id"] = session.current_turn_user_msg_id
                 mid = db.add_message(session_id, "user", message, metadata=json.dumps(meta))
