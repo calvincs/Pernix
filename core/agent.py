@@ -60,7 +60,11 @@ _MUTATING_TOOLS = frozenset({"file_write", "file_edit", "multiedit", "repl", "ba
 # cycle when it does not (first live terminal run, 2026-11-18: a model paging
 # through a reference pane was told "You are repeating tool calls (terminal)"
 # and abandoned a working session).
-_OUTPUT_COMPARED_TOOLS = frozenset({"bash", "terminal", "browser"})
+# await_workers / check_workers: a partial wait returns early by design, so
+# the next identical call is the expected follow-up (live check 2026-12-05:
+# the second await_workers() after "[Partial: 1/2 done]" drew a false
+# "You are repeating tool calls" note).
+_OUTPUT_COMPARED_TOOLS = frozenset({"bash", "terminal", "browser", "await_workers", "check_workers"})
 
 # Empirically-verified tool-name hallucinations with compatible argument schemas.
 # Rewrite silently (logged) instead of burning a round on the difflib hint path.
