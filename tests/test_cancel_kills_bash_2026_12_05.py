@@ -3,8 +3,8 @@
 1. Cancelling a turn must kill the bash process group, including when the
    cancel lands after the pool thread entered bash but before the child was
    registered on the session (nothing to kill yet, so it ran to its own end).
-2. The tool row the model sees for a user cancel must say the user stopped
-   it. "Error: tool call cancelled before it returned." read like a flaky
+2. The tool row the model sees for a cancel must say the call was stopped
+   on purpose and not to re-run it. "Error: tool call cancelled before it returned." read like a flaky
    tool, and the model re-ran the same command on its next turn.
 """
 
@@ -18,7 +18,7 @@ import time
 
 import pytest
 
-from core.agent import USER_CANCEL_STUB, _is_user_cancel, _stub_unanswered_calls
+from core.agent import CANCEL_STUB, _is_session_cancel, _stub_unanswered_calls
 from core.tools.builtin import core_tools
 from core.tools.executor import _execute_single
 from core.tools.registry import ToolRegistry
@@ -103,8 +103,8 @@ def test_cancel_before_the_call_spawns_nothing(tmp_path, monkeypatch):
     ev = threading.Event()
     ev.set()
     out, meta = core_tools.bash("touch spawned; sleep 30", _context={"_cancel_event": ev})
-    assert out.startswith("[cancelled by the user")
-    assert meta["cancelled_by_user"] is True and meta["was_error"] is False
+    assert out.startswith("[cancelled after")
+    assert meta["cancelled"] is True and meta["was_error"] is False
     time.sleep(0.3)
     assert not list(tmp_path.rglob("spawned")), "a child was spawned after the cancel"
 
@@ -136,7 +136,7 @@ def test_cancel_between_spawn_and_register_still_kills(tmp_path, monkeypatch):
     t0 = time.monotonic()
     out, meta = core_tools.bash("sleep 30; echo done", _context={"session_id": "x", "_cancel_event": ev})
     assert time.monotonic() - t0 < 15
-    assert out.startswith("[cancelled by the user")
+    assert out.startswith("[cancelled after")
     assert meta["was_error"] is False
     assert _wait_gone(session.procs[0].pid, 2), "the child outlived the cancel"
 
@@ -159,12 +159,12 @@ def test_session_cancel_flag_stops_a_running_command(tmp_path, monkeypatch):
     t0 = time.monotonic()
     out, meta = core_tools.bash("echo started; touch ready; sleep 30", _context={"session_id": "x"})
     assert time.monotonic() - t0 < 25
-    assert out.startswith("[cancelled by the user after")
+    assert out.startswith("[cancelled after")
     assert "started" in out, "partial output is kept"
     assert _wait_gone(session.procs[0].pid, 2)
 
 
-async def test_user_cancel_stub_says_the_user_stopped_it():
+async def test_cancel_stub_says_it_was_stopped():
     saved = []
 
     async def _save(role, content, **kw):
@@ -172,12 +172,12 @@ async def test_user_cancel_stub_says_the_user_stopped_it():
         return 1
 
     calls = [{"tc": {"id": "x", "name": "bash"}}, {"tc": {"id": "y", "name": "bash"}}]
-    await _stub_unanswered_calls(calls, save_turn_msg=_save, exc=asyncio.CancelledError(), user_cancel=True)
+    await _stub_unanswered_calls(calls, save_turn_msg=_save, exc=asyncio.CancelledError(), session_cancel=True)
     assert [(r, i) for r, _, i, _ in saved] == [("tool", "x"), ("tool", "y")]
     for _, content, _, meta in saved:
-        assert content == USER_CANCEL_STUB
-        assert "Do not run it again" in content
-        assert meta == {"was_error": False, "aborted": True, "cancelled_by_user": True}
+        assert content == CANCEL_STUB
+        assert "Do not run it again" in content and "The call was stopped" in content
+        assert meta == {"was_error": False, "aborted": True, "cancelled": True}
 
 
 async def test_shutdown_cancel_keeps_the_error_stub():
@@ -191,17 +191,17 @@ async def test_shutdown_cancel_keeps_the_error_stub():
     assert saved == [("Error: tool call cancelled before it returned.", {"was_error": True, "aborted": True})]
 
 
-def test_user_cancel_is_told_apart_from_shutdown(monkeypatch):
+def test_session_cancel_is_told_apart_from_shutdown(monkeypatch):
     from types import SimpleNamespace
 
     from sessions.manager import get_manager
 
     mgr = get_manager()
     monkeypatch.setattr(mgr, "shutting_down", False)
-    assert _is_user_cancel(SimpleNamespace(cancel_requested=True))
-    assert not _is_user_cancel(SimpleNamespace(cancel_requested=False))
+    assert _is_session_cancel(SimpleNamespace(cancel_requested=True))
+    assert not _is_session_cancel(SimpleNamespace(cancel_requested=False))
     monkeypatch.setattr(mgr, "shutting_down", True)
-    assert not _is_user_cancel(SimpleNamespace(cancel_requested=True))
+    assert not _is_session_cancel(SimpleNamespace(cancel_requested=True))
 
 
 async def test_stubbed_cancel_compiles_as_one_paired_round():
@@ -219,7 +219,7 @@ async def test_stubbed_cancel_compiles_as_one_paired_round():
         return db.add_message(sid, role, content, tool_call_id=kw.get("tool_call_id"), metadata=kw.get("metadata"))
 
     await _stub_unanswered_calls(
-        [{"tc": {"id": "c1", "name": "bash"}}], save_turn_msg=_save, exc=asyncio.CancelledError(), user_cancel=True
+        [{"tc": {"id": "c1", "name": "bash"}}], save_turn_msg=_save, exc=asyncio.CancelledError(), session_cancel=True
     )
     db.add_message(sid, "user", "what happened?")
 
@@ -230,4 +230,4 @@ async def test_stubbed_cancel_compiles_as_one_paired_round():
     assert len(tool_rows) == 1, "exactly one tool row answers the cancelled call"
     i, row = tool_rows[0]
     assert i == call_idx[0] + 1
-    assert "cancelled by the user" in str(row.get("content"))
+    assert "cancelled before it finished" in str(row.get("content"))

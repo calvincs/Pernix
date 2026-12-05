@@ -1605,7 +1605,7 @@ def _get_session_from_context(ctx: dict | None):
 
 
 class _BashCancelled(Exception):
-    """The user cancelled the turn while bash ran; the caller kills the tree."""
+    """The turn was cancelled while bash ran; the caller kills the tree."""
 
     def __init__(self, elapsed: int):
         super().__init__(elapsed)
@@ -1620,15 +1620,13 @@ def _bash_cancelled(cancel_event, session) -> bool:
 
 
 def _cancelled_result(elapsed: int, partial: str, cwd_display: str, metas: list) -> tuple[str, dict]:
-    """Tool result for a bash call the user cancelled.
+    """Tool result for a bash call whose turn was cancelled.
 
-    Worded as a user decision, not a failure: an "Error:" here read like a
+    Neutral on who cancelled (user, cascade, canary timeout), and not a
+    failure: an "Error:" here read like a
     flaky tool, and the model re-ran the same command on its next turn.
     """
-    msg = (
-        f"[cancelled by the user after {elapsed}s. The command was stopped. "
-        "Do not run it again unless the user asks.]"
-    )
+    msg = f"[cancelled after {elapsed}s. The command was stopped. " "Do not run it again unless asked.]"
     if partial:
         msg += f"\n[partial output before the cancel]\n{partial[-2000:]}"
     if metas:
@@ -1636,7 +1634,7 @@ def _cancelled_result(elapsed: int, partial: str, cwd_display: str, metas: list)
     return msg, {
         "exit_code": None,
         "timed_out": False,
-        "cancelled_by_user": True,
+        "cancelled": True,
         "cwd": cwd_display,
         "truncated": False,
         "total_chars": len(partial),

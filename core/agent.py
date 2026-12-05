@@ -2503,7 +2503,7 @@ async def run_agent(
                 parsed_calls,
                 save_turn_msg=_save_turn_msg,
                 exc=exc,
-                user_cancel=_is_user_cancel(session),
+                session_cancel=_is_session_cancel(session),
             )
             raise
         await _record_round_results(
@@ -3116,13 +3116,13 @@ def record_tool_outcome(turn, result) -> None:
         a_entry["failures"] += 1
 
 
-USER_CANCEL_STUB = (
-    "[cancelled by the user before it returned. The command was stopped. Do not run it again unless the user asks.]"
-)
+# Neutral on who cancelled: the session flag is also set by canary and job
+# timeouts, the parent-to-worker cascade and cancel_worker, not only the user.
+CANCEL_STUB = "[cancelled before it finished. The call was stopped. Do not run it again unless asked.]"
 
 
-def _is_user_cancel(session) -> bool:
-    """A cancel the user asked for, as opposed to a shutdown drain."""
+def _is_session_cancel(session) -> bool:
+    """A deliberate cancel of this session's turn, as opposed to a shutdown drain."""
     if not getattr(session, "cancel_requested", False):
         return False
     try:
@@ -3134,20 +3134,20 @@ def _is_user_cancel(session) -> bool:
 
 
 async def _stub_unanswered_calls(
-    parsed_calls: list[dict], *, save_turn_msg, exc: BaseException, user_cancel: bool = False
+    parsed_calls: list[dict], *, save_turn_msg, exc: BaseException, session_cancel: bool = False
 ) -> None:
     """Persist a tool row for every call in a round that died before
     `_record_round_results` ran, so the already-saved assistant `tool_calls`
     row is never left unanswered.
 
-    A user cancel gets its own wording and is not an error: the model only
-    sees this row (cancel notices are filtered from its context), and an
+    A deliberate cancel gets its own wording and is not an error: the model
+    only sees this row (cancel notices are filtered from its context), and an
     "Error: ... cancelled" row read like a flaky tool, so it re-ran the very
-    command the user had stopped."""
+    command that had been stopped."""
     meta = {"was_error": True, "aborted": True}
-    if user_cancel and isinstance(exc, asyncio.CancelledError):
-        why = USER_CANCEL_STUB
-        meta = {"was_error": False, "aborted": True, "cancelled_by_user": True}
+    if session_cancel and isinstance(exc, asyncio.CancelledError):
+        why = CANCEL_STUB
+        meta = {"was_error": False, "aborted": True, "cancelled": True}
     elif isinstance(exc, asyncio.CancelledError):
         why = "Error: tool call cancelled before it returned."
     elif isinstance(exc, (asyncio.TimeoutError, TimeoutError)):
