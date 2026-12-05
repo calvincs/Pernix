@@ -1,5 +1,59 @@
 # Changelog
 
+## v3.5.1 — 2026-12-05
+
+Patch release on `main` as `v3.5.1`; application and API version: `3.5.1`.
+No migrations. One dependency cap: `av>=11,<19` (faster-whisper 1.2 cannot
+open audio with PyAV 19). New settings: `local_llm_retry_window_s` (90),
+`model_price_auto_fetch` (true), `model_price_refresh_hours` (24),
+`model_tags`, `paid_spend_alert_usd` (5.0), `paid_worker_requires_reason`
+(true), `call_model_max_tokens` (8192), `openrouter_cache_rolling` (true),
+`image_token_patch_px` (28), `token_estimate_factors`,
+`thinking_echo_scope` ("turn"), `thinking_shed_step` (0.35),
+`view_prune_step` (0.35), `reasoning_cap_retry` (true),
+`steer_interrupt_stream_after_s` (10), `distill_cap_asserted_prohibitions`
+(true), `rlm_worker_timeout_seconds` (900), `await_return_on_first` (true),
+`token_usage_retention_days` (400). New SSE event: `model.external`.
+`POST /api/settings` now answers 400 for an out-of-range value of the new
+numeric settings. See docs/upgrade.md.
+
+- Thinking models on vLLM (Qwen4). The `</think>` stop string is sent only
+  when thinking is off, so thinking replies are no longer cut off before
+  their answer. Effort levels the server rejects are learned per model and
+  retried at the nearest allowed level; thinking-off is sent as `none`.
+- A restarting local server is waited on (`local_llm_retry_window_s`)
+  before a paid fallback; read timeouts on a slow server are not retried.
+- Paid models only when needed. The scout's model pick is advice and needs
+  a reason (`stuck`, `capability`, `user_request`); `spawn_worker` refuses a
+  paid model without an accepted one. Prices come from the OpenRouter
+  models list; the model list and `call_model` show LOCAL/free or PAID with
+  prices, every usage row carries a cost, a notice shows once per session
+  and paid model, and burnwatch alerts on paid spend.
+- Every model call writes a usage row (scout, reflect, titles, `call_model`,
+  RLM, compaction), and a call stopped mid-stream writes an estimated one.
+  Deleting a normal session keeps its usage rows; incognito still removes
+  them.
+- Workers. A blocking `await_workers` returns `[Partial: k/n]` when the first
+  worker finishes or a worker sends a message; `notify_parent` reaches a
+  running or waiting parent. Progress shows the round, the running tool and
+  elapsed time; results list the files a worker wrote; a resume lists only
+  unread results. Sibling findings stay within one batch. A worker result
+  starts with `# Worker result (...)` instead of `# AUTO-STAMPED (...)`.
+- A user correction interrupts a running generation after 10 s; nothing of
+  the stopped reply is saved.
+- Long turns keep the prompt cache: thinking is echoed for the current turn
+  only and shed in one step, old tool results are pruned in steps, and a
+  compaction that ran applies to the same round. A correction the model
+  already answered no longer blocks compaction. Each compile logs
+  `context.prefix_diff` when the cached prefix changed.
+- A reply that is only reasoning at the output cap is retried once at low
+  effort; two in a row end the turn as `reasoning_cap`, and goals continue.
+- Notices say "Harness note (not from the user)", name the repeated call
+  and last one round. Worker checks no longer read "do not touch X" as a
+  deliverable. A file-not-found error names a file with the same name
+  elsewhere in the workspace. A WAV attachment no longer breaks a
+  vision-only model.
+
 ## v3.5.0 — 2026-12-04
 
 Minor release on `main` as `v3.5.0`; application and API version: `3.5.0`.

@@ -6,6 +6,27 @@ This is **not** a complete commit log — only changes you'd actually care about
 
 ---
 
+## v3.5.1 — 2026-12-05
+
+Version 3.5.1 is a patch release on `main`, tagged as `v3.5.1`. No
+migrations; one dependency cap (`av<19`) and new settings. See
+[upgrade.md](upgrade.md#upgrading-to-351).
+
+- **Qwen4 and other thinking models on vLLM work end to end.** Thinking
+  replies are no longer cut off, and unsupported effort levels are handled.
+- **Paid models only when needed.** The local model is the default. A paid
+  model is used when the local one is stuck, lacks a capability, or you ask
+  for one, and then the cheapest that fits. Prices show in the model list,
+  every call is counted with its cost, and a notice shows when a paid model
+  is in use.
+- **Workers report sooner.** Waiting returns when the first worker
+  finishes or a worker sends a message, and you see each worker's progress
+  and the files it wrote.
+- **Corrections take effect at once.** A message you send while the model
+  is writing stops that reply.
+- **Long chats stay fast.** Fewer prompt-cache misses, and compaction works
+  in long turns with corrections.
+
 ## v3.5.0 — 2026-12-04
 
 Version 3.5.0 is a minor release on `main`, tagged as `v3.5.0`. Three
