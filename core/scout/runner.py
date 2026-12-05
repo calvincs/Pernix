@@ -1019,6 +1019,9 @@ async def build_model_catalog_block() -> str | None:
         pricing.schedule_refresh()
         _known_model_ids = {m.id for m in models}
         lines = ["", f"AVAILABLE MODELS (current: {settings.llm_model}; LOCAL first, then PAID by price):"]
+        headline = pricing.default_choice_line(models)
+        if headline:
+            lines.append(headline)
         lines.extend(pricing.catalog_lines(models))
         return "\n".join(lines)
     except Exception as e:

@@ -120,7 +120,11 @@ def list_available_models(_context: dict | None = None) -> str:
             current = (db.get_session(sid) or {}).get("model_override") or current
         except Exception:
             pass
-    lines = [f"Current: {current}", "LOCAL models are free; PAID ones bill per token (USD per 1M tokens).", ""]
+    lines = []
+    headline = pricing.default_choice_line(models)
+    if headline:
+        lines.append(headline)
+    lines += [f"Current: {current}", "LOCAL models are free; PAID ones bill per token (USD per 1M tokens).", ""]
     lines.extend(pricing.catalog_lines(models, current=current))
     return "\n".join(lines)
 

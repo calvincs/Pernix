@@ -25,7 +25,8 @@ logger = logging.getLogger("pernix.llm.routing_policy")
 REASONS = ("capability", "stuck", "user_request")
 STUCK_TERMINATIONS = frozenset({"stuck_loop", "round_ceiling", "compaction_failed", "reasoning_cap"})
 # Generic words count only as part of "<word> model": "I paid the invoice" or
-# "the external drive" is not a request for a paid model.
+# "the external drive" is not a request for a paid model. Superlatives are
+# left out on purpose: "use the best model you have" means the local one.
 _ASK_WORDS = re.compile(
     r"\b(paid|external|stronger|bigger|larger|better|smarter|cloud|hosted|remote)\s+(models?|llms?)\b", re.I
 )
