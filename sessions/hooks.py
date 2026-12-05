@@ -101,9 +101,11 @@ async def run_post_task_hooks(session_id: str, emit=None, session_obj=None) -> N
         _apply_gate_retry_fallback(session_id, session, session_obj, gate_results, emit=emit)
 
 
-def _worker_task_text(session_id: str, tail: list[dict], turn_msg_id: int | None) -> str:
-    """The spawn task (the worker's first user row) plus this turn's own user
-    row when it differs (a resume_worker follow-up). Blocking DB read."""
+def _worker_task_text(session_id: str, tail: list[dict], turn_msg_id: int | None) -> tuple[str, str]:
+    """(full task, this turn's own text). The full task is the spawn task (the
+    worker's first user row) plus this turn's user row when it differs (a
+    resume_worker follow-up); the second item is that follow-up alone, or "".
+    Blocking DB read."""
     parts: list[str] = []
     try:
         with db.connect_sessions() as conn:
@@ -116,9 +118,37 @@ def _worker_task_text(session_id: str, tail: list[dict], turn_msg_id: int | None
     except Exception as e:
         logger.debug("worker task lookup failed for %s: %s", session_id, e)
     cur = next((m for m in tail if m.get("id") == turn_msg_id and m.get("role") == "user"), None)
+    turn_text = ""
     if cur and cur.get("content") and cur["content"] not in parts:
         parts.append(cur["content"])
-    return "\n\n".join(parts)
+        turn_text = cur["content"]
+    return "\n\n".join(parts), turn_text
+
+
+def _worker_check_scope(session_id: str, ws: Path, override: bool) -> tuple[list[Path], float | None, float | None]:
+    """Where to look for a worker's deliverables, and since when they count.
+
+    Roots: an override workspace alone; else the worker's own home first (its
+    relative writes land there), then the shared workspace. Times: the
+    session's creation (for files the spawn task names: run 1 may have
+    written them) and the current run's start (for files only this turn's
+    follow-up names; begin_run fires on every message/resume). Blocking."""
+    from core.extensions.orchestration import report as _report
+
+    roots: list[Path] = [ws]
+    if not override:
+        try:
+            roots = list(_report.search_roots(session_id)) or [ws]
+        except Exception as e:
+            logger.debug("worker check roots failed for %s: %s", session_id, e)
+    created: float | None = None
+    run_start: float | None = None
+    try:
+        created = _report._epoch((db.get_session(session_id) or {}).get("created_at"))
+        run_start = _report._epoch((_report.load_run(session_id) or {}).get("started_at"))
+    except Exception as e:
+        logger.debug("worker run start lookup failed for %s: %s", session_id, e)
+    return roots, created, run_start
 
 
 async def _run_worker_checks(session_id: str, session_obj, gate_results: list) -> list:
@@ -131,12 +161,13 @@ async def _run_worker_checks(session_id: str, session_obj, gate_results: list) -
     try:
         messages = await asyncio.to_thread(db.get_messages, session_id, last=REFLECT_TAIL_MESSAGES)
         turn_msg_id = getattr(session_obj, "current_turn_user_msg_id", None)
-        task = await asyncio.to_thread(_worker_task_text, session_id, messages, turn_msg_id)
+        task, turn_task = await asyncio.to_thread(_worker_task_text, session_id, messages, turn_msg_id)
         final_reply = next(
             (m["content"] for m in reversed(messages) if m["role"] == "assistant" and m.get("content")), ""
         )
         attempt_msgs = _messages_since_attempt_start(messages, turn_msg_id)
-        ws, _ = _effective_workspace(session_id)
+        ws, override = _effective_workspace(session_id)
+        roots, created, run_start = await asyncio.to_thread(_worker_check_scope, session_id, Path(ws), override)
         checks = await asyncio.to_thread(
             wc.run_checks,
             session_id,
@@ -145,13 +176,17 @@ async def _run_worker_checks(session_id: str, session_obj, gate_results: list) -
             attempt_msgs=attempt_msgs,
             workspace=Path(ws),
             gate_results=gate_results,
+            roots=roots,
+            run_started=created,
+            turn_task=turn_task,
+            turn_started=run_start or created,
         )
     except Exception as e:
         logger.warning("Worker checks failed for %s: %s", session_id, e)
         return gate_results
     gates = list(gate_results or [])
     if checks["deliverables_missing"] and settings.worker_deliverable_retry and session_obj.turn.reflect_count == 0:
-        gates.append(wc.missing_deliverable_gate(checks["deliverables_missing"]))
+        gates.append(wc.missing_deliverable_gate(checks["deliverables_missing"], checks.get("deliverables_stale")))
     row = wc.checks_row(checks)
     try:
         await asyncio.to_thread(db.add_message, session_id, "reflect", wc.dumps(row))
@@ -746,27 +781,77 @@ def _grade_lock(session_obj) -> asyncio.Lock:
     return lock
 
 
+def _row_origin(row: dict) -> str:
+    """Who wrote a user-role row: "user" for a person, else the harness
+    source ("worker", "scheduled", "resume", or the delivery kind of an
+    injected row).
+
+    Worker rows are recognized by metadata (origin / delivery_kind) and by the
+    "[Worker " content prefix, so rows written before that metadata existed
+    still read right."""
+    import json as _json
+
+    from sessions.manager import _WORKER_RESUME_PREFIX
+
+    try:
+        meta = _json.loads(row.get("metadata") or "{}")
+    except (ValueError, TypeError):
+        meta = {}
+    if not isinstance(meta, dict):
+        meta = {}
+    content = (row.get("content") or "").lstrip()
+    if meta.get("origin") == "worker" or content.startswith("[Worker "):
+        return "worker"
+    if content.startswith(_WORKER_RESUME_PREFIX):
+        return "resume"
+    if meta.get("injected"):
+        return str(meta.get("delivery_kind") or "injected")
+    kind = meta.get("delivery_kind")
+    # A correction or a question answer that arrived as its own message was
+    # typed by the person, like any other prompt.
+    if kind and kind not in ("user", "correction", "answer"):
+        return str(kind)
+    return "user"
+
+
 def _next_user_message(snap: _DeferredGrade) -> str:
     """The user's first message after the graded turn, or "" if they never replied.
 
-    Harness-authored user rows (the worker-resume injection) are skipped: the
-    point of this text is that a HUMAN wrote it after reading the response.
+    Anchored on the turn's last row, so a correction typed DURING the graded
+    turn is not taken for the reply to it. Harness-authored user rows (worker
+    notices, worker-resume injections, scheduled prompts, injected
+    corrections) are skipped: the point of this text is that a HUMAN wrote it
+    after reading the response.
     """
-    from sessions.manager import _WORKER_RESUME_PREFIX
-
-    anchor = snap.turn_user_msg_id if snap.turn_user_msg_id is not None else snap.turn_last_msg_id
+    anchor = snap.turn_last_msg_id if snap.turn_last_msg_id is not None else snap.turn_user_msg_id
     if anchor is None:
         return ""
     try:
-        rows = db.user_messages_after(snap.session_id, int(anchor), limit=4)
+        rows = db.user_messages_after(snap.session_id, int(anchor), limit=8)
     except Exception as e:
         logger.debug("Next-message lookup failed for %s: %s", snap.session_id, e)
         return ""
     for row in rows:
         content = (row.get("content") or "").strip()
-        if content and not content.startswith(_WORKER_RESUME_PREFIX):
+        if content and _row_origin(row) == "user":
             return content
     return ""
+
+
+def _turn_root_origin(snap: _DeferredGrade) -> str:
+    """Who started the graded turn (see _row_origin). Blocking DB read."""
+    if snap.turn_user_msg_id is None:
+        return "user"
+    try:
+        with db.connect_sessions() as conn:
+            row = conn.execute(
+                "SELECT content, metadata FROM messages WHERE id = ? AND session_id = ?",
+                (int(snap.turn_user_msg_id), snap.session_id),
+            ).fetchone()
+    except Exception as e:
+        logger.debug("root-origin lookup failed for %s: %s", snap.session_id, e)
+        return "user"
+    return _row_origin(dict(row)) if row else "user"
 
 
 async def _await_deferred_grade(session_obj, snap: _DeferredGrade) -> str:
@@ -785,7 +870,7 @@ async def _await_deferred_grade(session_obj, snap: _DeferredGrade) -> str:
     deadline = started + delay
     while True:
         remaining = deadline - time.monotonic()
-        if remaining <= 0 or _real_turn_started(session_obj, snap):
+        if remaining <= 0 or _real_turn_started(session_obj, snap) or await _session_deleted(snap):
             break
         await asyncio.sleep(min(_GRADE_POLL_S, remaining))
     # The quiet period ran out, but the harness is still finishing this task
@@ -796,12 +881,24 @@ async def _await_deferred_grade(session_obj, snap: _DeferredGrade) -> str:
     # minutes into the work that finished it). Bounded, so a worker that never
     # ends cannot hold the grade forever.
     while not _real_turn_started(session_obj, snap):
-        if time.monotonic() - started >= _RESUME_CHAIN_MAX_WAIT_S:
+        if time.monotonic() - started >= _RESUME_CHAIN_MAX_WAIT_S or await _session_deleted(snap):
             break
         if not await asyncio.to_thread(_resume_chain_live, session_obj):
             break
         await asyncio.sleep(_RESUME_CHAIN_POLL_S)
     return await asyncio.to_thread(_next_user_message, snap)
+
+
+async def _session_deleted(snap: _DeferredGrade) -> bool:
+    """True once the session is deleted. Not loaded is not enough: the idle
+    reaper evicts a session with no open tab while its workers may still be
+    running, and that grade must keep waiting. The DB is read only when the
+    manager no longer holds the session."""
+    from sessions.manager import get_manager
+
+    if get_manager().get(snap.session_id) is not None:
+        return False
+    return await asyncio.to_thread(db.get_session, snap.session_id) is None
 
 
 # How long a pending grade waits on a live resume chain before grading anyway,
@@ -960,6 +1057,13 @@ async def _deferred_reflect_task(session_obj, snap: _DeferredGrade) -> None:
 async def _deferred_reflect_body(session_obj, snap: _DeferredGrade) -> None:
     next_user_message = await _await_deferred_grade(session_obj, snap)
 
+    # Deleted while the grade waited: there is nothing to grade or write to.
+    # Grading anyway paid for a reflect call and then failed every write on
+    # the session's foreign key.
+    if await asyncio.to_thread(db.get_session, snap.session_id) is None:
+        logger.debug("Deferred reflect skipped for %s: session was deleted", snap.session_id)
+        return
+
     async with _grade_lock(session_obj):
         stale = _deferred_grade_superseded(session_obj, snap)
         if stale and not _grade_despite(stale):
@@ -1020,6 +1124,35 @@ def _deferred_verdict_notification(session_id: str, result) -> None:
         logger.warning("Deferred verdict notification failed for %s: %s", session_id, e)
 
 
+def _dispute_distilled(session_id: str, snap: _DeferredGrade) -> None:
+    """Mark what distill already stored from this turn as disputed: the grade
+    says the agent got it wrong, and a refusal or a wrong rule saved at high
+    weight would otherwise outlive the verdict. Blocking; never raises."""
+    if snap.turn_user_msg_id is None or snap.turn_last_msg_id is None:
+        return
+    try:
+        from core.extensions.orchestration.report import _epoch
+        from core.memory.distill import dispute_turn_entries
+
+        after = before = None
+        with db.connect_sessions() as conn:
+            row = conn.execute("SELECT created_at FROM messages WHERE id = ?", (int(snap.turn_last_msg_id),)).fetchone()
+        if row and row[0]:
+            after = _epoch(row[0])
+        nxt = db.user_messages_after(session_id, int(snap.turn_last_msg_id), limit=1)
+        if nxt and nxt[0].get("created_at"):
+            before = _epoch(nxt[0]["created_at"])
+        dispute_turn_entries(
+            session_id,
+            int(snap.turn_user_msg_id),
+            int(snap.turn_last_msg_id),
+            after_epoch=after,
+            before_epoch=before,
+        )
+    except Exception as e:
+        logger.warning("Disputing distilled entries failed for %s: %s", session_id, e)
+
+
 async def _run_deferred_reflect(session_obj, snap: _DeferredGrade, next_user_message: str = "") -> None:
     """Grade the snapshotted turn, observe-only.
 
@@ -1049,6 +1182,7 @@ async def _run_deferred_reflect(session_obj, snap: _DeferredGrade, next_user_mes
         if snap.turn_last_msg_id is not None:
             messages = [m for m in messages if (m.get("id") or 0) <= snap.turn_last_msg_id]
         extra_evidence = await _recall_lesson_evidence(session_id, messages)
+        root_origin = await asyncio.to_thread(_turn_root_origin, snap)
 
         result = await reflect_on_session(
             session_id,
@@ -1090,8 +1224,22 @@ async def _run_deferred_reflect(session_obj, snap: _DeferredGrade, next_user_mes
             # What the verdict rests on: the grader alone, or the grader plus
             # the user's own reply to this turn.
             "outcome_source": "next_turn" if next_user_message else "llm",
+            # The turn this grade belongs to. It is written minutes later,
+            # often inside the next turn, so the timeline cannot place it by
+            # time alone.
+            "graded_turn_id": snap.turn_id,
+            # The message window graded. Distill reads these to know which
+            # entries a retry verdict disputes: this row lands inside a later
+            # turn, so its own position says nothing about its turn.
+            "turn_user_msg_id": snap.turn_user_msg_id,
+            "turn_last_msg_id": snap.turn_last_msg_id,
+            # Who started the turn. A turn a worker notice or a schedule
+            # started has no person waiting to "reply in the session".
+            "root_origin": root_origin,
         }
         await asyncio.to_thread(db.add_message, session_id, "reflect", json.dumps(reflect_event))
+        if result.verdict in ("retry", "escalate") and result.failure_cause == "agent":
+            await asyncio.to_thread(_dispute_distilled, session_id, snap)
 
         session_obj.emit_event({"type": "reflect.deferred", **reflect_event})
         # The notification's whole ask is "reply in the session so the agent
@@ -1099,7 +1247,7 @@ async def _run_deferred_reflect(session_obj, snap: _DeferredGrade, next_user_mes
         # have; the strategy reaches the next scout through build_retry_context
         # either way, and pushing them to answer a message they already
         # answered is pure noise.
-        if not next_user_message:
+        if not next_user_message and root_origin == "user":
             _deferred_verdict_notification(session_id, result)
         logger.info(
             "Deferred reflect verdict=%s (%s) for session %s (observe-only): %s",

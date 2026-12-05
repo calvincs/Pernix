@@ -29,6 +29,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import math
 import re
 import time
 from dataclasses import dataclass, field
@@ -38,7 +39,12 @@ from config import settings
 from core.context.compiler import attach_cache_breakpoints, normalize_for_openrouter
 from core.llm.budget import derive_max_output
 from core.llm.errors import FailoverError, FailoverReason, classify_http_error
-from core.llm.router import OPENAI_FORMAT_PROVIDERS
+from core.llm.router import (
+    LOCAL_STREAM_BREAK_MARKERS,
+    OPENAI_FORMAT_PROVIDERS,
+    local_retry_backoff,
+    local_retry_window_s,
+)
 from core.llm.types import StreamEventType
 from db import models as db
 
@@ -47,24 +53,19 @@ logger = logging.getLogger("pernix.agent")
 STREAM_BACKOFFS = (5, 10, 15)
 
 
-def estimate_cost(model: str, prompt_tokens: int, completion_tokens: int) -> float | None:
-    """USD estimate from settings.model_prices, or None for unpriced models.
+def estimate_cost(
+    model: str, prompt_tokens: int, completion_tokens: int, cache_read_tokens: int = 0, cache_write_tokens: int = 0
+) -> float | None:
+    """USD estimate for one call, or None for an unpriced model.
 
-    model_prices: {model_id: {"in": USD per 1M prompt tok, "out": USD per 1M
-    completion tok}}. Exact model-id match only — a partial match silently
-    pricing the wrong model is worse than a NULL. Display/telemetry only.
+    Delegates to core.llm.pricing: the manual settings.model_prices override,
+    then free for a self-hosted model, then the prices fetched from the
+    provider catalog. Exact model-id match only: a partial match pricing the
+    wrong model is worse than a NULL. Display/telemetry only.
     """
-    try:
-        prices = settings.model_prices.get(model)
-        if not isinstance(prices, dict):
-            return None
-        rate_in = float(prices.get("in") or 0.0)
-        rate_out = float(prices.get("out") or 0.0)
-        if rate_in <= 0 and rate_out <= 0:
-            return None
-        return (int(prompt_tokens) * rate_in + int(completion_tokens) * rate_out) / 1_000_000.0
-    except Exception:
-        return None
+    from core.llm.pricing import estimate
+
+    return estimate(model, prompt_tokens, completion_tokens, cache_read_tokens, cache_write_tokens)
 
 
 # Substrings that mark an error as worth retrying against the same model:
@@ -90,6 +91,32 @@ _RETRYABLE_MARKERS = (
 
 def is_stream_retryable(error: str) -> bool:
     return any(k in error for k in _RETRYABLE_MARKERS)
+
+
+# A self-hosted server that is restarting also breaks open streams; those are
+# retried within the local window but stay non-retryable for hosted models.
+_LOCAL_OUTAGE_MARKERS = _RETRYABLE_MARKERS + LOCAL_STREAM_BREAK_MARKERS
+
+# Failure categories that come from a running server refusing the request.
+_NOT_AN_OUTAGE = frozenset({"auth", "model_not_found", "format_error", "context_overflow", "rate_limit"})
+
+
+def _is_local_outage(err: str, category: str) -> bool:
+    if category in _NOT_AN_OUTAGE or _is_quota_error(err) or _is_budget_exhaustion(err):
+        return False
+    # A read timeout is a slow server, not a missing one: it keeps the plain
+    # ladder. Only a connect timeout enters the local window.
+    if category == "timeout" and "ConnectTimeout" not in err:
+        return False
+    return any(k in err for k in _LOCAL_OUTAGE_MARKERS)
+
+
+def _is_self_hosted(client, model: str) -> bool:
+    """Fakes and older clients without is_self_hosted keep the plain ladder."""
+    try:
+        return bool(getattr(client, "is_self_hosted", lambda m: False)(model))
+    except Exception:
+        return False
 
 
 def stream_failure_category(error: str) -> str:
@@ -209,6 +236,73 @@ def _note_egress(session_id: str, model: str, provider: str, *, failover: bool =
         logger.debug("egress notice skipped: %s", type(e).__name__)
 
 
+def _record_interrupted_usage(
+    *,
+    session_id: str,
+    model: str,
+    provider: str,
+    messages: list[dict],
+    tools,
+    content: str,
+    reasoning: str,
+    tool_calls: list[dict],
+    goal_id: int | None,
+    requested_model: str,
+    tried_fallback: bool,
+    failure_reason: str | None,
+) -> None:
+    """Write one estimated usage row for a call stopped mid-stream.
+
+    Runs in the default executor, handed off from the CancelledError
+    handler without being awaited: counting a long prompt and the SQLite
+    write stay off the event loop, and the cancel is never held up. Never
+    raises.
+    """
+    try:
+        import json
+
+        from core.context.tokens import get_estimator, model_factor
+
+        est = get_estimator()
+        factor = model_factor(model)
+        prompt_tokens = est.count_messages(messages)
+        if tools:
+            prompt_tokens += est.count(json.dumps(tools, default=str))
+        completion_tokens = est.count(content) + est.count(reasoning)
+        if tool_calls:
+            completion_tokens += est.count(json.dumps(tool_calls, default=str))
+        prompt_tokens = int(prompt_tokens * factor)
+        completion_tokens = int(completion_tokens * factor)
+        db.add_token_usage(
+            session_id=session_id,
+            model=model,
+            prompt_tokens=prompt_tokens,
+            completion_tokens=completion_tokens,
+            total_tokens=prompt_tokens + completion_tokens,
+            cost_estimate=estimate_cost(model, prompt_tokens, completion_tokens),
+            source="estimate",
+            provider=provider,
+            goal_id=goal_id,
+            requested_model=requested_model,
+            routing_reason="automatic_failover" if tried_fallback else "selected",
+            # A failover keeps the reason the ladder switched for, as the
+            # provider rows do; otherwise the stop itself is the reason.
+            failure_reason=(failure_reason if tried_fallback and failure_reason else "interrupted"),
+        )
+    except Exception as e:
+        logger.debug("interrupted usage row skipped: %s", type(e).__name__)
+
+
+def _schedule_interrupted_usage(client, **kwargs) -> None:
+    """Hand the interrupted-usage row to the executor; never raises."""
+    try:
+        kwargs["provider"] = serving_provider(client, kwargs["model"])
+        loop = asyncio.get_running_loop()
+        loop.run_in_executor(None, lambda: _record_interrupted_usage(**kwargs))
+    except Exception as e:
+        logger.debug("interrupted usage row not scheduled: %s", type(e).__name__)
+
+
 async def stream_with_failover(
     *,
     client,
@@ -264,6 +358,10 @@ async def stream_with_failover(
     # sends its usage frame should not erase what the previous attempt
     # reported to the caller's stream.done payload.
     usage: Any | None = None
+    # Local outage window: set on the first outage error of a self-hosted
+    # model, then retried with backoff until it passes (see router.py).
+    local_deadline: float | None = None
+    local_attempts = 0
 
     while True:
         content = ""
@@ -273,6 +371,9 @@ async def stream_with_failover(
         finish_reason: str | None = None
         attempt_failure_reason = "provider_stream_error"
         started_at = time.monotonic()
+        # Set once this attempt's provider usage row is on its way, so a
+        # cancel that lands afterwards does not write a second one.
+        usage_row_written = False
 
         # Incognito: say where this attempt's model runs when it is not this
         # machine. A notice only; the model is never changed for it.
@@ -319,6 +420,7 @@ async def stream_with_failover(
                     # to swap the model a level lower without telling anyone,
                     # and these rows then billed a local answer to the remote
                     # primary's price list.
+                    usage_row_written = True
                     await asyncio.to_thread(
                         db.add_token_usage,
                         session_id=session_id,
@@ -332,6 +434,8 @@ async def stream_with_failover(
                             current_model,
                             event.usage.prompt_tokens,
                             event.usage.completion_tokens,
+                            event.usage.cache_read_tokens,
+                            event.usage.cache_write_tokens,
                         ),
                         source="provider",
                         provider=serving_provider(client, current_model),
@@ -356,6 +460,28 @@ async def stream_with_failover(
                     # max_tokens truncation and continue in-turn instead of
                     # paying for a full reflect-retry.
                     finish_reason = event.finish_reason
+
+        except asyncio.CancelledError:
+            # A stopped call (user interrupt, turn cancel) never sees the
+            # usage frame, which only comes at stream end. Without this the
+            # tokens it already spent, paid ones included, go unrecorded.
+            if not usage_row_written and (content or reasoning or tool_calls):
+                usage_row_written = True
+                _schedule_interrupted_usage(
+                    client,
+                    session_id=session_id,
+                    model=current_model,
+                    messages=list(current_messages),
+                    tools=tools,
+                    content=content,
+                    reasoning=reasoning,
+                    tool_calls=list(tool_calls),
+                    goal_id=goal_id,
+                    requested_model=requested_model,
+                    tried_fallback=tried_fallback,
+                    failure_reason=failure_reason,
+                )
+            raise
 
         except FailoverError as fe:
             attempt_failure_reason = fe.reason.value
@@ -397,9 +523,44 @@ async def stream_with_failover(
         if _is_budget_exhaustion(err):
             return outcome
 
-        if retries < len(STREAM_BACKOFFS) and is_stream_retryable(err):
+        # Same-model retry: first the local outage window (self-hosted model
+        # only), else the plain 5/10/15 s ladder.
+        wait: float | None = None
+        retry_event: dict = {}
+        window = local_retry_window_s()
+        if (
+            window > 0
+            and not tried_fallback
+            and _is_local_outage(err, attempt_failure_reason)
+            and _is_self_hosted(client, current_model)
+        ):
+            now = time.monotonic()
+            if local_deadline is None:
+                local_deadline = now + window
+            remaining = local_deadline - now
+            if remaining > 0:
+                wait = min(local_retry_backoff(local_attempts), remaining)
+                local_attempts += 1
+                retry_event = {"attempt": local_attempts, "local": True}
+                logger.warning(
+                    "%s local server unreachable (retry %d, %.0fs left in the window) in session %s, "
+                    "retrying in %.0fs: %s",
+                    label,
+                    local_attempts,
+                    remaining,
+                    session_id,
+                    wait,
+                    err,
+                )
+            else:
+                # The window is spent: go straight to the fallback instead of
+                # adding the 30 s ladder on top of it.
+                retries = len(STREAM_BACKOFFS)
+
+        if wait is None and retries < len(STREAM_BACKOFFS) and is_stream_retryable(err):
             wait = STREAM_BACKOFFS[retries]
             retries += 1
+            retry_event = {"attempt": retries}
             logger.warning(
                 "%s error (attempt %d/%d) in session %s, retrying in %ds: %s",
                 label,
@@ -409,12 +570,18 @@ async def stream_with_failover(
                 wait,
                 err,
             )
+
+        if wait is not None:
             # Tell the UI to drop whatever partial text it has already
             # rendered: the retry re-streams the answer from the beginning,
             # and without this the viewer saw <partial><full answer> while
             # the database stored only the second one.
             emit({"type": "stream.reset", "discard_partial": True, "reason": "retry"})
-            emit({"type": "stream.retry", "attempt": retries, "wait": wait, "error": err})
+            emit({"type": "stream.retry", **retry_event, "wait": math.ceil(wait), "error": err})
+            # Waiting out the window is still work: a worker that reports no
+            # activity for 90 s plus a cold first token reads as stalled.
+            if on_activity is not None:
+                on_activity()
             await asyncio.sleep(wait)
             continue
 

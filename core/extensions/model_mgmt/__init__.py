@@ -24,7 +24,7 @@ _FATAL = "fatal"
 _TRANSIENT = "transient"
 
 
-def _dispatch_chat(client, loop, model: str, messages: list) -> tuple[str, str | None]:
+def _dispatch_chat(client, loop, model: str, messages: list, session_id: str = "") -> tuple[str, str | None]:
     """One chat attempt. Returns (text, None) on success or (reason, class)
     on failure, where class is `_FATAL` or `_TRANSIENT`.
 
@@ -34,15 +34,49 @@ def _dispatch_chat(client, loop, model: str, messages: list) -> tuple[str, str |
     could not distinguish from an answer.
     """
     try:
-        future = asyncio.run_coroutine_threadsafe(client.chat(messages, model=model, max_tokens=4096), loop)
+        # The call's usage row is booked by LLMClient.chat under this
+        # session, tagged call_model.
+        future = asyncio.run_coroutine_threadsafe(
+            client.chat(
+                messages,
+                model=model,
+                max_tokens=int(getattr(settings, "call_model_max_tokens", 8192) or 8192),
+                session_id=session_id,
+                usage_source="call_model",
+            ),
+            loop,
+        )
         resp = future.result(timeout=120)
     except Exception as e:
         msg = str(e) or e.__class__.__name__
         cls = _FATAL if any(tok in msg.lower() for tok in _BAD_MODEL_ERR) else _TRANSIENT
         return f"calling {model} failed — {msg}", cls
     if not (resp.content or "").strip():
-        return f"calling {model} returned an empty response", _TRANSIENT
-    return f"[{resp.model} via {resp.provider}]\n{resp.content}", None
+        usage = getattr(resp, "usage", None)
+        finish = getattr(resp, "finish_reason", "") or "unknown"
+        text = (
+            f"calling {model} returned an empty response (finish_reason={finish}, "
+            f"prompt={int(getattr(usage, 'prompt_tokens', 0) or 0)}, "
+            f"completion={int(getattr(usage, 'completion_tokens', 0) or 0)})"
+        )
+        if finish == "length":
+            text += "; the output budget went to reasoning; retry once or pass fallback_model"
+        return text, _TRANSIENT
+    return f"[{resp.model} via {resp.provider}{_cost_suffix(resp)}]\n{resp.content}", None
+
+
+def _cost_suffix(resp) -> str:
+    """The cost part of the result line (", ~$0.0012"), or "" when the price is unknown."""
+    try:
+        from core.llm.pricing import estimate
+
+        u = resp.usage
+        cost = estimate(resp.model, u.prompt_tokens, u.completion_tokens, u.cache_read_tokens, u.cache_write_tokens)
+    except Exception:
+        return ""
+    if cost is None:
+        return ""
+    return ", free" if cost == 0 else f", ~${cost:.4f}"
 
 
 def _available_model_ids(client, loop, cap: int = 30) -> str:
@@ -77,10 +111,21 @@ def list_available_models(_context: dict | None = None) -> str:
     if not models:
         return "No models available."
 
-    lines = [f"Current: {settings.llm_model}", ""]
-    for m in models:
-        vision = " [vision]" if m.supports_vision else ""
-        lines.append(f"- {m.id} ({m.provider}, ctx={m.context_length:,}{vision})")
+    from core.llm import pricing
+
+    current = settings.llm_model
+    sid = ctx.get("session_id", "")
+    if sid:
+        try:
+            current = (db.get_session(sid) or {}).get("model_override") or current
+        except Exception:
+            pass
+    lines = []
+    headline = pricing.default_choice_line(models)
+    if headline:
+        lines.append(headline)
+    lines += [f"Current: {current}", "LOCAL models are free; PAID ones bill per token (USD per 1M tokens).", ""]
+    lines.extend(pricing.catalog_lines(models, current=current))
     return "\n".join(lines)
 
 
@@ -172,7 +217,8 @@ def call_model(
     else:
         messages.append({"role": "user", "content": prompt})
 
-    text, err_class = _dispatch_chat(client, loop, model, messages)
+    session_id = ctx.get("session_id", "")
+    text, err_class = _dispatch_chat(client, loop, model, messages, session_id)
     if err_class is None:
         return text
     # "Error:" prefix so the executor records was_error (feeds stuck
@@ -182,7 +228,7 @@ def call_model(
     if err_class == _FATAL:
         return f"Error: {text} [{_FATAL}]\n{_available_model_ids(client, loop)}"
     if fallback_model and fallback_model != model:
-        fb_text, fb_class = _dispatch_chat(client, loop, fallback_model, messages)
+        fb_text, fb_class = _dispatch_chat(client, loop, fallback_model, messages, session_id)
         if fb_class is None:
             return f"(primary {text} [{_TRANSIENT}]; answered by fallback {fallback_model})\n{fb_text}"
         return f"Error: {text} [{_TRANSIENT}]; fallback {fb_text} [{fb_class}]"
@@ -330,7 +376,12 @@ def register(reg) -> None:
     reg.register(
         name="call_model",
         func=call_model,
-        description="Make a one-shot call to a specific model. Supports vision via image_path for multimodal models.",
+        description=(
+            "Make a one-shot call to a specific model. Supports vision via image_path for multimodal models. "
+            "Use the local model first. A paid model only for a capability the local model lacks, or when "
+            "the user asks for it; then the cheapest listed model that can do it (list_available_models "
+            "shows LOCAL/PAID and prices)."
+        ),
         parameters={
             "type": "object",
             "properties": {

@@ -7,16 +7,27 @@ and provider normalization.
 from __future__ import annotations
 
 import base64
+import bisect
+import hashlib
 import json
 import logging
 import re
+import threading
+from collections import OrderedDict
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
 
 from config import settings
-from core.context.compaction import apply_view_pruning, exclude_orphans
-from core.context.tokens import get_estimator
+from core.context.compaction import (
+    apply_view_pruning,
+    exclude_orphans,
+    in_echo_scope,
+    kept_ids_of,
+    reasoning_echo_floor,
+    reasoning_source,
+)
+from core.context.tokens import get_estimator, model_factor
 from core.llm import reasoning as reasoning_mod
 from core.llm.types import extract_tool_call_fields
 from db import models as db
@@ -154,7 +165,9 @@ def _extract_attached_filenames(text: str) -> list[str]:
     return out
 
 
-def _expand_user_message_with_attachments(text: str, budget: int) -> tuple[list[dict], int]:
+def _expand_user_message_with_attachments(
+    text: str, budget: int, *, images: bool = True, audio: bool = True
+) -> tuple[list[dict], int]:
     """Expand [attached: image|audio] references in `text` into multimodal blocks.
 
     Reads attachment bytes fresh from workspace each call — nothing inlined
@@ -165,6 +178,10 @@ def _expand_user_message_with_attachments(text: str, budget: int) -> tuple[list[
     the data URL. Ollama's native /api/chat dispatches by RIFF/WAVE magic
     bytes from the same `images[]` field, so the existing OpenAI→native
     conversion in core/llm/providers/ollama.py works unmodified.
+
+    `images` / `audio` say which kinds the active model takes; the other kind
+    stays a text marker. A vision-only model sent a wav as an image block
+    answers 400, and the turn went to the backup model (burn-in 2026-12-04).
 
     Returns (content_blocks, bytes_spent).
     """
@@ -185,6 +202,8 @@ def _expand_user_message_with_attachments(text: str, budget: int) -> tuple[list[
     for fname in filenames:
         ext = Path(fname).suffix.lower()
         if ext not in _IMAGE_EXTENSIONS and ext not in _AUDIO_EXTENSIONS:
+            continue
+        if (ext in _IMAGE_EXTENSIONS and not images) or (ext in _AUDIO_EXTENSIONS and not audio):
             continue
         if max_images and ext in _IMAGE_EXTENSIONS and images_in >= max_images:
             images_left_out.append(fname)
@@ -545,13 +564,36 @@ def _build_server_context() -> str:
     base_url = f"{scheme}://localhost:{port}"
     db_path = Path(settings.db_path).resolve()
     code_root = Path(__file__).resolve().parents[2]
+    if scheme == "https":
+        # The egress proxy refuses a tunnel to the own port (it cannot see
+        # the path inside one), so the browser tools fail on these URLs with
+        # a raw tunnel error. Do not promise what they cannot do.
+        viewing = [
+            f"Workspace files are served at: {base_url}/workspace/{{path}} (for the user's browser).",
+            "",
+            "On this deployment http_get, browse_web and browser cannot open this server's own address.",
+            "To VIEW a file yourself, read it with file_read, or view_image for a picture; to check",
+            "an HTML page, run a script on it in bash.",
+        ]
+        api_reach = [
+            "- Reach this API from bash (curl) or repl. http_get, browse_web and browser are refused",
+            "  everywhere on this address.",
+        ]
+    else:
+        viewing = [
+            f"Workspace files are served at: {base_url}/workspace/{{path}}",
+            "",
+            f"To VIEW a file yourself (e.g. myproject/app.html): {base_url}/workspace/myproject/app.html",
+        ]
+        api_reach = [
+            "- Reach this API from bash (curl) or repl. http_get, browse_web and browser are refused",
+            "  everywhere on this address except /workspace/ paths.",
+        ]
     return "\n".join(
         [
             "[SERVER CONTEXT]",
             f"Base URL: {base_url}",
-            f"Workspace files are served at: {base_url}/workspace/{{path}}",
-            "",
-            f"To VIEW a file yourself (e.g. myproject/app.html): {base_url}/workspace/myproject/app.html",
+            *viewing,
             "To SHARE one with the user, write a relative link: [Frog pond](frog-pond/frog-pond.html).",
             "Never share localhost, /app/... or file:// links: they do not work on the user's device.",
             "",
@@ -561,8 +603,7 @@ def _build_server_context() -> str:
             "  schema, data layout, API routes, and context blocks. Read it BEFORE guessing a",
             "  table name, path, or endpoint — it is regenerated every boot and cannot drift.",
             f"- The store is the SQLite file {db_path} (python3 sqlite3 from bash or repl) and this API.",
-            "- Reach this API from bash (curl) or repl. http_get, browse_web and browser are refused",
-            "  everywhere on this address except /workspace/ paths.",
+            *api_reach,
             f"- GET {base_url}/openapi.json lists every route with its query params and their DEFAULTS.",
             "  Read it before guessing an endpoint. A list route that defaults to one status hides the",
             f"  rest: e.g. {base_url}/api/notifications?view=log for every row, not just what the bell shows.",
@@ -1181,6 +1222,126 @@ def _count_text_cached(text: str, estimator) -> int:
     return cached
 
 
+# Fraction of the pressure line that view pruning sheds per step. Under
+# pressure the old rule stubbed every large tool result outside the newest
+# `view_prune_keep_recent` rows, so the cut slid one row each round and the
+# prompt changed from there: a prefix-cache miss nearly every round. Now the
+# amount shed is a whole number of steps, so the stubs stay put until the
+# history grows by another step. <= 0 restores the old rule.
+VIEW_PRUNE_STEP = 0.35
+
+
+def _stepwise_view_prune(history: list[dict], history_chars: int, pressure_chars: float) -> list[dict]:
+    """Stub old tool results in whole steps so the cut holds across rounds.
+
+    A pure function of the rows and the sizes: the same history gives the
+    same stubs on every compile. Shed target is the overflow above the
+    pressure line rounded up to the next whole step of `step x pressure`, so
+    the history lands between `pressure x (1 - step)` and the line. Stubs go
+    oldest first until the target is met. The protected window at the tail
+    (`view_prune_keep_recent` rows) moves in blocks rather than one row at a
+    time, and tool results after the last assistant row (the live round)
+    are never stubbed. User rows are never stubbed at all.
+    """
+    try:
+        step_frac = float(getattr(settings, "view_prune_step", VIEW_PRUNE_STEP))
+    except (TypeError, ValueError):
+        step_frac = VIEW_PRUNE_STEP
+    if step_frac <= 0:
+        return apply_view_pruning(history)
+    step_frac = min(step_frac, 0.9)
+    keep_recent = max(0, int(getattr(settings, "view_prune_keep_recent", 30)))
+    min_chars = int(getattr(settings, "view_prune_min_chars", 2000))
+
+    block = max(1, int(keep_recent * step_frac))
+    # Counted over non-system rows only: an ephemeral system notice expiring
+    # shrinks the history by one, and at a block edge a plain row count would
+    # step the boundary back a whole block for a round (un-stub, then re-stub
+    # next round: two cache breaks). Only tool rows are ever stubbed, so where
+    # system rows sit does not matter.
+    real = [i for i, m in enumerate(history) if m.get("role") != "system"]
+    q = max(0, ((len(real) - keep_recent) // block) * block)
+    boundary = real[q] if q < len(real) else len(history)
+    last_assistant = max((i for i, m in enumerate(history) if m.get("role") == "assistant"), default=-1)
+    boundary = min(boundary, last_assistant + 1) if last_assistant >= 0 else 0
+    if boundary <= 0:
+        return list(history)
+
+    step_chars = max(1.0, step_frac * pressure_chars)
+    over = max(0.0, history_chars - pressure_chars)
+    target = (int(over // step_chars) + 1) * step_chars
+
+    stubbed = apply_view_pruning(history[:boundary], keep_recent=0, min_chars=min_chars)
+    result = list(history)
+    removed = 0
+    for i, cand in enumerate(stubbed):
+        if removed >= target:
+            break
+        if not cand.get("_view_pruned"):
+            continue
+        removed += len(history[i].get("content") or "") - len(cand.get("content") or "")
+        result[i] = cand
+    return result
+
+
+# --- Prefix diagnostics ----------------------------------------------------
+# A self-hosted server with a prefix cache reuses it only up to the first byte
+# where the prompt differs from the previous call. When a call misses the
+# cache, the log should say where the prompt changed. One short hash per
+# message, kept per session for the previous live compile, bounded LRU.
+PREFIX_TRACK_SESSIONS = 64
+_prefix_state: OrderedDict[str, tuple[str, tuple[str, ...]]] = OrderedDict()
+_prefix_lock = threading.Lock()
+
+
+def _short_hash(obj) -> str:
+    text = obj if isinstance(obj, str) else json.dumps(obj, sort_keys=True, default=str)
+    return hashlib.blake2b(text.encode("utf-8", "surrogatepass"), digest_size=8).hexdigest()
+
+
+def _prefix_diff(session_id: str, messages: list[dict], tools: list[dict] | None) -> dict | None:
+    """Compare this payload with the session's previous one; log a prefix break.
+
+    Each message is serialized and hashed once. Returns None when there is
+    no previous payload for the session, else the diff fields. The last row
+    of the previous payload is the volatile tail and is expected to change,
+    so only a change before it counts.
+    """
+    tools_h = _short_hash(tools) if tools else ""
+    msg_h = tuple(_short_hash(m) for m in messages)
+    with _prefix_lock:
+        prev = _prefix_state.pop(session_id, None)
+        _prefix_state[session_id] = (tools_h, msg_h)
+        while len(_prefix_state) > PREFIX_TRACK_SESSIONS:
+            _prefix_state.popitem(last=False)
+    if prev is None:
+        return None
+    prev_tools, prev_msgs = prev
+    sys_changed = prev_msgs[:1] != msg_h[:1]  # messages[0] is the system prompt
+    tools_changed = prev_tools != tools_h
+    first = -1
+    for i in range(1, max(1, len(prev_msgs) - 1)):
+        if i >= len(msg_h) or prev_msgs[i] != msg_h[i]:
+            first = i
+            break
+    diff = {
+        "sys_changed": sys_changed,
+        "tools_changed": tools_changed,
+        "first_changed_msg": first,
+        "n": len(msg_h),
+    }
+    if sys_changed or tools_changed or first >= 0:
+        logger.info(
+            "context.prefix_diff session=%s sys_changed=%s tools_changed=%s first_changed_msg=%d of %d",
+            session_id,
+            sys_changed,
+            tools_changed,
+            first,
+            len(msg_h),
+        )
+    return diff
+
+
 @dataclass
 class ContextPayload:
     """Fully assembled context ready for an LLM call."""
@@ -1217,6 +1378,14 @@ class ContextMetadata:
     tool_schema_tokens: int
     messages_included: int
     messages_trimmed: int
+    # Prefix diagnostics against this session's previous live compile (see
+    # _prefix_diff). prefix_compared is False when there was nothing to
+    # compare with; first_changed_msg is -1 when the prefix held.
+    prefix_compared: bool = False
+    prefix_sys_changed: bool = False
+    prefix_tools_changed: bool = False
+    prefix_first_changed_msg: int = -1
+    prefix_msg_count: int = 0
 
 
 def compile_context(
@@ -1364,6 +1533,11 @@ def compile_context(
             _HISTORY_BUDGET_FLOOR,
         )
         history_budget = _HISTORY_BUDGET_FLOOR
+    # The estimator is cl100k for every model. A per-model factor corrects the
+    # history side only: system and tool counts already over-estimate.
+    _factor = model_factor(model_name or settings.llm_model)
+    if _factor != 1.0:
+        history_budget = max(_HISTORY_BUDGET_FLOOR, int(history_budget / _factor))
 
     # --- Load messages from DB ---
     raw_messages = db.get_messages(session_id)
@@ -1371,6 +1545,11 @@ def compile_context(
     # Find compaction boundary
     compaction_summary = None
     compacted_up_to = 0
+    # Rows the marker passed over without summarizing them: a turn root (a
+    # pasted document) and the consumed corrections of its turn. Shown
+    # verbatim, on later turns too, until the next compaction folds them.
+    # Not pinned, so trim may still drop them under pressure.
+    kept_ids: set[int] = set()
     has_compaction = False
     for msg in reversed(raw_messages):
         if msg["role"] == "compaction":
@@ -1381,7 +1560,8 @@ def compile_context(
                 raw_meta = msg.get("metadata") or msg.get("tool_calls") or "{}"
                 meta = json.loads(raw_meta)
                 compacted_up_to = int(meta.get("compacted_up_to", 0))
-            except (json.JSONDecodeError, TypeError, ValueError):
+                kept_ids = set(kept_ids_of(meta))
+            except (json.JSONDecodeError, TypeError, ValueError, AttributeError):
                 pass
             break
 
@@ -1418,6 +1598,12 @@ def compile_context(
     # every LATER turn's history — a stale "You are repeating tool calls" read
     # as standing policy and steered turns it had nothing to do with (session
     # 3dc5a307d751). The rows remain in the DB for the transcript UI.
+    #
+    # A row stamped `ephemeral_rounds: N` is also dropped once N assistant
+    # rows follow it (N = 1: seen by exactly the next model call). A nudge
+    # that stayed for the rest of the turn kept being read as a fresh one.
+    _assistant_ids = sorted(m["id"] for m in raw_messages if m.get("role") == "assistant" and m.get("id") is not None)
+
     def _is_stale_ephemeral(m: dict) -> bool:
         if m.get("role") != "system":
             return False
@@ -1426,11 +1612,18 @@ def compile_context(
             return False
         try:
             meta = json.loads(meta_raw) if isinstance(meta_raw, str) else meta_raw
-            owner = meta.get("ephemeral_turn") if isinstance(meta, dict) else None
+            if not isinstance(meta, dict):
+                return False
+            rounds = meta.get("ephemeral_rounds")
+            if rounds is not None and int(rounds) > 0:
+                after = len(_assistant_ids) - bisect.bisect_right(_assistant_ids, int(m["id"]))
+                if after >= int(rounds):
+                    return True
+            owner = meta.get("ephemeral_turn")
             if owner is None:
                 return False
             return turn_user_msg_id is None or int(owner) != int(turn_user_msg_id)
-        except (json.JSONDecodeError, TypeError, ValueError):
+        except (json.JSONDecodeError, TypeError, ValueError, KeyError):
             return False
 
     history = [
@@ -1442,6 +1635,7 @@ def compile_context(
             or _delivery_pending(m)
             # The live turn's ask survives compaction of its own rounds.
             or (turn_user_msg_id is not None and m["id"] == turn_user_msg_id and m["role"] == "user")
+            or (m["id"] in kept_ids and m["role"] == "user")
         )
         and not (
             turn_user_msg_id is not None and m["role"] == "user" and m["id"] > turn_user_msg_id and not _is_injected(m)
@@ -1492,10 +1686,24 @@ def compile_context(
     # recompute it as `context_budget or settings.context_budget`, which
     # disagreed with the `is not None` form above for context_budget=0.
     _budget_tokens = budget
+    # Stored reasoning rides along only where the provider will send it back
+    # (a self-hosted OpenAI-compatible server), only for the model that
+    # produced it, and only inside the echo scope. Decided once here so that
+    # what is attached is exactly what is counted, by the pressure test below
+    # and by the budget.
+    echo_reasoning = reasoning_mod.echo_enabled(model_name)
+    _echo_floor = reasoning_echo_floor(history, turn_user_msg_id)
+
+    def _echoes(m: dict) -> bool:
+        return (
+            echo_reasoning and in_echo_scope(m, _echo_floor) and bool(model_name) and reasoning_source(m) == model_name
+        )
+
     _history_chars = sum(len(str(m.get("content") or "")) for m in history)
+    _history_chars += sum(len(str(m.get("reasoning") or "")) for m in history if _echoes(m))
     _pressure_chars = _budget_tokens * 4 * float(getattr(settings, "view_prune_pressure", 0.5))
     if _history_chars > _pressure_chars:
-        history = apply_view_pruning(history)
+        history = _stepwise_view_prune(history, _history_chars, _pressure_chars)
         _pruned_n = sum(1 for m in history if m.get("_view_pruned"))
         if _pruned_n:
             logger.info(
@@ -1537,12 +1745,6 @@ def compile_context(
 
     attach_budget = int(settings.max_inline_attach_bytes or MAX_INLINE_ATTACH_BYTES)
 
-    # Stored reasoning rides along only where the provider will send it back
-    # (a self-hosted OpenAI-compatible server) and only for the model that
-    # produced it. Decided once here so that what is attached is exactly what
-    # is counted against the budget.
-    echo_reasoning = reasoning_mod.echo_enabled(model_name)
-
     # Convert DB rows to chat format
     for idx, msg in enumerate(history):
         raw_content = msg["content"] or ""
@@ -1557,7 +1759,9 @@ def compile_context(
         # 404s (no image-input modality), or a text-only Ollama model 500s.
         # Marker stays as text, agent decides — typically calls switch_model.
         if is_latest_user and (supports_vision or supports_audio):
-            blocks, _spent = _expand_user_message_with_attachments(text_form, attach_budget)
+            blocks, _spent = _expand_user_message_with_attachments(
+                text_form, attach_budget, images=supports_vision, audio=supports_audio
+            )
             if any(b.get("type") == "image_url" for b in blocks):
                 content = blocks
 
@@ -1601,12 +1805,9 @@ def compile_context(
             except (json.JSONDecodeError, TypeError):
                 pass
 
-        if echo_reasoning and msg["role"] == "assistant" and msg.get("reasoning"):
-            meta = _delivery_meta(msg)
-            source = meta.get("reasoning_model") or meta.get("model")
-            if source and source == model_name:
-                entry[reasoning_mod.REASONING_KEY] = msg["reasoning"]
-                entry[reasoning_mod.REASONING_MODEL_KEY] = source
+        if _echoes(msg):
+            entry[reasoning_mod.REASONING_KEY] = msg["reasoning"]
+            entry[reasoning_mod.REASONING_MODEL_KEY] = model_name
 
         # Internal metadata used by trim-notice generation and pin protection.
         # These keys are stripped before LLM dispatch (see _strip_private_fields).
@@ -1672,13 +1873,40 @@ def compile_context(
 
     # --- Check if compaction needed ---
     total_tokens = system_tokens + history_tokens + tool_tokens
-    needs_compaction = history_tokens > int(history_budget * settings.compaction_threshold)
+    # Trimming counts too. history_tokens is measured after the trim, and
+    # dropping one large message often lands it under the threshold, so the
+    # dropped rows were lost for many turns without ever being summarized
+    # (burn-in 2026-12-04: turns 4-11 trimmed with zero compactions).
+    needs_compaction = messages_trimmed > 0 or history_tokens > int(history_budget * settings.compaction_threshold)
 
     # --- Strip internal `_`-prefixed fields before returning to the agent ---
     delivered_message_ids = tuple(
         m["_db_id"] for m in messages if m.get("_db_id") is not None and m.get("_delivery_pending")
     )
     messages = _strip_private_fields(messages)
+
+    metadata = ContextMetadata(
+        system_tokens=system_tokens,
+        history_tokens=history_tokens,
+        tool_schema_tokens=tool_tokens,
+        messages_included=len(messages) - 1,
+        messages_trimmed=messages_trimmed,
+    )
+    # Only live-turn compiles are tracked: the status bar and the payload
+    # viewer compile without a turn and with other inputs, and comparing
+    # against them would report breaks the model never saw.
+    if turn_user_msg_id is not None:
+        try:
+            diff = _prefix_diff(session_id, messages, tool_schemas)
+        except Exception:  # diagnostics must never fail a compile
+            logger.debug("prefix diff failed for %s", session_id, exc_info=True)
+            diff = None
+        if diff is not None:
+            metadata.prefix_compared = True
+            metadata.prefix_sys_changed = diff["sys_changed"]
+            metadata.prefix_tools_changed = diff["tools_changed"]
+            metadata.prefix_first_changed_msg = diff["first_changed_msg"]
+            metadata.prefix_msg_count = diff["n"]
 
     return ContextPayload(
         messages=messages,
@@ -1687,13 +1915,7 @@ def compile_context(
         history_budget=history_budget,
         needs_compaction=needs_compaction,
         has_compaction_summary=has_compaction,
-        metadata=ContextMetadata(
-            system_tokens=system_tokens,
-            history_tokens=history_tokens,
-            tool_schema_tokens=tool_tokens,
-            messages_included=len(messages) - 1,
-            messages_trimmed=messages_trimmed,
-        ),
+        metadata=metadata,
         static_prefix_chars=static_prefix_chars,
         effective_max_output=effective_max_output,
         delivered_message_ids=delivered_message_ids,
@@ -1752,19 +1974,50 @@ def _trim_history(
     # Phase R: an old turn's reasoning is the cheapest thing in the window to
     # lose — the answer and the tool calls it led to stay, and the model can
     # think again. Shed it before any message is dropped, oldest first.
+    #
+    # Quantized: every compile starts again from the DB, so "shed until it
+    # fits" moved the cut forward a row or two every round, and the prompt
+    # changed from that row on — a prefix-cache miss nearly every round of a
+    # long turn. Shedding in whole steps of `thinking_shed_step` x budget
+    # makes the cut a function of the overflow's step count, so it stays put
+    # until the overflow crosses the next step. The newest assistant row
+    # keeps its thinking: it is the tail, so shedding it saves no cache, and
+    # it is what the model is reasoning on from. Step <= 0 = the old rule.
     if _total() > budget:
         shed = 0
-        for i in range(1, len(messages)):
-            m = messages[i]
-            if m.get("role") == "assistant" and m.get(reasoning_mod.REASONING_KEY):
-                if _total() <= budget:
+        try:
+            step_frac = float(getattr(settings, "thinking_shed_step", 0.35) or 0.0)
+        except (TypeError, ValueError):
+            step_frac = 0.35
+        drop_keys = (reasoning_mod.REASONING_KEY, reasoning_mod.REASONING_MODEL_KEY)
+        if step_frac > 0:
+            need = _total() - budget
+            step = max(1, int(step_frac * budget))
+            shed_target = -(-need // step) * step  # ceil to a whole step
+            newest = max(
+                (i for i in range(1, len(messages)) if messages[i].get("role") == "assistant"),
+                default=-1,
+            )
+            removed = 0
+            for i in range(1, len(messages)):
+                if removed >= shed_target:
                     break
-                messages[i] = {
-                    k: v
-                    for k, v in m.items()
-                    if k not in (reasoning_mod.REASONING_KEY, reasoning_mod.REASONING_MODEL_KEY)
-                }
-                shed += 1
+                m = messages[i]
+                if i == newest:
+                    continue
+                reasoning = m.get(reasoning_mod.REASONING_KEY)
+                if m.get("role") == "assistant" and reasoning:
+                    messages[i] = {k: v for k, v in m.items() if k not in drop_keys}
+                    removed += estimator.count(reasoning) if isinstance(reasoning, str) else 0
+                    shed += 1
+        else:
+            for i in range(1, len(messages)):
+                m = messages[i]
+                if m.get("role") == "assistant" and m.get(reasoning_mod.REASONING_KEY):
+                    if _total() <= budget:
+                        break
+                    messages[i] = {k: v for k, v in m.items() if k not in drop_keys}
+                    shed += 1
         if shed:
             logger.info("Context trim shed the reasoning of %d assistant message(s) before dropping any", shed)
 
@@ -2007,10 +2260,14 @@ def attach_cache_breakpoints(
 
     No-op unless: provider is openrouter, model is anthropic/*, the flag is
     on, the offset is usable, and messages[0] is a plain-string system head.
-    When conditions DON'T hold but messages[0] carries our breakpoint parts
-    (a mid-turn fallback to a non-Anthropic model), the parts are flattened
-    back to a plain string — some backends reject unknown part keys.
-    sanitize_for_fallback independently flattens for the Ollama path.
+    When conditions DON'T hold but any message carries our breakpoint parts
+    (a mid-turn fallback to a non-Anthropic model: the ladder reuses the
+    list), every mark is removed and plain strings come back — some backends
+    reject unknown part keys. sanitize_for_fallback independently flattens
+    for the Ollama path.
+
+    With `openrouter_cache_rolling` on, two more marks roll with the
+    conversation (see _mark_rolling), four in all, the provider's limit.
     """
     eligible = (
         settings.openrouter_cache_control
@@ -2019,14 +2276,13 @@ def attach_cache_breakpoints(
         and bool(messages)
         and messages[0].get("role") == "system"
     )
-    content = messages[0].get("content") if messages else None
-    if isinstance(content, list) and any(isinstance(p, dict) and "cache_control" in p for p in content):
+    if any(_has_cache_mark(m.get("content")) for m in messages):
         if eligible:
             return messages  # already in parts form for an eligible model
-        flat = "".join(p.get("text", "") for p in content if isinstance(p, dict))
-        return [{**messages[0], "content": flat}, *messages[1:]]
+        return _strip_cache_marks(messages)
     if not eligible:
         return messages
+    content = messages[0].get("content")
     if not isinstance(content, str) or static_prefix_chars <= 0 or static_prefix_chars > len(content):
         return messages
 
@@ -2036,7 +2292,93 @@ def attach_cache_breakpoints(
     if turn_part.strip():
         parts.append({"type": "text", "text": turn_part, "cache_control": {"type": "ephemeral"}})
     head = {**messages[0], "content": parts}
-    return [head, *messages[1:]]
+    out = [head, *messages[1:]]
+    if getattr(settings, "openrouter_cache_rolling", True):
+        out = _mark_rolling(out, 4 - len(parts))
+    return out
+
+
+_CACHE_MARK = {"type": "ephemeral"}
+# The per-call state message; it changes on every call, so a breakpoint on it
+# writes a cache entry no later request can read.
+_VOLATILE_TAIL_PREFIX = "[CURRENT STATE]"
+
+
+def _has_cache_mark(content) -> bool:
+    return isinstance(content, list) and any(isinstance(p, dict) and "cache_control" in p for p in content)
+
+
+def _strip_cache_marks(messages: list[dict]) -> list[dict]:
+    """Every breakpoint removed, for a model that is not eligible.
+
+    The lead system message and a message that was a plain string go back to
+    one string (some backends reject unknown part keys); a message with image
+    parts keeps its parts, minus the marks.
+    """
+    out = []
+    for i, m in enumerate(messages):
+        content = m.get("content")
+        if not _has_cache_mark(content):
+            out.append(m)
+            continue
+        parts = [{k: v for k, v in p.items() if k != "cache_control"} if isinstance(p, dict) else p for p in content]
+        texts_only = all(isinstance(p, dict) and p.get("type") == "text" for p in parts)
+        if i == 0 or (texts_only and len(parts) == 1):
+            out.append({**m, "content": "".join(p.get("text", "") for p in parts if isinstance(p, dict))})
+        else:
+            out.append({**m, "content": parts})
+    return out
+
+
+def _markable(m: dict) -> bool:
+    # User role only: OpenRouter documents cache_control on system and user
+    # content parts; it does not document it on tool or assistant messages,
+    # and a rejected part shape would fail every call. Mid-turn system rows
+    # are user-role carriers by now (normalize_for_openrouter).
+    if m.get("role") != "user":
+        return False
+    content = m.get("content")
+    if isinstance(content, str):
+        return bool(content.strip()) and not content.startswith(_VOLATILE_TAIL_PREFIX)
+    if isinstance(content, list):
+        return any(isinstance(p, dict) and p.get("type") == "text" and (p.get("text") or "").strip() for p in content)
+    return False
+
+
+def _with_mark(m: dict) -> dict:
+    content = m.get("content")
+    if isinstance(content, str):
+        return {**m, "content": [{"type": "text", "text": content, "cache_control": dict(_CACHE_MARK)}]}
+    parts = [dict(p) if isinstance(p, dict) else p for p in content]
+    for p in reversed(parts):
+        if isinstance(p, dict) and p.get("type") == "text" and (p.get("text") or "").strip():
+            p["cache_control"] = dict(_CACHE_MARK)
+            break
+    return {**m, "content": parts}
+
+
+def _mark_rolling(messages: list[dict], room: int) -> list[dict]:
+    """Rolling breakpoints in the conversation, so the history is cached too.
+
+    Two marks: the newest markable message, and the newest markable message
+    before the final assistant message, which is where the previous request
+    put its newest mark. Each request then reads what the one before wrote,
+    and writes what the next will read. The system head holds the other two
+    of the provider's four.
+    """
+    if room <= 0 or len(messages) < 2:
+        return messages
+    last_assistant = max((i for i, m in enumerate(messages) if m.get("role") == "assistant"), default=-1)
+    newest = next((i for i in range(len(messages) - 1, 0, -1) if _markable(messages[i])), None)
+    previous = next((i for i in range(last_assistant - 1, 0, -1) if _markable(messages[i])), None)
+    targets = []
+    for idx in (newest, previous):
+        if idx is not None and idx not in targets:
+            targets.append(idx)
+    out = list(messages)
+    for idx in targets[:room]:
+        out[idx] = _with_mark(out[idx])
+    return out
 
 
 def normalize_for_openrouter(messages: list[dict]) -> list[dict]:

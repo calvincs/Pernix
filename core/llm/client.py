@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import asyncio
 import logging
+import sys
 from typing import AsyncGenerator
 
 from config import settings
@@ -225,6 +227,77 @@ async def chat_with_backup(client: "LLMClient", *, model: str, **kwargs) -> "Cha
         return await client.chat(model=backup, **kwargs)
 
 
+# Usage-row source for a one-shot call, from the first calling module outside
+# core.llm. One table here instead of a tag at twenty call sites.
+_SOURCE_BY_MODULE = (
+    ("core.scout", "scout"),
+    ("core.reflect", "reflect"),
+    ("core.memory.distill", "distill"),
+    ("core.context.compaction", "compaction"),
+    ("core.extensions.rlm", "rlm"),
+    ("core.extensions.model_mgmt", "call_model"),
+    ("sessions.hooks", "title"),
+)
+
+
+def _caller_source(depth: int = 2) -> str:
+    """The usage source of the code that called LLMClient.chat."""
+    try:
+        frame = sys._getframe(depth)
+    except ValueError:
+        return "oneshot"
+    while frame is not None:
+        name = frame.f_globals.get("__name__", "") or ""
+        if not name.startswith("core.llm"):
+            for prefix, source in _SOURCE_BY_MODULE:
+                if name == prefix or name.startswith(prefix + "."):
+                    return source
+            return "oneshot"
+        frame = frame.f_back
+    return "oneshot"
+
+
+async def _record_usage(response: ChatResponse, requested: str, session_id: str, source: str) -> None:
+    """Book one non-streaming call to token_usage. Never fails the call.
+
+    Without a session id, work done inside an incognito turn books to that
+    session's root, so the row is purged with it; other work books to no
+    session (NULL).
+    """
+    try:
+        usage = getattr(response, "usage", None)
+        prompt = int(getattr(usage, "prompt_tokens", 0) or 0)
+        completion = int(getattr(usage, "completion_tokens", 0) or 0)
+        if usage is None or (prompt <= 0 and completion <= 0):
+            return
+        from core import incognito
+        from core.llm.pricing import estimate
+        from db import models as db
+
+        sid = session_id or incognito.active_root() or None
+        cache_read = int(getattr(usage, "cache_read_tokens", 0) or 0)
+        cache_write = int(getattr(usage, "cache_write_tokens", 0) or 0)
+        served = getattr(response, "model", "") or requested
+        await asyncio.to_thread(
+            db.add_token_usage,
+            session_id=sid,
+            model=served,
+            prompt_tokens=prompt,
+            completion_tokens=completion,
+            total_tokens=int(getattr(usage, "total_tokens", 0) or 0) or prompt + completion,
+            cache_read_tokens=cache_read,
+            cache_write_tokens=cache_write,
+            cost_estimate=estimate(served, prompt, completion, cache_read, cache_write),
+            source=source,
+            provider=getattr(response, "provider", "") or "",
+            requested_model=requested,
+            routing_reason="automatic_failover" if served != requested else "selected",
+        )
+        response.usage_recorded = True
+    except Exception as e:
+        logger.warning("usage row not written (%s, source %s): %s", requested, source, e)
+
+
 class LLMClient:
     """High-level LLM client used by agent, evaluator, scout, etc.
 
@@ -246,8 +319,17 @@ class LLMClient:
         session_priority: int = PRIORITY_BACKGROUND,
         response_format: dict | None = None,
         tool_choice: dict | str | None = None,
+        usage_source: str = "",
     ) -> ChatResponse:
-        """Non-streaming chat. Semaphore managed per-provider by router."""
+        """Non-streaming chat. Semaphore managed per-provider by router.
+
+        Books one token_usage row per successful call, tagged `usage_source`
+        (else inferred from the calling module), and marks the response
+        usage_recorded so a caller that books its own row can skip it.
+        """
+        # Read before the first await: the caller's frame is still the
+        # one below this one.
+        source = usage_source or _caller_source()
         model = model or settings.llm_model
         max_tokens = max_tokens or derive_max_output(model)
 
@@ -263,8 +345,10 @@ class LLMClient:
             _session_id=session_id,
             _session_created_at=session_created_at,
             _session_priority=session_priority,
+            _usage_source=source,
             **extra,
         )
+        await _record_usage(response, model, session_id, source)
         return response
 
     async def chat_stream(
@@ -332,6 +416,13 @@ class LLMClient:
             )
         except Exception:
             return self.resolve_provider(model)
+
+    def is_self_hosted(self, model: str = "") -> bool:
+        """True when this model runs on a self-hosted server (local outage window applies)."""
+        try:
+            return bool(self.router.is_self_hosted(model or settings.llm_model))
+        except Exception:
+            return False
 
     def has_capacity(self, model: str = "") -> bool:
         """Check if the provider for this model has an available semaphore slot."""

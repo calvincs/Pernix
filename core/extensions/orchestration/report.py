@@ -26,6 +26,7 @@ from __future__ import annotations
 import hashlib
 import json
 import logging
+import re
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
@@ -44,6 +45,37 @@ LEGACY_NAME = "summary.md"
 # can carry an earlier timestamp than it. Two seconds absorbs that without
 # widening a window that is minutes long in practice.
 _WINDOW_SLACK_S = 2.0
+
+# The first line of a clean stamp `_finalize_worker` writes when the worker
+# wrote no report of its own. It used to read `# AUTO-STAMPED (...; worker did
+# not write an explicit summary)`, which models took for a warning. Stamps in
+# that older wording stay on disk, so readers recognize both.
+_STAMP_HEADER_RE = re.compile(r"^# (?:AUTO-STAMPED|Worker result) \(.*\)[ \t]*$")
+
+
+def stamp_header(basis: str) -> str:
+    """The neutral first line of a clean stamp, newline included."""
+    return f"# Worker result (last reply; no report file was written; {basis})\n"
+
+
+def is_stamp_header(line: str) -> bool:
+    """True for a clean-stamp first line, in the current or the old wording."""
+    return bool(_STAMP_HEADER_RE.match(line.strip()))
+
+
+def strip_stamp_header(text: str) -> tuple[str, bool]:
+    """Drop clean-stamp header lines from `text`.
+
+    Returns the remaining text and whether any header line was found.
+    """
+    kept: list[str] = []
+    found = False
+    for line in text.splitlines():
+        if is_stamp_header(line):
+            found = True
+            continue
+        kept.append(line)
+    return "\n".join(kept).strip(), found
 
 
 def report_name(worker_id: str) -> str:
@@ -87,7 +119,13 @@ def save_run(worker_id: str, run: dict) -> None:
         logger.error("save_run failed for %s: %s", worker_id, e)
 
 
-def begin_run(worker_id: str, *, workspace_home: str | None, reason: str = "") -> dict:
+def begin_run(
+    worker_id: str,
+    *,
+    workspace_home: str | None,
+    reason: str = "",
+    batch: str | None = None,
+) -> dict:
     """Open a new run and return its record.
 
     `workspace_home` is the worker's own soft default root — the space home
@@ -135,6 +173,9 @@ def begin_run(worker_id: str, *, workspace_home: str | None, reason: str = "") -
         "report_name": name,
         "retired": retired[-5:],
     }
+    carried = batch if batch is not None else prior.get("batch")
+    if carried:
+        run["batch"] = carried
     save_run(worker_id, run)
     logger.info(
         "Worker %s run %d opened (%s) — report %s",
@@ -214,7 +255,8 @@ def record_stamp(worker_id: str, *, artifact: Path, header: str) -> None:
 def is_our_stamp(worker_id: str, ref: "ReportRef | None") -> bool:
     """True when the artifact is byte-for-byte the stamp this harness wrote
     for the CURRENT run. Everything else — including a worker-authored
-    `# AUTO-STAMPED (reflect=pass...)` — is content, not a trust statement."""
+    `# AUTO-STAMPED (reflect=pass...)` or `# Worker result (...)` line — is
+    content, not a trust statement."""
     if ref is None:
         return False
     run = load_run(worker_id)

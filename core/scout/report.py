@@ -83,6 +83,25 @@ class SessionBrief:
         return "\n".join(lines)
 
 
+def _model_note(model: str, reason: str, rationale: str) -> str:
+    """Advice, never an order: the agent decides whether to use the model."""
+    why = rationale or reason or "a capability the task needs"
+    try:
+        from core.llm import pricing
+
+        paid = pricing.is_paid(model)
+        price = pricing.price_text(pricing.price_for(model))
+    except Exception:
+        paid, price = True, "price unknown"
+    if not paid:
+        return f"[MODEL NOTE]\n{model} could help here ({why}). It is a local model."
+    return (
+        f"[MODEL NOTE]\n{model} could help here ({why}). It is a PAID external model ({price}). "
+        "Stay on the local model unless you are stuck or the user asked. If you use it, use it for the "
+        "one subtask that needs it."
+    )
+
+
 @dataclass
 class ScoutReport:
     """Structured output from scout agent. Budget: ~1,800 tokens max."""
@@ -119,6 +138,9 @@ class ScoutReport:
     # Model recommendation (for tasks needing special capabilities)
     recommended_model: str = ""
     model_rationale: str = ""
+    # Why a model is named: "" | capability | stuck | user_request. Checked
+    # against the facts by core.llm.routing_policy before the note renders.
+    model_reason: str = ""
 
     # Session orientation
     session_state: str = ""  # Max ~200 tokens
@@ -203,12 +225,7 @@ class ScoutReport:
         if self.session_state:
             parts.append(f"[SESSION STATE]\n{self.session_state}")
         if self.recommended_model:
-            parts.append(
-                f"[RECOMMENDED MODEL]\n"
-                f"Use model: {self.recommended_model}\n"
-                f"Reason: {self.model_rationale}\n"
-                f"Spawn a worker with this model for the task requiring it."
-            )
+            parts.append(_model_note(self.recommended_model, self.model_reason, self.model_rationale))
         # Skill injection (hybrid: top-1 auto-injected, others by name)
         if self.injected_skill:
             parts.append(

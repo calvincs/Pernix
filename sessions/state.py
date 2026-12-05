@@ -53,6 +53,11 @@ class PendingMessage(NamedTuple):
     # after, so a crash between the debit and the dispatch is recoverable at
     # boot instead of silently spending the goal's allowance on nothing.
     continuation_id: int | None = None
+    # For a synthetic worker resume: the finished watch-set it was built
+    # for. A resume that waited in the queue while its parent parked on a
+    # NEW set of workers describes the old set and is dropped at dispatch;
+    # the new set's own resume follows. None = never dropped on this ground.
+    watch_key: frozenset | None = None
 
     @classmethod
     def coerce(cls, entry) -> "PendingMessage":
@@ -316,6 +321,9 @@ class AgentSession:
 
     # Worker watch-set: worker IDs this session is waiting on (Gap 1+2+5)
     _watched_worker_ids: set = field(default_factory=set)
+    # Watched workers that finished since the last resume message was built.
+    # The resume manifest lists these (plus any unread worker) in full.
+    _finished_watch_ids: set = field(default_factory=set)
 
     # Subprocesses tools are currently blocked on (bash, RLM children), keyed
     # by an opaque handle. A single slot used to live here, but two concurrent
@@ -335,6 +343,13 @@ class AgentSession:
     # (settings.shell_user_interrupt_after_s). Read from tool threads; a plain
     # int is enough because only the event loop writes it.
     user_steer_seq: int = 0
+    # Bumped by notify_parent after a worker's message reached this session.
+    # A blocking await_workers compares it with the value it started with and
+    # returns, so the model reads the message instead of waiting on, deaf.
+    worker_notify_seq: int = 0
+    # True while a blocking await_workers call is polling for this session.
+    # notify_parent reads it only to word its reply.
+    blocking_await_active: bool = False
 
     # Monotonic-ish timestamp of the last "workers appear stalled" warning
     # emitted by orchestration.await_workers, which logs at most once a minute.

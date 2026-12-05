@@ -1,4 +1,5 @@
-"""Egress notices: tell an incognito session when its data leaves this machine.
+"""Egress notices: tell an incognito session when its data leaves this machine,
+and any session when a paid external model works for it.
 
 An incognito session is only as private as the places it sends text to. This
 module answers two questions:
@@ -235,6 +236,8 @@ def forget(root_id: str | None) -> None:
     with _seen_lock:
         for key in [k for k in _seen if k[0] == root_id]:
             _seen.discard(key)
+    for sid in [k for k, v in _paid_roots.items() if v[0] == root_id or k == root_id]:
+        _paid_roots.pop(sid, None)
 
 
 def _root_for(session_id: str | None) -> str | None:
@@ -355,15 +358,128 @@ def _provider_of(model: str) -> str:
     return resolver(model)
 
 
-def note_model_call(session_id: str | None, model: str, provider: str = "", *, failover: bool = False) -> bool:
+def _top_ancestor(session_id: str) -> str | None:
+    """The top-level session a worker (or a worker's worker) belongs to."""
+    from db import models as db
+
+    current, seen = session_id, set()
+    for _ in range(16):
+        if current in seen:
+            break
+        seen.add(current)
+        row = db.get_session(current)
+        if not row:
+            return None if current == session_id else current
+        parent = row.get("parent_session_id")
+        if not parent:
+            return current
+        current = parent
+    return current
+
+
+# session id -> (top-level root, root's selected model). A worker's parent
+# never changes, and the root's own model is read once per process: a paid
+# call then costs no database read once its notice was shown.
+_paid_roots: dict[str, tuple[str, str]] = {}
+
+
+def _paid_root(session_id: str) -> tuple[str, str] | None:
+    cached = _paid_roots.get(session_id)
+    if cached is not None:
+        return cached
+    from db import models as db
+
+    root = _top_ancestor(session_id)
+    if not root:
+        return None
+    row = db.get_session(root) or {}
+    found = (root, row.get("model_override") or "")
+    if len(_paid_roots) > 4096:
+        _paid_roots.clear()
+    _paid_roots[session_id] = found
+    return found
+
+
+def note_paid_model(session_id: str | None, model: str, provider: str = "", *, source: str = "") -> bool:
+    """Tell an ordinary session that a paid external model is working for it.
+
+    One notice row on the top-level session, plus a `model.external` event,
+    once per (session, model) per process. Not for the session's own selected
+    model or the configured background model: the user picked those. Never
+    blocks the call, never raises, never picks another model.
+    """
+    try:
+        if not session_id:
+            return False
+        model = model or settings.llm_model
+        from core.llm import pricing
+
+        if not pricing.is_paid(model, provider):
+            return False
+        found = _paid_root(session_id)
+        if not found:
+            return False
+        root, selected = found
+        dedupe = (root, "paid-model", model.lower())
+        with _seen_lock:
+            if dedupe in _seen:
+                return False
+        if model in {selected or settings.llm_model, settings.background_model}:
+            # The cached pick can be stale after a switch: read it fresh
+            # before deciding this model needs no notice.
+            from db import models as db
+
+            current = (db.get_session(root) or {}).get("model_override") or ""
+            _paid_roots[session_id] = (root, current)
+            if model in {current or settings.llm_model, settings.background_model}:
+                return False
+        from db import models as db
+
+        with _seen_lock:
+            if dedupe in _seen:
+                return False
+            _seen.add(dedupe)
+        if source == "call_model":
+            by = "call_model"
+        elif source == "rlm":
+            by = "rlm_process"
+        elif session_id != root:
+            by = f"worker {session_id[:8]}"
+        else:
+            by = source or "this session"
+        price = pricing.price_text(pricing.price_for(model)).replace(" per 1M", " per 1M tokens")
+        text = f"Paid external model in use: {model} ({price}), started by {by}."
+        try:
+            db.add_message(root, "notice", text)
+        except Exception:
+            with _seen_lock:
+                _seen.discard(dedupe)
+            raise
+        try:
+            from sessions.manager import get_manager
+
+            get_manager().emit(root, {"type": "model.external", "model": model, "message": text})
+        except Exception as e:
+            logger.debug("model.external event not sent: %s", type(e).__name__)
+        return True
+    except Exception as e:
+        logger.warning("paid model notice failed (%s)", type(e).__name__)
+        return False
+
+
+def note_model_call(
+    session_id: str | None, model: str, provider: str = "", *, failover: bool = False, source: str = ""
+) -> bool:
     """A model call is about to run for a session.
 
-    An ordinary call is reported when its endpoint is not on this machine. A
-    failover is always reported: the session is now on a model the user did
-    not pick, and they should know where it runs.
+    An ordinary session hears about a paid external model (note_paid_model).
+    In an incognito session, a call is reported when its endpoint is not on
+    this machine; a failover is always reported: the session is now on a
+    model the user did not pick, and they should know where it runs.
     """
     try:
         if not _root_for(session_id):
+            note_paid_model(session_id, model, provider, source=source)
             return False
         model = model or settings.llm_model
         provider = provider or _provider_of(model)

@@ -287,7 +287,7 @@ When reflect returns `retry`, `_run_agent_retry()` (`manager.py:2008`) re-enters
 
 Reflect emits `{verdict, reasoning, failure_cause, confidence, strategy}` (`core/reflect.py:78-101`). Consequences:
 
-- `pass` → loop breaks, turn settles; worker auto-stamp header becomes `# AUTO-STAMPED (reflect=pass ...)` (`manager.py:1862-1863`)
+- `pass` → loop breaks, turn settles; worker auto-stamp header becomes `# Worker result (last reply; no report file was written; reflect=pass)` (`_finalize_worker` in `sessions/manager.py`; older stamps read `# AUTO-STAMPED (...)` and are still recognized)
 - `retry` → `reflect_retry_requested=True`, retry loop re-runs scout+agent with the retry directive prepended
 - `escalate` → no retry; worker auto-stamp becomes `# ESCALATED (reflect verdict: escalate)` (`manager.py:1850-1856`), signalling parent not to trust the output
 - retries exhausted with verdict still `retry` → `# UNVERIFIED (reflect verdict: retry, retries exhausted)` (`manager.py:1857-1861`)
@@ -620,7 +620,7 @@ Tools with `"worker"` in `denied_session_types`: every orchestration tool (`spaw
 
 ### 4.4 Result handoff
 
-Parent reads results via `get_worker_result()` which already encodes the reflect verdict in a header (`# AUTO-STAMPED`, `# UNVERIFIED`, `# ESCALATED`, `# INCOMPLETE`, `# CANCELLED`, `# ERROR`, or no header for a worker-written summary). Parent can branch on trustworthiness — use-as-is / inspect transcript (`get_worker_transcript`) / resume (`resume_worker`) / spawn fresh (`spawn_worker`) / escalate to user — without re-running its own quality check.
+Parent reads results via `get_worker_result()` which already encodes the reflect verdict in a header (`# Worker result (...)`, formerly `# AUTO-STAMPED`; `# UNVERIFIED`, `# ESCALATED`, `# INCOMPLETE`, `# CANCELLED`, `# ERROR`, or no header for a worker-written summary). Parent can branch on trustworthiness — use-as-is / inspect transcript (`get_worker_transcript`) / resume (`resume_worker`) / spawn fresh (`spawn_worker`) / escalate to user — without re-running its own quality check.
 
 ### 4.5 Cross-turn state
 

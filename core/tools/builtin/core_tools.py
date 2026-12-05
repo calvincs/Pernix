@@ -8,6 +8,7 @@ import re
 import shlex
 import subprocess
 import tempfile
+import time
 from pathlib import Path
 
 from config import settings
@@ -1410,6 +1411,16 @@ def bash(command: str, timeout: int | None = None, _context: dict | None = None)
         # seconds (session b23ffafde5ba: two exact-600s stalls). wait() returns
         # when the shell exits, regardless of what grandchildren still hold
         # the capture fds.
+        # A cancel can land after this pool thread entered bash but before the
+        # child is registered: the session's process kill then finds nothing,
+        # and the child would run to its own end. The dispatch's cancel event
+        # is set before that kill, so checking it on both sides of the
+        # register closes the window.
+        _cancel_ev = (_context or {}).get("_cancel_event")
+        _session = _get_session_from_context(_context)
+        if _bash_cancelled(_cancel_ev, _session):
+            return _cancelled_result(0, "", cwd_display, [])
+
         with (
             tempfile.TemporaryFile(mode="w+b") as out_f,
             tempfile.TemporaryFile(mode="w+b") as err_f,
@@ -1430,10 +1441,10 @@ def bash(command: str, timeout: int | None = None, _context: dict | None = None)
             # one session must not overwrite each other's entry, or the loser
             # becomes unkillable and holds its executor thread until the child
             # exits on its own.
-            _session = _get_session_from_context(_context)
             _proc_handle = None
             if _session:
                 _proc_handle = _session.register_process(process, (_context or {}).get("_call_id", ""))
+            _started = time.monotonic()
 
             # Resolve effective timeout: caller override (capped at 30 min)
             # falls back to global setting. Negative/zero treated as "use default".
@@ -1443,7 +1454,11 @@ def bash(command: str, timeout: int | None = None, _context: dict | None = None)
                 effective_timeout = settings.shell_timeout
 
             try:
-                interrupted_after = _wait_or_user_interrupt(process, effective_timeout, _session)
+                if _bash_cancelled(_cancel_ev, _session):
+                    raise _BashCancelled(int(time.monotonic() - _started))
+                interrupted_after = _wait_or_user_interrupt(
+                    process, effective_timeout, _session, cancel_event=_cancel_ev
+                )
                 if interrupted_after is not None:
                     _kill_process_tree(process)
                     _out_text, _out_meta = _capture_evidence(out_f, "stdout")
@@ -1466,6 +1481,12 @@ def bash(command: str, timeout: int | None = None, _context: dict | None = None)
                         "total_chars": len(partial),
                         "was_error": False,
                     }
+            except _BashCancelled as cancelled:
+                _kill_process_tree(process)
+                _out_text, _out_meta = _capture_evidence(out_f, "stdout")
+                _err_text, _err_meta = _capture_evidence(err_f, "stderr")
+                partial = (_out_text + _err_text).strip()
+                return _cancelled_result(cancelled.elapsed, partial, cwd_display, [_out_meta, _err_meta])
             except subprocess.TimeoutExpired:
                 _kill_process_tree(process)
                 # Include what the command managed to print — the difference
@@ -1583,18 +1604,58 @@ def _get_session_from_context(ctx: dict | None):
         return None
 
 
-def _wait_or_user_interrupt(process, timeout: float, session) -> int | None:
+class _BashCancelled(Exception):
+    """The turn was cancelled while bash ran; the caller kills the tree."""
+
+    def __init__(self, elapsed: int):
+        super().__init__(elapsed)
+        self.elapsed = elapsed
+
+
+def _bash_cancelled(cancel_event, session) -> bool:
+    """Whether this dispatch or the session's turn was cancelled."""
+    if cancel_event is not None and cancel_event.is_set():
+        return True
+    return bool(session is not None and getattr(session, "cancel_requested", False))
+
+
+def _cancelled_result(elapsed: int, partial: str, cwd_display: str, metas: list) -> tuple[str, dict]:
+    """Tool result for a bash call whose turn was cancelled.
+
+    Neutral on who cancelled (user, cascade, canary timeout), and not a
+    failure: an "Error:" here read like a
+    flaky tool, and the model re-ran the same command on its next turn.
+    """
+    msg = f"[cancelled after {elapsed}s. The command was stopped. " "Do not run it again unless asked.]"
+    if partial:
+        msg += f"\n[partial output before the cancel]\n{partial[-2000:]}"
+    if metas:
+        msg = _prepend_acquisition_notes(msg, metas)
+    return msg, {
+        "exit_code": None,
+        "timed_out": False,
+        "cancelled": True,
+        "cwd": cwd_display,
+        "truncated": False,
+        "total_chars": len(partial),
+        "was_error": False,
+    }
+
+
+def _wait_or_user_interrupt(process, timeout: float, session, cancel_event=None) -> int | None:
     """Wait for `process` like process.wait(timeout), but give way to the user.
 
     Returns None when the process exited. Returns the seconds elapsed when a
     user message arrived mid-command and the command had run at least
     settings.shell_user_interrupt_after_s — the caller kills it. Raises
-    subprocess.TimeoutExpired on the normal timeout, as wait() does.
+    _BashCancelled when the dispatch's cancel event is set or the session's
+    turn was cancelled — the caller kills it. Raises subprocess.TimeoutExpired
+    on the normal timeout, as wait() does.
     """
     import time as _time
 
     grace = int(getattr(settings, "shell_user_interrupt_after_s", 0) or 0)
-    if session is None or grace <= 0:
+    if session is None and cancel_event is None:
         process.wait(timeout=timeout)
         return None
     start_seq = getattr(session, "user_steer_seq", 0)
@@ -1610,7 +1671,14 @@ def _wait_or_user_interrupt(process, timeout: float, session) -> int | None:
         except subprocess.TimeoutExpired:
             pass
         elapsed = _time.monotonic() - started
-        if elapsed >= grace and getattr(session, "user_steer_seq", 0) != start_seq:
+        if _bash_cancelled(cancel_event, session):
+            raise _BashCancelled(int(elapsed))
+        if (
+            session is not None
+            and grace > 0
+            and elapsed >= grace
+            and getattr(session, "user_steer_seq", 0) != start_seq
+        ):
             return int(elapsed)
 
 

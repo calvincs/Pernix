@@ -1602,6 +1602,28 @@ def _turn_tool_call_index(rows: list[dict]) -> dict:
     return index
 
 
+def _turn_pin_graded(msgs: list[dict], page: list[dict]) -> None:
+    """Move each reflect row that names the turn it graded onto that turn.
+
+    A deferred grade is written minutes after its turn, often while the next
+    turn runs, so the time window puts it under the wrong turn. The row's
+    `graded_turn_id` is the state-log turn id it was taken for; a graded turn
+    that is not on this page gets None. Rows without the field keep the
+    window's answer."""
+    index = {t["turn_id"]: i for i, t in enumerate(page)}
+    for msg in msgs:
+        if msg.get("role") != "reflect":
+            continue
+        body, _ = _turn_json_body(msg.get("content"))
+        graded = body.get("graded_turn_id") if isinstance(body, dict) else None
+        if graded is None:
+            continue
+        try:
+            msg["_turn"] = index.get(int(graded))
+        except (TypeError, ValueError):
+            continue
+
+
 def _turn_assign(
     msgs: list[dict], starts: list[int], his: list[int], next_start_ms: int | None, win_lo_ms: int
 ) -> None:
@@ -1939,6 +1961,7 @@ def get_turns(session_id: str, before_turn: int = 0, limit: int = 20) -> dict:
         msg["_ms"] = _turn_stamp_to_ms(msg["created_at"])
         msg["_meta"], _ = _turn_json_body(msg["metadata"])
     _turn_assign(msgs, starts, his, next_start_ms, win_lo_ms)
+    _turn_pin_graded(msgs, page)
 
     for row in usage_rows:
         row["_ms"] = _turn_stamp_to_ms(row["created_at"])
@@ -2884,13 +2907,88 @@ def token_usage_by_model_since(since_iso: str, until_iso: str | None = None) -> 
     with connect_sessions() as conn:
         rows = conn.execute(
             """SELECT model, provider, requested_model, routing_reason, failure_reason, session_id,
-                      COALESCE(SUM(total_tokens), 0) as total, COUNT(*) as calls
+                      COALESCE(SUM(total_tokens), 0) as total, COUNT(*) as calls,
+                      COALESCE(SUM(cost_estimate), 0) as cost
                FROM token_usage WHERE created_at >= ? AND created_at <= ?
                GROUP BY model, provider, requested_model, routing_reason, failure_reason, session_id
                ORDER BY total DESC""",
             (anchor, until),
         ).fetchall()
         return [dict(r) for r in rows]
+
+
+# Rows the harness writes as user turns. They continue work the user
+# started, so the scan goes back past them to the user's own message.
+_SYNTHETIC_USER_PREFIXES = ("[Worker ", "[Watched workers have completed", "[goal continuation ", "[REFLECT")
+_SYNTHETIC_KINDS = frozenset({"worker", "refine", "skill_change_sweep", "rlm_probe"})
+
+
+def turn_user_rows(session_id: str, scan: int = 200) -> list[dict]:
+    """The running turn's user rows, oldest first: the row that opened the
+    turn plus the corrections sent after it.
+
+    Harness-written rows (worker deliveries, worker resumes, goal
+    continuations, reflect retries) are not the user's words: they are
+    skipped and the scan goes on back to the message that started the work.
+    """
+    with connect_sessions() as conn:
+        rows = conn.execute(
+            """SELECT id, content, metadata, created_at FROM messages
+               WHERE session_id = ? AND role = 'user' ORDER BY id DESC LIMIT ?""",
+            (session_id, int(scan)),
+        ).fetchall()
+    out: list[dict] = []
+    for r in rows:
+        row = dict(r)
+        try:
+            meta = json.loads(row.get("metadata") or "{}") or {}
+        except (TypeError, ValueError):
+            meta = {}
+        if not isinstance(meta, dict):
+            meta = {}
+        kind = meta.get("delivery_kind")
+        content = row.get("content") or ""
+        if kind in _SYNTHETIC_KINDS or content.startswith(_SYNTHETIC_USER_PREFIXES):
+            continue
+        out.append(row)
+        if kind != "correction" and not meta.get("injected"):
+            break
+    return list(reversed(out))
+
+
+def child_sessions_since(parent_id: str, since_iso: str) -> list[dict]:
+    """Sessions spawned by `parent_id` at or after `since_iso`."""
+    with connect_sessions() as conn:
+        rows = conn.execute(
+            """SELECT id, model_override, created_at FROM sessions
+               WHERE parent_session_id = ? AND created_at >= ? ORDER BY created_at""",
+            (parent_id, since_iso),
+        ).fetchall()
+        return [dict(r) for r in rows]
+
+
+def turn_notice_count(session_id: str, root_msg_id: int) -> int:
+    """System notices stamped for this turn only (metadata ephemeral_turn),
+    leaving out the one-round kind (ephemeral_rounds)."""
+    with connect_sessions() as conn:
+        rows = conn.execute(
+            """SELECT metadata FROM messages WHERE session_id = ? AND role = 'system'
+               AND id > ? AND metadata LIKE '%ephemeral_turn%'""",
+            (session_id, int(root_msg_id)),
+        ).fetchall()
+    n = 0
+    for r in rows:
+        try:
+            meta = json.loads(r["metadata"] or "{}")
+        except (TypeError, ValueError):
+            continue
+        if (
+            isinstance(meta, dict)
+            and meta.get("ephemeral_turn") == int(root_msg_id)
+            and not meta.get("ephemeral_rounds")
+        ):
+            n += 1
+    return n
 
 
 def set_session_reasoning_effort(session_id: str, effort: str | None) -> None:
@@ -4061,21 +4159,25 @@ def cleanup_old_partials(max_age_hours: int = 1) -> int:
         return cur.rowcount
 
 
-def prune_orphaned_token_usage(max_age_days: int = 30) -> int:
-    """Delete token_usage rows with NULL session_id or older than max_age_days."""
+def prune_orphaned_token_usage(max_age_days: int = 400) -> int:
+    """Delete token_usage rows older than max_age_days.
+
+    Rows whose session was deleted keep a NULL session_id (FK ON DELETE SET
+    NULL) and are kept: they are the only record of what that work cost, and
+    usage-by-model totals must not drop when a session is deleted. Incognito
+    purges remove their own rows elsewhere.
+    """
     from datetime import timedelta
 
-    cutoff = (datetime.now(timezone.utc) - timedelta(days=max_age_days)).isoformat()
+    # created_at is SQLite's CURRENT_TIMESTAMP ("YYYY-MM-DD HH:MM:SS"); an
+    # ISO "T" cutoff would compare wrong for rows written on the cutoff day.
+    cutoff = (datetime.now(timezone.utc) - timedelta(days=max_age_days)).strftime("%Y-%m-%d %H:%M:%S")
     with connect_sessions() as conn:
-        # Orphaned rows (session deleted, FK set to NULL). Rows billed to a
-        # LIVE goal are exempt — a long-lived goal must not lose its
-        # accounting base to the 30-day TTL (plan 3b).
+        # Rows billed to a LIVE goal are exempt: a long-lived goal must not
+        # lose its accounting base to the retention TTL.
         live_goal = "(goal_id IS NULL OR goal_id NOT IN (SELECT id FROM session_goals WHERE status IN ('active', 'paused', 'budget_limited')))"
-        cur1 = conn.execute(f"DELETE FROM token_usage WHERE session_id IS NULL AND {live_goal}")
-        # Old rows beyond retention
-        cur2 = conn.execute(f"DELETE FROM token_usage WHERE created_at < ? AND {live_goal}", (cutoff,))
-        total = (cur1.rowcount or 0) + (cur2.rowcount or 0)
-        return total
+        cur = conn.execute(f"DELETE FROM token_usage WHERE created_at < ? AND {live_goal}", (cutoff,))
+        return cur.rowcount or 0
 
 
 def prune_old_session_messages(max_age_days: int = 7) -> int:

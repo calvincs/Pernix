@@ -197,10 +197,10 @@ def test_a_stamp_this_harness_wrote_is_not_double_gated(run_a, mgr):
     w = mgr.get(wid)
     asyncio.run(mgr._finalize_worker(w))
     body = _report_path(wid).read_text()
-    assert body.startswith("# AUTO-STAMPED")
+    assert body.startswith("# Worker result (")
     out = get_worker_result(wid)
-    assert out.startswith("# AUTO-STAMPED")
-    assert out.count("# AUTO-STAMPED") == 1
+    assert out.startswith("# Worker result (")
+    assert out.count("# Worker result (") == 1
 
 
 def test_a_message_worker_reprompt_does_not_reuse_the_previous_report(run_a, mgr):

@@ -15,6 +15,8 @@ from db import models as db
 @pytest.fixture(autouse=True)
 def _flag_on(monkeypatch):
     monkeypatch.setattr("config.settings.openrouter_cache_control", True)
+    # These pin the system-head marks; the rolling marks have their own tests.
+    monkeypatch.setattr("config.settings.openrouter_cache_rolling", False, raising=False)
 
 
 def _msgs(content="STATIC-BYTES\n\nSCOUT-BYTES"):

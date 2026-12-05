@@ -6,6 +6,27 @@ For the full list of changes by date, see [changelog.md](changelog.md). For DB s
 
 ---
 
+## Upgrading to 3.5.1
+
+Patch release, tagged as `v3.5.1`. No migrations. Update `main` (or check out
+`v3.5.1`) and run `pip install -r requirements.txt` (caps `av` below 19); for
+Docker, `docker compose up -d --build pernix`.
+
+- **Price lookups.** With `model_price_auto_fetch` on (the default), Pernix
+  reads the public OpenRouter models list once a day to price paid models
+  (cached in `data/model_prices_cache.json`). Turn it off, or set prices in
+  `model_prices`, on a machine that must not make that request.
+- **Paid workers need a reason.** `spawn_worker` with a paid model needs
+  `model_reason` (`stuck`, `capability` or `user_request`). Set
+  `paid_worker_requires_reason` to `false` for the old behavior.
+- **`await_workers` returns early.** A blocking wait returns on the first
+  finished worker or a worker message. Set `await_return_on_first` to
+  `false` if a scheduled job expects the wait-for-all behavior.
+- **Corrections interrupt generation** after 10 s
+  (`steer_interrupt_stream_after_s`, `0` = off).
+- **Usage rows are kept** when you delete a normal session, for 400 days
+  (`token_usage_retention_days`, `0` = forever).
+
 ## Upgrading to 3.5.0
 
 Minor release, tagged as `v3.5.0`. Back up `data/` first, then update `main`

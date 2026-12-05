@@ -13,7 +13,7 @@ SETTINGS_PATH = DATA_DIR / "settings.json"
 ENV_PATH = Path(".env")
 
 # Single source of truth for the release version (health endpoints, FastAPI docs).
-APP_VERSION = "3.5.0"
+APP_VERSION = "3.5.1"
 
 # Fields that are machine-specific and should not be persisted
 _NO_PERSIST = {
@@ -102,6 +102,14 @@ class Settings:
     # doomed request and — worse — replaces the original error with the
     # quota 403, masking what actually went wrong (0 disables the breaker).
     provider_quota_cooldown_s: int = 600
+    # How long a self-hosted model server that is down or restarting is
+    # retried, with backoff, before a call falls back to the backup model.
+    # Self-hosted means Ollama, or the openai provider with any base URL that
+    # is not api.openai.com (vLLM and other OpenAI-compatible servers). A
+    # model reload takes about a minute; the old 30 s ladder sent every
+    # reload to the paid backup. Hosted providers are not affected.
+    # 0 = off (the plain 5/10/15 s ladder).
+    local_llm_retry_window_s: int = 90
     # Automatic-failover watch: trailing 24h of recorded streaming usage.
     # Only attributed automatic failovers count in the numerator; selected
     # models and unknown historical routes do not prove provider failure.
@@ -109,12 +117,31 @@ class Settings:
     # Watch-only: routing never changes. share=0 disables and resolves it.
     fallback_burn_alert_share: float = 0.25
     fallback_burn_min_tokens: int = 50000
-    # Optional per-model pricing for token_usage.cost_estimate: model id →
-    # {"in": USD per 1M prompt tokens, "out": USD per 1M completion tokens}.
-    # Unpriced models keep cost_estimate NULL (the pre-existing behavior);
-    # local models simply stay unlisted. Display/telemetry only — nothing
-    # routes on cost.
+    # Manual price override for token_usage.cost_estimate: model id →
+    # {"in": USD per 1M prompt tokens, "out": USD per 1M completion tokens,
+    # optional "cache_read"/"cache_write"}. Wins over the prices fetched from
+    # OpenRouter's model list (core/llm/pricing.py). Self-hosted models cost 0;
+    # a hosted model with no price anywhere keeps cost_estimate NULL. A hosted
+    # OpenAI endpoint publishes no prices, so its models need an entry here.
     model_prices: dict = field(default_factory=dict)
+    # Fetch prices from OpenRouter's /models listing and keep a disk copy
+    # (data/model_prices_cache.json), refreshed after this many hours. A failed
+    # fetch keeps the old copy.
+    model_price_auto_fetch: bool = True
+    model_price_refresh_hours: int = 24
+    # Per-model override of the catalog's tier and tags: model id →
+    # {"tier": 1-3, "tags": ["vision", ...], "paid": bool}. Tier comes from
+    # the price when absent, which is only a rough proxy for strength.
+    model_tags: dict = field(default_factory=dict)
+    # Alert when explicitly selected paid models (not failover) spent more
+    # than this many USD over the trailing 24 h. 0 = off. Watch-only.
+    paid_spend_alert_usd: float = 5.0
+    # spawn_worker on a paid model needs a model_reason the harness can check
+    # against facts (capability, stuck, user_request). Off = no check.
+    paid_worker_requires_reason: bool = True
+    # Output budget for one call_model call. Reasoning models spend part of
+    # it thinking, so 4096 left some answers empty.
+    call_model_max_tokens: int = 8192
     openrouter_base_url: str = "https://openrouter.ai/api/v1"
     openrouter_max_concurrent: int = 4  # Max concurrent OpenRouter requests
     openrouter_models: list = field(default_factory=list)
@@ -123,6 +150,9 @@ class Settings:
     # cache_control markers at the static-prefix and scout-section
     # boundaries. Other models/providers are untouched.
     openrouter_cache_control: bool = True
+    # Move one cache breakpoint forward with the conversation (anthropic/* via
+    # OpenRouter), so a long tool loop reads its history from cache.
+    openrouter_cache_rolling: bool = True
     # Native OpenAI-compatible provider (adaptation plan 1a). The API key is
     # env-only (OPENAI_API_KEY) — never a settings field, because
     # settings.json is plaintext on disk. base_url is overridable so any
@@ -145,6 +175,13 @@ class Settings:
     # Set it to the server's own limit (vLLM --limit-mm-per-prompt); one
     # picture over that limit is a 400 and a failover. 0 = no limit.
     image_max_per_prompt: int = 0
+    # Pixels per side of one image token, for the context-size estimate of a
+    # picture (Qwen-style vision encoders: 28). Estimate only; nothing is sent.
+    image_token_patch_px: int = 28
+    # Per-model multiplier on the history token estimate: model id -> factor
+    # (clamped to 0.8-1.5). For a model whose tokenizer counts more tokens
+    # than the estimator does. Empty = 1.0 for every model.
+    token_estimate_factors: dict = field(default_factory=dict)
     # Force supports_audio=True for models where auto-detection misses audio capability.
     # Audio-capable Ollama models (gemma4, nemotron3, …) accept WAV bytes via the
     # same `images[]` field; the server dispatches by RIFF/WAVE magic bytes.
@@ -203,6 +240,22 @@ class Settings:
     context_budget: int = 192_000
     max_tokens: int = 32_000
     compaction_threshold: float = 0.75
+    # Which earlier assistant thinking is echoed back to the model: "turn" =
+    # only the current turn's, "all" = every kept reply (the old behavior).
+    thinking_echo_scope: str = "turn"
+    # Shed old thinking in steps of this fraction of the budget, so the cut
+    # point stays put for many rounds and the prompt cache survives.
+    thinking_shed_step: float = 0.35
+    # Prune old tool-result views in steps of this fraction of the
+    # view-prune pressure line, so the cut point holds for many rounds and
+    # the prompt cache survives. 0 = the old rule (no stepping).
+    view_prune_step: float = 0.35
+    # A reply that is all thinking and hits the output cap gets one retry at
+    # low reasoning effort before the turn ends.
+    reasoning_cap_retry: bool = True
+    # A user correction that arrives while a generation has run this many
+    # seconds stops that generation so the correction is read next. 0 = off.
+    steer_interrupt_stream_after_s: int = 10
     compaction_keep_tokens: int = 51_000
     context_critical_threshold: float = 0.85
     # View pruning (audit P2). Previously an unconditional hardcode: every
@@ -396,6 +449,9 @@ class Settings:
     # repaired) instead of staying invisible to every downstream consumer.
     distill_audit_enabled: bool = True
     distill_audit_per_day: int = 2  # sampled sessions per UTC day (0 disables)
+    # Distill caps the weight of a prohibition the agent asserted on its own
+    # (a refusal) until the turn's grade confirms it.
+    distill_cap_asserted_prohibitions: bool = True
 
     # --- Gates / goals (long-running work, plan Phase 3) ---
     # Deterministic gates: user-authored shell checks that run before
@@ -466,6 +522,9 @@ class Settings:
     rlm_max_subcalls: int = 50  # sub-LLM call ledger, shared across depths
     rlm_max_concurrent_subcalls: int = 3
     rlm_timeout_seconds: int = 900  # wall clock per run
+    # Lower cap for a run started by a worker: the parent waits on the worker
+    # meanwhile. The run's timeout is min(rlm_timeout_seconds, this).
+    rlm_worker_timeout_seconds: int = 900
     rlm_run_retention_days: int = 30  # workspace/rlm/<run_id> purge age
     # Worker sessions (spawned by spawn_worker) had no retention at all: the
     # live box held 36, eleven older than a month, with 7 MB of messages.
@@ -580,6 +639,9 @@ class Settings:
 
     # --- Orchestration (extension) ---
     max_concurrent_workers: int = 5
+    # A blocking await_workers returns as soon as the first worker ends (with
+    # a partial marker) instead of waiting for all of them.
+    await_return_on_first: bool = True
 
     # --- Web Search ---
     web_search_enabled: bool = True  # search_web tool only active when True
@@ -596,6 +658,10 @@ class Settings:
     # default, and deliberately: the archive is what "not delete" means, so
     # a horizon on it is the user opting back in to losing transcripts.
     session_delete_archived_days: int = 0
+    # Token-usage rows (the cost ledger) older than this are pruned. Rows
+    # outlive their session on purpose, so deleting a chat keeps its spend.
+    # 0 or less keeps the ledger forever.
+    token_usage_retention_days: int = 400
     # The agent's scratch folder, <workspace>/tmp (its TMPDIR), lives in the
     # bind-mounted data dir and survives rebuilds, so snooze deletes its
     # top-level entries once nothing in them has changed for this many days.

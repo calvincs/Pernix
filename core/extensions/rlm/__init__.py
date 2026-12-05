@@ -98,6 +98,23 @@ def _session_identity(context: dict | None):
     return session, sid, created_at, priority
 
 
+def _run_timeout(session, sid: str) -> float:
+    """Wall clock for one run. A worker gets the lower worker cap: its
+    parent sits waiting for it the whole time."""
+    timeout = float(settings.rlm_timeout_seconds)
+    stype = getattr(session, "session_type", None)
+    if stype is None and sid:
+        try:
+            stype = (db.get_session(sid) or {}).get("session_type")
+        except Exception:
+            stype = None
+    if stype == "worker":
+        cap = float(getattr(settings, "rlm_worker_timeout_seconds", 0) or 0)
+        if cap > 0:
+            timeout = min(timeout, cap)
+    return timeout
+
+
 def _resolve_sources(source) -> tuple[str | None, list[Path], str]:
     """Map the tool's `source` arg to (inline_text, files, description).
 
@@ -546,6 +563,7 @@ def rlm_process(task: str, source, model: str = "", continue_from: str = "", _co
 
     client = get_llm_client()
     session, sid, created_at, priority = _session_identity(ctx)
+    run_timeout = _run_timeout(session, sid)
     root_model = _resolve_root_model()
     sub_model = model or _resolve_sub_model()
     allowed = {m for m in (root_model, sub_model, settings.background_model, settings.llm_model) if m}
@@ -559,6 +577,7 @@ def rlm_process(task: str, source, model: str = "", continue_from: str = "", _co
                 session_id=sid,
                 session_created_at=created_at,
                 session_priority=priority,
+                usage_source="rlm",
             ),
             loop,
         )
@@ -589,7 +608,7 @@ def rlm_process(task: str, source, model: str = "", continue_from: str = "", _co
     # here — before staging context, spawning a child, or minting run rows —
     # with an answer the agent can act on instead of retrying.
     if sid:
-        needed = float(settings.rlm_timeout_seconds) + _BUDGET_GRACE
+        needed = run_timeout + _BUDGET_GRACE
         try:
             ensure_session_budget(sid, needed + _GUARD_SLACK)
             remaining = session_seconds_remaining(sid)
@@ -632,7 +651,7 @@ def rlm_process(task: str, source, model: str = "", continue_from: str = "", _co
         max_iterations=settings.rlm_max_iterations,
         max_subcalls=settings.rlm_max_subcalls,
         max_concurrent_subcalls=settings.rlm_max_concurrent_subcalls,
-        timeout_seconds=float(settings.rlm_timeout_seconds),
+        timeout_seconds=run_timeout,
         max_depth=settings.rlm_max_depth,
     )
     try:
@@ -800,7 +819,9 @@ def register(reg: ToolRegistry) -> None:
             "then call with source=path or source=[path, ...]; a single non-path string is treated as "
             "inline text. `task` is the question to answer about the source. Runs take minutes (caps: "
             f"{settings.rlm_max_iterations} turns, {settings.rlm_max_subcalls} sub-calls, "
-            f"{settings.rlm_timeout_seconds}s) and return one answer plus a trace in workspace rlm/<run_id>/. "
+            f"{settings.rlm_timeout_seconds}s, or "
+            f"{min(settings.rlm_timeout_seconds, settings.rlm_worker_timeout_seconds or settings.rlm_timeout_seconds)}s "
+            "when called from a worker) and return one answer plus a trace in workspace rlm/<run_id>/. "
             "The optional `model` overrides the sub-call model for this run. If a run ends partial "
             "(timeout/caps), its durable outputs are saved — call again with continue_from=<run_id>, the "
             "same source, and a narrowed task to build on that work instead of restarting."

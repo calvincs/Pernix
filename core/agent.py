@@ -60,7 +60,11 @@ _MUTATING_TOOLS = frozenset({"file_write", "file_edit", "multiedit", "repl", "ba
 # cycle when it does not (first live terminal run, 2026-11-18: a model paging
 # through a reference pane was told "You are repeating tool calls (terminal)"
 # and abandoned a working session).
-_OUTPUT_COMPARED_TOOLS = frozenset({"bash", "terminal", "browser"})
+# await_workers / check_workers: a partial wait returns early by design, so
+# the next identical call is the expected follow-up (live check 2026-12-05:
+# the second await_workers() after "[Partial: 1/2 done]" drew a false
+# "You are repeating tool calls" note).
+_OUTPUT_COMPARED_TOOLS = frozenset({"bash", "terminal", "browser", "await_workers", "check_workers"})
 
 # Empirically-verified tool-name hallucinations with compatible argument schemas.
 # Rewrite silently (logged) instead of burning a round on the difflib hint path.
@@ -209,10 +213,18 @@ class StuckDetector:
     # The next round runs without tools so the model has to answer.
     force_text: bool = False
     loop_break_used: bool = False
+    # (tool name, args hash) → whether that call's latest failure was tagged
+    # "[transient]", and the keys whose one free retry is already spent.
+    transient_failures: dict = field(default_factory=dict)
+    transient_forgiven: set = field(default_factory=set)
+    # The call this round that matched an earlier one (signal 2 or 3), for
+    # the notice to name. Reset by every evaluate().
+    matched_call: dict | None = None
 
     def evaluate(self, content: str, tool_calls: list[dict] | None, tool_failures: dict, registry) -> tuple[float, int]:
         """Evaluate stuck signals. Returns (score 0-1, repeat_count)."""
         score = 0.0
+        self.matched_call = None
 
         # What THIS response actually touches. Signals 7 and 11 read counters
         # that stay sticky for the rest of the turn; charging them to a
@@ -232,14 +244,31 @@ class StuckDetector:
             score += 0.5
             self.behavioral_flags.add("content_repeat")
 
+        # The first identical retry of a call whose last failure said
+        # "[transient]" is what that tag asks for. Decided once here, so
+        # neither signal 2 nor signal 3 scores it; the second retry does.
+        forgiven_now: set = set()
+        for tc in tool_calls or []:
+            key = (tc.get("name", ""), _hash_args(tc.get("arguments", "")))
+            if (
+                self.transient_failures.get(key)
+                and key not in self.transient_forgiven
+                and any(key[1] in f for f in tool_failures.get(key[0], []))
+            ):
+                forgiven_now.add(key)
+        all_forgiven = bool(tool_calls) and all(
+            (tc.get("name", ""), _hash_args(tc.get("arguments", ""))) in forgiven_now for tc in tool_calls
+        )
+
         # Signal 2: Tool call cycle — same calls with NO intervening
         # workspace mutation. A verbatim rerun after a file edit or repl
         # execution is legitimate iteration and must not count.
         if tool_calls:
             sig = tuple(sorted(f"{tc.get('name','')}:{_hash_args(tc.get('arguments',''))}" for tc in tool_calls))
-            if any(s == sig and e == self.mutation_epoch for s, e in self.tool_call_history):
+            if not all_forgiven and any(s == sig and e == self.mutation_epoch for s, e in self.tool_call_history):
                 score += 0.4
                 self.behavioral_flags.add("tool_cycle")
+                self.matched_call = tool_calls[0]
             self.tool_call_history.append((sig, self.mutation_epoch))
             self.identical_calls = 0
             if not any(_is_poll_call(tc, registry) for tc in tool_calls):
@@ -247,15 +276,21 @@ class StuckDetector:
                 self.cycle_counts[key] = self.cycle_counts.get(key, 0) + 1
                 self.identical_calls = self.cycle_counts[key]
 
-        # Signal 3: Error-retry without change
+        # Signal 3: Error-retry without change (a forgiven transient retry,
+        # above, is free; the second identical retry scores as before).
         if tool_calls:
             for tc in tool_calls:
                 name = tc.get("name", "")
                 args_hash = _hash_args(tc.get("arguments", ""))
                 prev_fails = tool_failures.get(name, [])
                 if any(args_hash in f for f in prev_fails):
+                    key = (name, args_hash)
+                    if key in forgiven_now:
+                        self.transient_forgiven.add(key)
+                        continue
                     score += 0.4
                     self.behavioral_flags.add("error_loop")
+                    self.matched_call = tc
 
         # Signal 4: Noop (no tools, no substance)
         if not tool_calls and content and _is_meta_commentary(content):
@@ -448,6 +483,10 @@ class StuckDetector:
         if host_token:
             self.domain_hits[host_token] = self.domain_hits.get(host_token, 0) + 1
         self.web_result_history.append((tool_name, host_token, low_info, body_size))
+
+    def note_failure_text(self, tool_name: str, raw_args, content: str) -> None:
+        """Remember whether this call's latest failure was tagged transient."""
+        self.transient_failures[(tool_name, _hash_args(raw_args))] = "[transient]" in (content or "")
 
     def mark_failure(self, tool_name: str = "", args: dict | None = None) -> None:
         """Record that a tool failure occurred this round.
@@ -1426,6 +1465,11 @@ class _CompactionController:
     # works through a batch grows by one item every few rounds; compacting
     # every round would re-summarize constantly and spoil the prompt cache.
     PROACTIVE_GAP_ROUNDS = 8
+    # New rows after a "nothing to summarize" refusal before the compactor
+    # may be asked again. A fold of the live turn needs about four rows; eight
+    # keeps a long turn from paying a refusal (a full transcript read) every
+    # round.
+    REFUSAL_RETRY_ROWS = 8
 
     def __init__(self, session: AgentSession, session_id: str):
         self._session = session
@@ -1435,6 +1479,10 @@ class _CompactionController:
         self._awaiting_measure = False
         self._stalled = False
         self._refused = False
+        # A refusal of a failed in-turn fold stays for the turn; a plain
+        # "nothing to summarize" lapses once enough new rows exist.
+        self._refused_sticky = False
+        self._refused_at_rows: int | None = None
         self._floor_announced = False
         self._last_productive = False
         self._last_round: int | None = None
@@ -1477,11 +1525,32 @@ class _CompactionController:
         and the caller must not end the turn over it. Relief for a single
         long turn comes from the compiler's trim, which works.
 
-        Sticky for the turn because it cannot un-become true: the slice is
-        everything before the root, the transcript is append-only, and rows
-        only ever arrive after it.
+        No longer sticky for the whole turn: the compactor can now fold the
+        live turn's own finished rounds, so a turn that had nothing to fold
+        may have plenty a few rounds later. `recheck_refusal()` voids the
+        refusal once REFUSAL_RETRY_ROWS new rows exist. A failed fold of the
+        live turn (`outcome.in_turn`) stays sticky as before.
         """
         return self._refused
+
+    async def recheck_refusal(self) -> None:
+        """Void a lapsed refusal. One COUNT query per round, only while a
+        non-sticky refusal stands."""
+        if not self._refused or self._refused_sticky or self._refused_at_rows is None:
+            return
+        try:
+            rows = await asyncio.to_thread(db.count_messages, self._session_id)
+        except Exception:
+            logger.debug("refusal recheck failed for %s", self._session_id, exc_info=True)
+            return
+        if rows - self._refused_at_rows >= self.REFUSAL_RETRY_ROWS:
+            logger.info(
+                "Session %s: %d new rows since the compactor declined — it may be asked again",
+                self._session_id,
+                rows - self._refused_at_rows,
+            )
+            self._refused = False
+            self._refused_at_rows = None
 
     def announce_floor(self) -> bool:
         """True the first time per turn — so a turn riding the trim floor
@@ -1574,10 +1643,21 @@ class _CompactionController:
         # and burning the attempt budget on it only walked a long first turn
         # to compaction_failed three rounds sooner.
         self._refused = not compacted and outcome.reason == NOTHING_TO_SUMMARIZE
+        self._refused_sticky = False
+        self._refused_at_rows = None
         if not compacted and outcome.in_turn:
             # A failed fold of the live turn's own rounds is the old refusal
             # case: keep the turn on the compiler's trim, stop compacting.
+            # "Too few foldable rows" also reports in_turn, with the
+            # NOTHING_TO_SUMMARIZE reason; that one lapses like any refusal.
             self._refused = True
+            self._refused_sticky = outcome.reason != NOTHING_TO_SUMMARIZE
+        if self._refused and not self._refused_sticky:
+            try:
+                self._refused_at_rows = await asyncio.to_thread(db.count_messages, self._session_id)
+            except Exception:
+                # Unknown baseline: keep the old sticky behaviour.
+                logger.debug("row count at refusal failed for %s", self._session_id, exc_info=True)
         if not self._refused and (count_success or not compacted):
             self.attempts += 1
         self._last_productive = bool(compacted)
@@ -1775,6 +1855,7 @@ async def run_agent(
     )
     did_tool_calls = False
     _action_claim_checked = False
+    _turn_root_from_user: bool | None = None  # read once, on first need
     _sources_checked = False
     compaction = _CompactionController(session, session_id)
     compaction.turn_user_msg_id = _turn_user_msg_id
@@ -1799,6 +1880,12 @@ async def run_agent(
     # case from spinning the loop indefinitely.
     _length_continuation_count = 0
     LENGTH_CONTINUATION_LIMIT = 2
+
+    # A reply that spent the whole output budget on reasoning (finish_reason
+    # "length", no answer, no tool call) gets one retry per turn at low
+    # effort. Token counts of the failed tries feed the closing row.
+    _reasoning_cap_tokens: list[int] = []
+    _reasoning_low_next = False
 
     # Round-cap continuation (ARC-3 sweep finding #2): the 100-round ceiling
     # became the binding constraint on deep work — agents burn cognition
@@ -1957,6 +2044,9 @@ async def run_agent(
         # compiler is reading rows may or may not make it into this payload, and
         # an extra pass is recoverable where a dropped correction is not.
         _compiled_user_row_version = turn_state(session).user_row_version
+        # Same reasoning for a mid-turn correction: one that lands after this
+        # read is not in the payload, so it may interrupt the call below.
+        _compiled_steer_seq = getattr(session, "user_steer_seq", 0)
         payload = await asyncio.to_thread(
             compile_context,
             session_id=session_id,
@@ -1973,6 +2063,7 @@ async def run_agent(
 
         _last_context_tokens = payload.token_count
         compaction.observe(payload.token_count)
+        await compaction.recheck_refusal()
 
         # Context health check
         utilization = payload.token_count / max(effective_budget, 1)
@@ -2040,14 +2131,22 @@ async def run_agent(
         # A refusal costs no attempt, so `attempts == 0` alone would re-run
         # the compactor — a full transcript read — on every round of a turn
         # it has already said it cannot help with.
+        #
+        # A compaction that ran re-compiles this same round: `payload` was
+        # built before the fold, and sending it anyway paid for the summary
+        # and then shipped the full pre-fold history one more time. The
+        # recompiled round is not due again (attempts counted, _last_round is
+        # this round), so this cannot loop; a refusal or failure falls through
+        # and sends the payload it has.
         if payload.needs_compaction and compaction.proactive_due(tool_round):
-            await compaction.run(
+            if await compaction.run(
                 payload,
                 transition_reason="compact-proactive",
                 restore_state_on_failure=True,
                 tool_round=tool_round,
                 count_success=compaction.attempts == 0,
-            )
+            ):
+                continue
 
         # Normalize for provider
         messages = payload.messages
@@ -2080,27 +2179,59 @@ async def run_agent(
         # _tried_fallback is declared before the outer loop (per-turn sticky).
         # If we already fell back this turn, skip straight to the fallback model
         # rather than re-attempting the rate-limited primary on every round.
-        outcome = await stream_with_failover(
-            client=client,
-            session_id=session_id,
-            emit=session.emit_event,
-            on_activity=session.touch,
-            messages=messages,
-            base_messages=payload.messages,
-            static_prefix_chars=payload.static_prefix_chars,
-            tools=stream_tools,
-            model=settings.fallback_model if _tried_fallback else model,
-            max_output_cap=payload.effective_max_output,
-            goal_id=session.active_goal_id,
-            sched_created_at=_sched_created_at,
-            sched_priority=_sched_priority,
-            tried_fallback=_tried_fallback,
-            requested_model=_routing_requested_model if _tried_fallback else effective_model,
-            failure_reason=_routing_failure_reason,
-            # Only worth surfacing while we can still act on it; once the
-            # budget is spent an overflow is just another fatal stream error.
-            surface_context_overflow=compaction.can_help_with_overflow,
-        )
+        # The retry after a reasoning-cap reply runs this one call at low
+        # effort, then the session's own effort comes back. Same model.
+        _low_effort_call = _reasoning_low_next
+        _reasoning_low_next = False
+        if _low_effort_call:
+            reasoning_mod.set_session_effort("low")
+        try:
+            outcome = await _stream_unless_corrected(
+                session,
+                since_seq=_compiled_steer_seq,
+                after_s=float(getattr(settings, "steer_interrupt_stream_after_s", 10) or 0),
+                call=lambda: stream_with_failover(
+                    client=client,
+                    session_id=session_id,
+                    emit=session.emit_event,
+                    on_activity=session.touch,
+                    messages=messages,
+                    base_messages=payload.messages,
+                    static_prefix_chars=payload.static_prefix_chars,
+                    tools=stream_tools,
+                    model=settings.fallback_model if _tried_fallback else model,
+                    max_output_cap=payload.effective_max_output,
+                    goal_id=session.active_goal_id,
+                    sched_created_at=_sched_created_at,
+                    sched_priority=_sched_priority,
+                    tried_fallback=_tried_fallback,
+                    requested_model=_routing_requested_model if _tried_fallback else effective_model,
+                    failure_reason=_routing_failure_reason,
+                    # Only worth surfacing while we can still act on it; once the
+                    # budget is spent an overflow is just another fatal stream error.
+                    surface_context_overflow=compaction.can_help_with_overflow,
+                ),
+            )
+        finally:
+            if _low_effort_call:
+                reasoning_mod.set_session_effort(getattr(session, "reasoning_effort", None))
+        if outcome is None:
+            # The user sent a correction while the model was still writing an
+            # answer to the old ask. The whole reply is dropped, tool calls
+            # included (never a partial list), nothing is saved, and the round
+            # re-compiles with the correction in it. Not counted as a round.
+            logger.info(
+                "Session %s round %d: user correction arrived mid-generation — call cancelled, re-compiling",
+                session_id,
+                tool_round,
+            )
+            session.emit_event({"type": "stream.reset", "discard_partial": True, "reason": "user_correction"})
+            # One-shot round settings were spent on a call that did not
+            # finish; the re-run round still owes them.
+            stuck.force_text = stuck.force_text or _loop_break_round
+            _reasoning_low_next = _reasoning_low_next or _low_effort_call
+            session.touch()
+            continue
         _routing_requested_model = outcome.requested_model
         _routing_failure_reason = outcome.failure_reason
         _tried_fallback = outcome.tried_fallback
@@ -2188,6 +2319,55 @@ async def run_agent(
                 _stream_current_model,
                 len(collected_reasoning or ""),
             )
+            if getattr(settings, "reasoning_cap_retry", True):
+                _reasoning_cap_tokens.append(
+                    int(outcome.usage.completion_tokens) if outcome.usage else int(payload.effective_max_output or 0)
+                )
+                if len(_reasoning_cap_tokens) == 1:
+                    # One retry: a one-round note and low effort for the next
+                    # call only. Nothing of this round is saved; the note is
+                    # the only trace the model sees.
+                    _note_meta = {"ephemeral_rounds": 1}
+                    if _turn_user_msg_id is not None:
+                        _note_meta["ephemeral_turn"] = int(_turn_user_msg_id)
+                    await asyncio.to_thread(
+                        db.add_message,
+                        session_id,
+                        "system",
+                        "Harness note (not from the user): your last reply spent the whole output budget on "
+                        "reasoning and produced no answer and no tool call. Reason briefly now, then make one "
+                        "tool call or write the answer.",
+                        metadata=json.dumps(_note_meta),
+                    )
+                    _reasoning_low_next = True
+                    # A cap on a tools-off round retries with tools still off.
+                    if _loop_break_round:
+                        stuck.force_text = True
+                    session.touch()
+                    tool_round += 1
+                    _rounds_spent += 1
+                    continue
+                # Two in a row: the retry ended the same way. Leave a row so a
+                # parent or the worker stamp has text to read, and end the turn with its own
+                # reason instead of a silent "complete".
+                _n = max(_reasoning_cap_tokens)
+                _cap_text = (
+                    f"(no answer: the output budget was used up by reasoning on two calls in a row, {_n} tokens each)"
+                )
+                await _save_turn_msg("assistant", _cap_text)
+                session.emit_event(
+                    {
+                        "type": "stream.done",
+                        "usage": _last_usage.__dict__ if _last_usage else {},
+                        "model": _stream_current_model,
+                    }
+                )
+                session.termination_reason = "reasoning_cap"
+                return
+        elif collected_content or collected_tool_calls:
+            # The limit is two caps in a row, not two per turn: a reply with
+            # something in it resets the count for a later cap.
+            _reasoning_cap_tokens.clear()
 
         # --- Length-truncation continuation ---
         if (
@@ -2233,8 +2413,13 @@ async def run_agent(
 
             # A reply claiming work on a turn with no tool call. Graded live as
             # "Reran" with nothing run: the most trust-breaking failure left.
+            # A turn opened by a worker notification or a schedule restates
+            # work an earlier turn did; "no tool ran" is true and irrelevant.
+            if _turn_root_from_user is None:
+                _turn_root_from_user = await asyncio.to_thread(_turn_root_is_from_user, _turn_user_msg_id)
             if (
                 not _action_claim_checked
+                and _turn_root_from_user
                 and collected_content
                 and tool_round < settings.max_tool_rounds - 2
                 and not session.cancel_requested
@@ -2499,7 +2684,12 @@ async def run_agent(
             # before unwinding so the transcript never carries a tool_use
             # with no result (the compiler also repairs the view, but the
             # persisted row is what every later compile starts from).
-            await _stub_unanswered_calls(parsed_calls, save_turn_msg=_save_turn_msg, exc=exc)
+            await _stub_unanswered_calls(
+                parsed_calls,
+                save_turn_msg=_save_turn_msg,
+                exc=exc,
+                session_cancel=_is_session_cancel(session),
+            )
             raise
         await _record_round_results(
             parsed_calls,
@@ -3111,11 +3301,39 @@ def record_tool_outcome(turn, result) -> None:
         a_entry["failures"] += 1
 
 
-async def _stub_unanswered_calls(parsed_calls: list[dict], *, save_turn_msg, exc: BaseException) -> None:
-    """Persist an error tool row for every call in a round that died before
+# Neutral on who cancelled: the session flag is also set by canary and job
+# timeouts, the parent-to-worker cascade and cancel_worker, not only the user.
+CANCEL_STUB = "[cancelled before it finished. The call was stopped. Do not run it again unless asked.]"
+
+
+def _is_session_cancel(session) -> bool:
+    """A deliberate cancel of this session's turn, as opposed to a shutdown drain."""
+    if not getattr(session, "cancel_requested", False):
+        return False
+    try:
+        from sessions.manager import get_manager
+
+        return not getattr(get_manager(), "shutting_down", False)
+    except Exception:
+        return True
+
+
+async def _stub_unanswered_calls(
+    parsed_calls: list[dict], *, save_turn_msg, exc: BaseException, session_cancel: bool = False
+) -> None:
+    """Persist a tool row for every call in a round that died before
     `_record_round_results` ran, so the already-saved assistant `tool_calls`
-    row is never left unanswered."""
-    if isinstance(exc, asyncio.CancelledError):
+    row is never left unanswered.
+
+    A deliberate cancel gets its own wording and is not an error: the model
+    only sees this row (cancel notices are filtered from its context), and an
+    "Error: ... cancelled" row read like a flaky tool, so it re-ran the very
+    command that had been stopped."""
+    meta = {"was_error": True, "aborted": True}
+    if session_cancel and isinstance(exc, asyncio.CancelledError):
+        why = CANCEL_STUB
+        meta = {"was_error": False, "aborted": True, "cancelled": True}
+    elif isinstance(exc, asyncio.CancelledError):
         why = "Error: tool call cancelled before it returned."
     elif isinstance(exc, (asyncio.TimeoutError, TimeoutError)):
         why = "Error: tool round timed out before this call returned."
@@ -3131,7 +3349,7 @@ async def _stub_unanswered_calls(parsed_calls: list[dict], *, save_turn_msg, exc
                 why,
                 tool_call_id=tcid,
                 latency_ms=0,
-                metadata=json.dumps({"was_error": True, "aborted": True}),
+                metadata=json.dumps(meta),
             )
         except Exception as e:  # never mask the original unwind
             logger.warning("Could not stub aborted tool call %s: %s", tcid, e)
@@ -3268,6 +3486,7 @@ async def _record_round_results(
         # The result is still an error the model sees, and still not cached.
         if result.was_error and not is_command_failure(result):
             tool_failures.setdefault(result.tool_name, []).append(_hash_args(tc.get("arguments", "")))
+            stuck.note_failure_text(result.tool_name, tc.get("arguments", ""), result.content)
             stuck.mark_failure(tool_name=result.tool_name, args=item["parsed_args"])
         else:
             stuck.mark_success(tool_name=result.tool_name, args=item["parsed_args"], content=result.content)
@@ -3338,6 +3557,105 @@ def _is_recovery_move(
     return True
 
 
+HARNESS_NOTE_PREFIX = "Harness note (not from the user): "
+
+# How often a running generation checks for a user correction.
+_STEER_POLL_S = 0.5
+
+
+async def _stream_unless_corrected(session, *, since_seq: int, after_s: float, call):
+    """Run one LLM call; give it up if the user corrects the turn.
+
+    `call()` makes the coroutine (stream_with_failover). It runs as its own
+    task, created here so it copies this task's context (reasoning effort,
+    incognito, workspace). Every _STEER_POLL_S the user's steer counter is
+    compared with `since_seq`, its value when the request was compiled; once
+    it differs and the call has run `after_s` seconds, the task is cancelled
+    and None is returned. Cancelling unwinds the provider generators, whose
+    `finally` blocks release the router slot and close the HTTP stream.
+    A usage row already being written finishes in its thread, whole.
+
+    after_s <= 0 turns this off: the call is awaited as before. A worker's
+    steer does not move the counter, so only a person can interrupt. If the
+    turn itself is cancelled while waiting, the call is cancelled too and
+    the cancellation propagates.
+    """
+    if after_s <= 0:
+        return await call()
+    task = asyncio.ensure_future(call())
+    started = time.monotonic()
+    try:
+        while True:
+            done, _ = await asyncio.wait({task}, timeout=_STEER_POLL_S)
+            if done:
+                return task.result()
+            if getattr(session, "user_steer_seq", 0) == since_seq:
+                continue
+            if time.monotonic() - started < after_s:
+                continue
+            if not task.cancel():
+                return task.result()  # finished in the same instant: keep it
+            await asyncio.wait({task})
+            if not task.cancelled():
+                # It ended before the cancel landed. All or nothing: the
+                # reply is still dropped for the correction. Read the
+                # exception so asyncio does not log it as unretrieved.
+                task.exception()
+            return None
+    except asyncio.CancelledError:
+        task.cancel()
+        try:
+            await asyncio.wait({task})
+        except asyncio.CancelledError:
+            pass
+        if task.done() and not task.cancelled():
+            task.exception()  # retrieved, so asyncio does not log it
+        raise
+
+
+# Rows that open a turn on someone's behalf other than the user's. The
+# content prefixes cover rows written before the origin metadata existed.
+_NON_USER_DELIVERY_KINDS = frozenset({"worker", "scheduled"})
+_NON_USER_ROOT_PREFIXES = ("[Worker ", "[Watched workers have completed")
+
+
+def _turn_root_is_from_user(msg_id: int | None) -> bool:
+    """Whether the turn's root row was written by the user. Unknown = yes,
+    so a read failure keeps today's checks."""
+    if msg_id is None:
+        return True
+    try:
+        row = db.get_message(int(msg_id))
+    except Exception:
+        logger.debug("turn root read failed for %s", msg_id, exc_info=True)
+        return True
+    if not row:
+        return True
+    try:
+        meta = json.loads(row.get("metadata") or "{}")
+    except (TypeError, ValueError):
+        meta = {}
+    if isinstance(meta, dict) and (
+        meta.get("delivery_kind") in _NON_USER_DELIVERY_KINDS or meta.get("origin") == "worker"
+    ):
+        return False
+    return not str(row.get("content") or "").startswith(_NON_USER_ROOT_PREFIXES)
+
+
+def _call_label(tc: dict | None) -> str:
+    """One call, named exactly: the tool plus the start of its arguments."""
+    if not tc:
+        return "unknown"
+    args = tc.get("arguments", "")
+    if not isinstance(args, str):
+        try:
+            args = json.dumps(args, sort_keys=True)
+        except (TypeError, ValueError):
+            args = str(args)
+    args = " ".join(args.split())
+    return f"{tc.get('name', '') or 'unknown'}({args[:80]}{'...' if len(args) > 80 else ''})"
+
+
 async def _handle_stuck_signals(
     *,
     session_id: str,
@@ -3379,13 +3697,27 @@ async def _handle_stuck_signals(
     spinning and burns LLM time each round (observed: 16 in a row before the
     agent self-corrected).
     """
+
     # These notices are advice about THIS round's behavior. Stamped with the
     # turn they belong to, the compiler drops them from every later turn's
     # history — a stale "You are repeating tool calls" read as standing policy
     # and steered turns that had nothing to do with it (session 3dc5a307d751:
     # a notice from an earlier turn was still being obeyed rounds later). The
     # rows stay in the DB for the transcript UI.
-    _ephemeral = json.dumps({"ephemeral_turn": int(turn_user_msg_id)}) if turn_user_msg_id is not None else None
+    #
+    # They are also one-round: shown to the next model call and then dropped,
+    # so an old nudge does not sit in every later round of a long turn. The
+    # count is assistant rows after the notice. A "proceed" notice is written
+    # before this round's own assistant row is saved, so it needs two to
+    # reach the next call; the other paths discard the round and save none.
+    def _stamp(rounds: int) -> str:
+        meta: dict = {"ephemeral_rounds": rounds}
+        if turn_user_msg_id is not None:
+            meta["ephemeral_turn"] = int(turn_user_msg_id)
+        return json.dumps(meta)
+
+    _ephemeral = _stamp(1)
+    _named = _call_label((stuck.matched_call if stuck is not None else None) or (tool_calls or [None])[0])
 
     # Sessions with a user get an answer instead of another try. Workers and
     # jobs keep their tools below, because they may still owe a file.
@@ -3403,8 +3735,8 @@ async def _handle_stuck_signals(
             db.add_message,
             session_id,
             "system",
-            f"Tools are off for this reply: {names} was called {stuck.identical_calls} times with the same "
-            "arguments and nothing changed. Answer the user now from what you already have. Say what is "
+            f"{HARNESS_NOTE_PREFIX}Tools are off for this reply: {_named} was called {stuck.identical_calls} "
+            "times with the same arguments and nothing changed. Answer the user now from what you already have. Say what is "
             "done, what is not, and what you would try next.",
             metadata=_ephemeral,
         )
@@ -3414,15 +3746,14 @@ async def _handle_stuck_signals(
         # Not stuck this round — reset the consecutive-nudge counter so a
         # later separate stuck episode gets the full nudge budget.
         if repeats >= 1 and score > 0.3:
-            names = sorted({tc.get("name", "") for tc in (tool_calls or [])})
             await asyncio.to_thread(
                 db.add_message,
                 session_id,
                 "system",
-                f"You are repeating tool calls ({', '.join(names) if names else 'unknown'}). "
+                f"{HARNESS_NOTE_PREFIX}You are repeating tool calls ({_named}). "
                 "Do NOT retry the same operation. "
                 "Review what you have already accomplished and proceed to the next unfinished step.",
-                metadata=_ephemeral,
+                metadata=_stamp(2),
             )
         return "proceed", 0
 
@@ -3454,11 +3785,10 @@ async def _handle_stuck_signals(
     ask_user_available = "ask_user" in (active_tools or [])
     if nudges_used < nudge_limit:
         nudges_used += 1
-        recent_tool_names = sorted({tc.get("name", "") for tc in (tool_calls or [])})
-        used = ", ".join(recent_tool_names) or "n/a"
+        used = _named
         if ask_user_available:
             body = (
-                f"You appear to be stuck in a loop (recently used: {used}). "
+                f"{HARNESS_NOTE_PREFIX}You appear to be stuck in a loop (repeated call: {used}). "
                 "Do NOT retry the same approach. Call ask_user with a specific "
                 "clarifying question that names what you tried, what failed, and "
                 "what you need from the user to proceed. After ask_user returns, "
@@ -3466,7 +3796,7 @@ async def _handle_stuck_signals(
             )
         else:
             body = (
-                f"You appear to be stuck in a loop (recently used: {used}). "
+                f"{HARNESS_NOTE_PREFIX}You appear to be stuck in a loop (repeated call: {used}). "
                 "No user is reachable from this session, so decide for yourself. "
                 "Do NOT repeat those calls. Change approach: a different tool, a "
                 "different source, or fewer moving parts. If nothing else works, "
@@ -3485,13 +3815,13 @@ async def _handle_stuck_signals(
     )
     if ask_user_available:
         final = (
-            f"Stuck-detection nudged you {nudges_used} times to call ask_user and "
+            f"{HARNESS_NOTE_PREFIX}Stuck-detection nudged you {nudges_used} times to call ask_user and "
             "you did not. Write any file deliverable your task named, then "
             "summarize what you have and stop."
         )
     else:
         final = (
-            f"Stuck-detection nudged you {nudges_used} times to change approach and "
+            f"{HARNESS_NOTE_PREFIX}Stuck-detection nudged you {nudges_used} times to change approach and "
             "the loop continued. Write any file deliverable your task named — even "
             "partial, with gaps marked — then summarize what you have and stop."
         )
@@ -3886,15 +4216,15 @@ def _build_resource_status(
     if context_tokens is not None and budget:
         window = (
             f"Context window: {context_tokens:,}/{budget:,} tokens "
-            f"({context_tokens / budget * 100:.0f}% full, auto-compacted)"
+            f"({context_tokens / budget * 100:.0f}% full; compacts automatically when full)"
         )
     else:
-        window = f"Context window: {budget:,} tokens (auto-compacted)"
+        window = f"Context window: {budget:,} tokens (compacts automatically when full)"
     remaining = settings.max_tool_rounds - tool_round
     renewals = max(0, int(renewals_remaining or 0))
     if renewals:
         limit_note = (
-            f"in this window, {renewals} automatic renewal(s) of " f"{settings.max_tool_rounds} rounds still authorized"
+            f"in this window, {renewals} automatic renewal(s) of {settings.max_tool_rounds} rounds still authorized"
         )
     else:
         limit_note = "the only binding limit"

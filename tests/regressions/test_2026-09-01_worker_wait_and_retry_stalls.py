@@ -24,7 +24,8 @@ def mgr(monkeypatch):
 
 
 def test_a_spawn_failed_worker_counts_as_done():
-    src = inspect.getsource(orchestration.await_workers)
+    # The polling loop moved into _blocking_wait (2026-12-06).
+    src = inspect.getsource(orchestration._blocking_wait)
     assert "w.error or w.termination_reason" in src, "an errored idle worker must not read as pending"
 
 

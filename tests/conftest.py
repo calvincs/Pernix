@@ -38,6 +38,9 @@ def isolate_data(tmp_path, monkeypatch):
         monkeypatch.setattr(config.settings, field.name, deepcopy(getattr(config.settings, field.name)))
     # Tests of run-once scout turn it on themselves. The rest pin per-turn scout.
     monkeypatch.setattr("config.settings.scout_first_turn_only", False)
+    # The local-server outage window waits up to 90 s with real sleeps; tests
+    # of it turn it on themselves with patched clocks.
+    monkeypatch.setattr("config.settings.local_llm_retry_window_s", 0)
     monkeypatch.setattr("config.settings.db_path", str(tmp_path / "sessions.db"))
     monkeypatch.setattr("config.settings.workspace_dir", str(tmp_path / "workspace"))
     monkeypatch.setattr("config.settings.memory_dir", str(tmp_path / "memories"))
@@ -103,11 +106,14 @@ class FakeLLMClient:
         session_priority=2,
         response_format=None,
         tool_choice=None,
+        usage_source="",
     ):
         self.calls.append(
             {
                 "messages": messages,
                 "tool_choice": tool_choice,
+                "usage_source": usage_source,
+                "max_tokens": max_tokens,
                 "tools": tools,
                 "model": model,
                 "session_id": session_id,

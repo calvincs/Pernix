@@ -146,7 +146,7 @@ def test_call_model_fits_a_large_picture(tmp_path, monkeypatch):
     fake.router.registry.resolve_model_id = lambda m: m
     fake.router.registry.get_model_info = lambda m: MagicMock()
 
-    async def chat(messages, model="", max_tokens=0):
+    async def chat(messages, model="", max_tokens=0, **_kw):
         sent.append(messages)
         resp = MagicMock()
         resp.content, resp.model, resp.provider = "read", model, "test"

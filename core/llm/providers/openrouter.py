@@ -369,15 +369,51 @@ class OpenRouterProvider:
     async def _fetch_models(self) -> list[dict]:
         if self._models_cache is not None:
             return self._models_cache
+        fetched = await self._get_models_listing()
+        self._models_cache = fetched if fetched is not None else []
+        return self._models_cache
+
+    async def _get_models_listing(self) -> list[dict] | None:
+        """One GET /models. None on failure. A good listing also refreshes
+        the price copy (core/llm/pricing), which keeps the last good one."""
         client = self._get_quick_client()
         try:
             resp = await client.get(f"{self._base_url()}/models", headers=self._headers())
             resp.raise_for_status()
-            self._models_cache = resp.json().get("data", [])
+            data = resp.json().get("data", [])
         except Exception as e:
             logger.warning("Failed to fetch OpenRouter models: %s", e)
-            self._models_cache = []
-        return self._models_cache
+            return None
+        try:
+            from core.llm.pricing import record_catalog
+
+            record_catalog(data)
+        except Exception as e:
+            logger.debug("model prices not recorded: %s", e)
+        return data
+
+    async def refresh_catalog(self) -> bool:
+        """Refetch the listing for fresh prices. A failure keeps the cached
+        listing (and its output caps) as it was."""
+        fetched = await self._get_models_listing()
+        if not fetched:
+            return False
+        self._models_cache = fetched
+        return True
+
+    @staticmethod
+    def _prices(m: dict) -> tuple[float | None, float | None]:
+        from core.llm.pricing import prices_from_catalog
+
+        p = prices_from_catalog([m]).get(m.get("id", ""))
+        return (p["in"], p["out"]) if p else (None, None)
+
+    @staticmethod
+    def _paid(model: str) -> bool:
+        entry = (getattr(settings, "model_tags", None) or {}).get(model)
+        if isinstance(entry, dict) and "paid" in entry:
+            return bool(entry["paid"])
+        return True
 
     def clear_models_cache(self) -> None:
         """Invalidate the cached model list so next fetch hits the API."""
@@ -408,12 +444,16 @@ class OpenRouterProvider:
                 arch = m.get("architecture", {})
                 ctx = m.get("context_length", 128_000)
                 modality = arch.get("modality", "")
+                price_in, price_out = self._prices(m)
                 return ModelInfo(
                     id=model,
                     provider=self.name,
                     context_length=ctx,
                     supports_vision="image" in modality,
                     max_output_tokens=m.get("top_provider", {}).get("max_completion_tokens"),
+                    price_in=price_in,
+                    price_out=price_out,
+                    paid=self._paid(model),
                 )
         return ModelInfo(id=model, provider=self.name, context_length=128_000)
 
@@ -427,6 +467,7 @@ class OpenRouterProvider:
             if allowed and mid not in allowed:
                 continue
             arch = m.get("architecture", {})
+            price_in, price_out = self._prices(m)
             results.append(
                 ModelInfo(
                     id=mid,
@@ -437,6 +478,9 @@ class OpenRouterProvider:
                     # need the completion cap; get_model_info already carried
                     # it but list_models — the registry's populate path — did not.
                     max_output_tokens=m.get("top_provider", {}).get("max_completion_tokens"),
+                    price_in=price_in,
+                    price_out=price_out,
+                    paid=self._paid(mid),
                 )
             )
         return results

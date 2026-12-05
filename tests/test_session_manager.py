@@ -355,7 +355,7 @@ def _make_worker_with_assistant(
 
 
 async def test_finalize_worker_header_complete_reflect_pass():
-    """Normal completion with reflect=pass → AUTO-STAMPED header."""
+    """Normal completion with reflect=pass → the neutral worker-result header."""
     from pathlib import Path
 
     from config import settings as _s
@@ -367,7 +367,8 @@ async def test_finalize_worker_header_complete_reflect_pass():
     p = Path(_s.workspace_dir) / f".worker_{w.session_id[:12]}_summary.md"
     assert p.exists()
     text = p.read_text()
-    assert text.startswith("# AUTO-STAMPED")
+    assert text.startswith("# Worker result (last reply; no report file was written;")
+    assert "AUTO-STAMPED" not in text
     assert "reflect=pass" in text
     assert "I finished." in text
 

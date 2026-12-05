@@ -331,6 +331,10 @@ TERMINATION_TO_V2: dict[str, tuple[str, sv2.TerminationReason]] = {
     # the state log so post-mortem queries can distinguish "agent ran
     # out of LLM time mid-turn" from a genuine "complete" outcome.
     "budget_exhausted": ("loop-complete", sv2.TerminationReason.BUDGET_EXHAUSTED),
+    # The model spent its whole output budget on reasoning twice and wrote no
+    # answer. The v2 enum has no value of its own for it; the nearest durable
+    # class is a spent budget, and the in-memory reason keeps the exact name.
+    "reasoning_cap": ("loop-complete", sv2.TerminationReason.BUDGET_EXHAUSTED),
 }
 
 
@@ -1357,7 +1361,7 @@ class SessionManager:
 
         if sv2._current_state(session) is not sv2.SessionStateV2.FINALIZING:
             return
-        if session.termination_reason not in ("complete", "round_ceiling", "budget_exhausted"):
+        if session.termination_reason not in ("complete", "round_ceiling", "budget_exhausted", "reasoning_cap"):
             return
         if session.pending_messages:
             return
@@ -1903,7 +1907,15 @@ class SessionManager:
                 live
                 and current in {sv2.S.SCOUTING, sv2.S.PROCESSING, sv2.S.COMPACTING, sv2.S.PAUSE_REQUESTED, sv2.S.PAUSED}
             ) or current is sv2.S.AWAITING_WORKERS:
-                meta = {"injected": True, "delivery_kind": "correction", "delivery_status": "pending"}
+                # origin tells a worker's message apart from a person's: both
+                # are corrections to the live turn, but only one came from the
+                # user, and the readers that judge the user's intent need that.
+                meta = {
+                    "injected": True,
+                    "delivery_kind": "correction",
+                    "delivery_status": "pending",
+                    "origin": origin,
+                }
                 if session.current_turn_user_msg_id is not None:
                     meta["parent_user_msg_id"] = session.current_turn_user_msg_id
                 mid = db.add_message(session_id, "user", message, metadata=json.dumps(meta))
@@ -2114,8 +2126,12 @@ class SessionManager:
                         idempotency_key=idempotency_key,
                         metadata=json.dumps({"delivery_kind": origin, "delivery_status": "pending"}),
                     )
-                    session.last_user_msg_id = msg_id
-                    session.last_user_msg_at = now
+                    # Only a person's row may become the rapid-fire fold
+                    # target: a user message folded into a worker's
+                    # notification would read as the worker's words.
+                    if origin == "user":
+                        session.last_user_msg_id = msg_id
+                        session.last_user_msg_at = now
                 session.pending_messages.append(PendingMessage(message, system_prompt, True, now, msg_id))
                 # The options and the outcome handle ride with the row, not
                 # with the session: they come back out when _process_pending
@@ -2235,8 +2251,9 @@ class SessionManager:
                         idempotency_key=idempotency_key,
                         metadata=json.dumps({"delivery_kind": origin, "delivery_status": "pending"}),
                     )
-                    session.last_user_msg_id = _new_id
-                    session.last_user_msg_at = _time.monotonic()
+                    if origin == "user":
+                        session.last_user_msg_id = _new_id
+                        session.last_user_msg_at = _time.monotonic()
                     session.pending_messages.append(
                         PendingMessage(message, system_prompt, True, _time.monotonic(), _new_id)
                     )
@@ -2260,8 +2277,9 @@ class SessionManager:
                     idempotency_key=idempotency_key,
                     metadata=json.dumps({"delivery_kind": origin, "delivery_status": "pending"}),
                 )
-                session.last_user_msg_id = _new_id
-                session.last_user_msg_at = _time.monotonic()
+                if origin == "user":
+                    session.last_user_msg_id = _new_id
+                    session.last_user_msg_at = _time.monotonic()
                 session.current_turn_user_msg_id = _new_id
                 _started_id = _new_id
             # Last gate, after the persistence hop and still under the lock:
@@ -2669,6 +2687,7 @@ class SessionManager:
                     await self._on_watched_worker_done(session)
                 except Exception as _e:
                     logger.error("Cancel-path watcher notify failed: %s", _e)
+                await self._stamp_cancelled_worker(session)
             # A prompt that landed between the cancel endpoint clearing the
             # queue and the task unwinding is a new request, not part of
             # the cancelled turn; without this it sat in an IDLE_READY
@@ -2804,6 +2823,7 @@ class SessionManager:
                     await self._on_watched_worker_done(session)
                 except Exception as _e:
                     logger.error("Retry-cancel watcher notify failed: %s", _e)
+                await self._stamp_cancelled_worker(session)
             return
 
         # Stamp the worker's terminal summary file AFTER all reflect retries.
@@ -2962,6 +2982,42 @@ class SessionManager:
     # trailing marker to keep the file from ballooning for verbose workers.
     _STAMP_MAX_CHARS = 8000
 
+    def _may_stamp(self, session: AgentSession) -> bool:
+        """False once the worker is being deleted or its incognito family is
+        being purged. Delete pops the session before its cancel unwinds and
+        unlinks the summary file; a stamp written after that would put the
+        worker's last text back on disk, past the purge."""
+        if self._sessions.get(session.session_id) is not session:
+            return False
+        try:
+            row = db.get_session(session.session_id)
+            if row is None:
+                return False
+            root = row.get("incognito_root")
+            if root:
+                root_row = row if root == session.session_id else db.get_session(root)
+                if root_row is None or root_row.get("purging_at"):
+                    return False
+        except Exception as e:  # noqa: BLE001 — unknown means do not write
+            logger.debug("stamp check failed for %s: %s", session.session_id[:12], e)
+            return False
+        return True
+
+    async def _stamp_cancelled_worker(self, session: AgentSession) -> None:
+        """Write a cancelled worker's stamp: a CANCELLED header, its last
+        text and the files it wrote. Runs after the cancel settled and the
+        parent was told, never before, so a failure here cannot hold either
+        up. A report the worker wrote itself is left alone."""
+        if not self._may_stamp(session):
+            return
+        try:
+            await self._finalize_worker(session)
+        except asyncio.CancelledError:
+            logger.info("Cancelled-worker stamp interrupted for %s", session.session_id[:12])
+            raise
+        except Exception as _e:
+            logger.error("Cancelled-worker stamp failed for %s: %s", session.session_id, _e)
+
     async def _finalize_worker(self, session: AgentSession) -> None:
         """Ensure a worker's run ends with a report at the path its record names.
 
@@ -3045,12 +3101,33 @@ class SessionManager:
                 basis = "checks passed" if trust.verdict == "pass" else "no automated checks applied"
             else:
                 basis = f"reflect={trust.verdict}" if trust.verdict else "no grade"
-            header = f"# AUTO-STAMPED ({basis}; worker did not write an explicit summary)\n"
+            # Neutral wording: "AUTO-STAMPED" read to models as a warning.
+            header = _wreport.stamp_header(basis)
 
         truncated = len(last_text) > self._STAMP_MAX_CHARS
         body = last_text[: self._STAMP_MAX_CHARS] if last_text else "(no assistant output)"
         if truncated:
             body += "\n[truncated]"
+        # The last message alone did not say what the worker produced: a
+        # parent read "(no assistant output)" over a run that had written its
+        # files, and redid them. The stamp names the files this run wrote.
+        from core.extensions.orchestration import written_files_block as _files_block
+
+        files_block = await asyncio.to_thread(_files_block, session.session_id)
+        if files_block:
+            body += "\n\n" + files_block
+
+        # A cancelled worker is stamped after its cancel settled, so a
+        # resume_worker can have opened the next run meanwhile. Writing now
+        # would put this run's stamp at the new run's report path.
+        _run_now = await asyncio.to_thread(_wreport.load_run, session.session_id)
+        if (_run or {}).get("seq") != (_run_now or {}).get("seq"):
+            logger.info("Worker %s: stamp skipped — a new run opened meanwhile", session.session_id[:12])
+            return
+        # A delete or purge can start during the awaits above.
+        if not await asyncio.to_thread(self._may_stamp, session):
+            logger.info("Worker %s: stamp skipped — the session is being deleted", session.session_id[:12])
+            return
 
         def _write() -> None:
             workspace.mkdir(parents=True, exist_ok=True)
@@ -3342,6 +3419,7 @@ class SessionManager:
                 await self._resume_from_workers(parent)
             return
         watched.discard(worker_session.session_id)
+        parent._finished_watch_ids.add(worker_session.session_id)
         self._persist_watched(parent)
         if watched:
             # Purge any stale IDs for workers that already completed but were
@@ -3363,6 +3441,7 @@ class SessionManager:
                         stale.add(wid)
             if stale:
                 watched -= stale
+                parent._finished_watch_ids.update(stale)
                 self._persist_watched(parent)
             if watched:
                 return  # other workers still outstanding
@@ -3433,13 +3512,29 @@ class SessionManager:
         # restarted parent used to be handed "0 total" and then ordered to
         # collect every worker "listed above".
         inventory = self.worker_inventory(parent)
+        # Only what the parent still has to read: the watched workers that
+        # just finished and any worker whose result was never collected. The
+        # whole inventory used to be listed with "MUST read every worker
+        # listed", so a parent on its third batch re-read the first two.
+        finished = frozenset(getattr(parent, "_finished_watch_ids", ()) or ())
+        rows: dict[str, dict] = {}
+        listed: list[str] = []
+        for wid in inventory:
+            row = db.get_session(wid) or {}
+            rows[wid] = row
+            unread = not row.get("result_consumed_at") and not row.get("abandoned_at")
+            if wid in finished or unread:
+                listed.append(wid)
+        if not listed:
+            listed = list(inventory)
+        earlier = len(inventory) - len(listed)
         lines = [
-            f"{_WORKER_RESUME_PREFIX} — {len(inventory)} total]",
+            f"{_WORKER_RESUME_PREFIX} — {len(listed)} to read, {len(inventory)} total]",
         ]
         problem_workers: list[str] = []
-        for wid in inventory:
+        for wid in listed:
             w = self.get(wid)
-            row = db.get_session(wid) or {}
+            row = rows.get(wid) or {}
             # Run-scoped: a grade recorded below this run's message boundary
             # graded earlier output, so it does not certify what the parent is
             # about to synthesize (H10). The same scoping get_worker_result and
@@ -3492,7 +3587,7 @@ class SessionManager:
             elif verdict == "stale":
                 lines.append(f"  - {wid}{suffix}: UNVERIFIED (its last grade was of an earlier run)")
                 problem_workers.append(wid)
-            elif tr in ("round_ceiling", "stuck_loop", "budget_exhausted", "compaction_failed"):
+            elif tr in ("round_ceiling", "stuck_loop", "budget_exhausted", "compaction_failed", "reasoning_cap"):
                 lines.append(f"  - {wid}{suffix}: INCOMPLETE ({tr} — a hard cap, not completion)")
                 problem_workers.append(wid)
             elif verdict == "pass" and verification and verification != "verified":
@@ -3505,6 +3600,8 @@ class SessionManager:
                 lines.append(f"  - {wid}{suffix}: complete (no reflect verdict)")
             else:
                 lines.append(f"  - {wid}{suffix}: {tr}")
+        if earlier > 0:
+            lines.append(f"{earlier} earlier worker(s) already read: not listed.")
         lines.append(
             "Call get_worker_result(worker_id) for each worker (use the full id "
             "exactly as listed above) to read its full output."
@@ -3555,6 +3652,7 @@ class SessionManager:
         # what the reaper reads to decide a parked session is stuck. A
         # cancelled turn wants neither.
         parent._watched_worker_ids.clear()
+        parent._finished_watch_ids.clear()
         self._persist_watched(parent)
         parent.emit_event({"type": "turn.complete"})
         try:
@@ -3633,6 +3731,7 @@ class SessionManager:
                         parent.session_id[:12],
                     )
                     parent._watched_worker_ids.clear()
+                    parent._finished_watch_ids.clear()
                     self._persist_watched(parent)
                     parent.emit_event(
                         {
@@ -3645,7 +3744,10 @@ class SessionManager:
                 # Off-loop: one 100-row transcript read per worker, under the
                 # parent lock — an orchestrator with 20 workers stalled every
                 # SSE stream for the duration when this ran inline.
+                finished_snap = frozenset(parent._finished_watch_ids)
                 resume_msg = await asyncio.to_thread(self._build_resume_message, parent)
+                parent._finished_watch_ids.difference_update(finished_snap)
+                watch_key = finished_snap or None
                 # Re-validate before dispatching. Both awaits above are
                 # to_thread hops, and neither cancel route takes this lock, so a
                 # cancel that landed during the transcript read is invisible to
@@ -3667,7 +3769,7 @@ class SessionManager:
                         "Session %s: worker resume queued — the suspended turn is still settling",
                         parent.session_id[:12],
                     )
-                    parent.pending_messages.append(PendingMessage(resume_msg, None, False))
+                    parent.pending_messages.append(PendingMessage(resume_msg, None, False, watch_key=watch_key))
                     deferred_task = parent.task
                 elif current_v2 is sv2.SessionStateV2.AWAITING_WORKERS:
                     # Parent is suspended waiting — start a new agent turn directly.
@@ -3686,7 +3788,7 @@ class SessionManager:
                 elif current_v2 is sv2.SessionStateV2.IDLE_READY:
                     # Parent already returned to idle; push as a pending message so
                     # it's processed on the next available slot (Gap 1 auto-resume).
-                    parent.pending_messages.append(PendingMessage(resume_msg, None, False))
+                    parent.pending_messages.append(PendingMessage(resume_msg, None, False, watch_key=watch_key))
                     # _process_pending acquires lock itself, so release first.
         except asyncio.CancelledError:
             # The ordinary resume runs inside the finishing worker's own
@@ -3760,6 +3862,14 @@ class SessionManager:
                     session.session_id[:12],
                 )
                 return
+            # A resume built for one batch of workers that waited in the queue
+            # while the parent parked on a NEW batch describes the old batch.
+            # Starting it now would open a turn on a parent that is waiting on
+            # live workers. Dropped: the new batch's own resume lists any of
+            # the old batch's results that are still unread.
+            if self._drop_stale_resumes(session):
+                if not session.pending_messages:
+                    return
             # A resume queued while the turn was still running (it was blocked
             # in await_workers, watching the same workers) is redundant once
             # that turn read every result — the same check the idle path in
@@ -3773,6 +3883,7 @@ class SessionManager:
                 session.pending_messages.clear()
                 session.pending_messages.extend(_keep)
                 session._watched_worker_ids.clear()
+                session._finished_watch_ids.clear()
                 self._persist_watched(session)
                 logger.info(
                     "Session %s: queued worker resume dropped — results already collected this turn",
@@ -3878,6 +3989,43 @@ class SessionManager:
                     )
                 except Exception as _e:
                     logger.warning("Continuation %s settle failed: %s", entry.continuation_id, _e)
+
+    def _drop_stale_resumes(self, session: AgentSession) -> int:
+        """Drop queued worker resumes whose watch-set is no longer the one
+        the parent waits on. Only when the parent is parked in
+        AWAITING_WORKERS on a different, non-empty set: that set will
+        produce its own resume, so nothing is left without one."""
+        if sv2._current_state(session) is not sv2.SessionStateV2.AWAITING_WORKERS:
+            return 0
+        watching = frozenset(session._watched_worker_ids)
+        if not watching:
+            return 0
+        kept, dropped = [], []
+        for raw in session.pending_messages:
+            entry = PendingMessage.coerce(raw)
+            if _is_worker_resume(entry) and entry.watch_key is not None and entry.watch_key != watching:
+                dropped.append(entry)
+            else:
+                kept.append(raw)
+        if not dropped:
+            return 0
+        session.pending_messages.clear()
+        session.pending_messages.extend(kept)
+        for entry in dropped:
+            logger.info(
+                "Session %s: queued worker resume dropped — built for %s, parent now waits on %s",
+                session.session_id[:12],
+                sorted(w[:8] for w in entry.watch_key),
+                sorted(w[:8] for w in watching),
+            )
+            session.emit_event(
+                {
+                    "type": "workers.resume_skipped",
+                    "workers": sorted(entry.watch_key),
+                    "reason": "stale-watch-set",
+                }
+            )
+        return len(dropped)
 
     async def _admit_continuation(self, session: AgentSession, entry: PendingMessage) -> bool:
         """Claim a durable continuation immediately before it runs.

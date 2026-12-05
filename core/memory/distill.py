@@ -10,7 +10,7 @@ import asyncio
 import logging
 import re
 import time
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 
 from config import settings
 from core.llm import reasoning as reasoning_mod
@@ -212,6 +212,9 @@ class _Chunk:
     last_id: int
     tool_ids: set
     is_tail: bool
+    # Ids of rows a person wrote (not worker notices). An entry citing one
+    # rests on the user's own words, not only on the agent's.
+    user_ids: set = field(default_factory=set)
 
 
 _TAIL_NOTE = (
@@ -231,18 +234,174 @@ def _chunk_transcript(lines: list[tuple], header: str) -> list[_Chunk]:
     chunks: list[_Chunk] = []
     body: list[str] = []
     tool_ids: set = set()
+    user_ids: set = set()
     last_id = 0
     for msg_id, role, rendered in lines:
         if body and len(header) + sum(len(b) + 1 for b in body) + len(rendered) > _CHUNK_CHARS:
-            chunks.append(_Chunk("\n".join([header, *body]), last_id, tool_ids, False))
-            body, tool_ids = [], set()
+            chunks.append(_Chunk("\n".join([header, *body]), last_id, tool_ids, False, user_ids))
+            body, tool_ids, user_ids = [], set(), set()
         body.append(rendered)
         last_id = max(last_id, msg_id)
         if role == "tool":
             tool_ids.add(msg_id)
+        elif role == "user" and not _is_worker_line(rendered):
+            user_ids.add(msg_id)
     if body:
-        chunks.append(_Chunk("\n".join([header, *body]) + _TAIL_NOTE, last_id, tool_ids, True))
+        chunks.append(_Chunk("\n".join([header, *body]) + _TAIL_NOTE, last_id, tool_ids, True, user_ids))
     return chunks
+
+
+def _is_worker_line(rendered: str) -> bool:
+    """A user-role transcript line the harness wrote for a worker."""
+    body = rendered.split("] ", 1)[1] if "] " in rendered else rendered
+    return body.startswith("[Worker ")
+
+
+# An agent claim that something is forbidden. Stored at high weight before the
+# turn is graded, a refusal reads to later turns as a standing rule.
+_PROHIBITION_RE = re.compile(
+    r"\b(?:never|must\s+not|do\s+not|don'?t|refus\w*|declin\w*|prohibit\w*|forbidden|not\s+allowed|policy|gate)\b",
+    re.IGNORECASE,
+)
+
+
+def _cited_ids(entry: dict) -> set[int]:
+    raw = entry.get("source_msgs")
+    out: set[int] = set()
+    for value in raw if isinstance(raw, list) else []:
+        try:
+            out.add(int(value))
+        except (TypeError, ValueError):
+            continue
+    return out
+
+
+def _apply_prohibition_cap(content: str, tags: str, entry: dict, chunk: _Chunk) -> str:
+    """Cap an agent-asserted prohibition at normal weight; returns the tags.
+
+    Only lowers weight, never drops the entry. A prohibition that cites the
+    user's own message keeps its weight: that one is the user's rule."""
+    if not getattr(settings, "distill_cap_asserted_prohibitions", True):
+        return tags
+    if "agent-asserted" not in tags.split(","):
+        return tags
+    if _cited_ids(entry) & chunk.user_ids:
+        return tags
+    if not _PROHIBITION_RE.search(str(entry.get("content") or "")):
+        return tags
+    if entry.get("weight") == "high":
+        entry["weight"] = "normal"
+    return f"{tags},asserted-policy"
+
+
+_DISPUTED_PREFIX = 'DISPUTED (the turn this came from was graded "retry"): '
+_PROVENANCE_RE = re.compile(r"\[Provenance: session (\S+), msgs ([^\s—]+)")
+
+
+def _dispute(content: str, tags: str, entry: dict) -> tuple[str, str]:
+    """Mark a candidate from a turn already graded retry/escalate by the agent's fault."""
+    if not content.startswith("DISPUTED"):
+        content = _DISPUTED_PREFIX + content
+    entry["weight"] = "low"
+    return content, f"{tags},retry-graded"
+
+
+def _graded_ranges(messages: list[dict]) -> list[tuple[int, int]]:
+    """(first id, last id) of every turn in `messages` whose grade says the
+    agent got it wrong (retry/escalate, failure_cause "agent").
+
+    A grade that names its turn (turn_user_msg_id / turn_last_msg_id) is
+    taken at its word. A deferred grade is written minutes later, often
+    inside the next turn, so one without those ids is skipped; a synchronous
+    grade covers the user row before it up to itself."""
+    import json as _json
+
+    out: list[tuple[int, int]] = []
+    start = 0
+    for m in messages:
+        mid = int(m.get("id") or 0)
+        role = m.get("role")
+        if role == "user":
+            start = mid
+        elif role == "reflect":
+            try:
+                row = _json.loads(m.get("content") or "")
+            except (ValueError, TypeError):
+                continue
+            if not (
+                isinstance(row, dict)
+                and row.get("verdict") in ("retry", "escalate")
+                and row.get("failure_cause") == "agent"
+            ):
+                continue
+            first, last = row.get("turn_user_msg_id"), row.get("turn_last_msg_id")
+            if isinstance(first, int) and isinstance(last, int):
+                out.append((first, last))
+            elif row.get("reflect_mode") != "deferred" and start:
+                out.append((start, mid))
+    return out
+
+
+def dispute_turn_entries(
+    session_id: str,
+    first_id: int,
+    last_id: int,
+    after_epoch: float | None = None,
+    before_epoch: float | None = None,
+) -> int:
+    """Demote what distill stored from a turn graded retry/escalate (agent fault).
+
+    Touches only entries with @source distill, tagged agent-asserted, whose
+    provenance names this session and either cites a message in
+    [first_id, last_id] or cites none and was written after `after_epoch` (the
+    turn's last message) and before `before_epoch` (the next user row, when
+    there is one). Text gets a DISPUTED prefix, weight goes to low, tag
+    retry-graded. Never deletes. Blocking: run in a thread. Returns the count.
+    """
+    from core.memory.format import parse_entries_from_markdown
+    from core.memory.store import get_memory_store
+
+    store = get_memory_store()
+    if not store:
+        return 0
+    from core import incognito
+
+    if incognito.is_incognito(session_id):
+        return 0
+    needle = f"[Provenance: session {session_id},"
+    done = 0
+    for f in store.list_files():
+        raw = store.read_file(f.name) or ""
+        if needle not in raw:
+            continue
+        for e in parse_entries_from_markdown(f.name, raw):
+            if e.source != "distill" or "agent-asserted" not in e.tags or "retry-graded" in e.tags:
+                continue
+            m = _PROVENANCE_RE.search(e.content)
+            if not m or m.group(1) != session_id:
+                continue
+            cite = m.group(2)
+            ids = {int(x) for x in cite.split(",") if x.isdigit()}
+            if ids:
+                hit = any(first_id <= i <= last_id for i in ids)
+            else:
+                hit = (
+                    after_epoch is not None
+                    and e.epoch >= after_epoch
+                    and (before_epoch is None or e.epoch < before_epoch)
+                )
+            if not hit:
+                continue
+            try:
+                if not e.content.startswith("DISPUTED"):
+                    store.update_entry(f.name, e.epoch, _DISPUTED_PREFIX + e.content)
+                store.set_entry_weight(f.name, e.epoch, "low", add_tags=("retry-graded",))
+                done += 1
+            except Exception as err:
+                logger.warning("Dispute of %s@%d failed: %s", f.name, e.epoch, err)
+    if done:
+        logger.info("Disputed %d distilled entr(y/ies) from %s msgs %d-%d", done, session_id, first_id, last_id)
+    return done
 
 
 def _apply_provenance(entry: dict, chunk: _Chunk, session_id: str) -> tuple[str, str]:
@@ -420,6 +579,9 @@ async def distill_session(
     model = settings.background_model or settings.llm_model
     saved = superseded = skipped_dup = skipped_restated = 0
     covered_to = watermark
+    # Turns in this material already graded retry/escalate by the agent's
+    # fault: what was distilled from them is stored disputed from the start.
+    disputed_ranges = _graded_ranges(fresh)
 
     for index, chunk in enumerate(chunks):
         entries: list[dict] = []
@@ -479,6 +641,11 @@ async def distill_session(
                 content, provenance_tags = _apply_provenance(entry, chunk, session_id)
                 tags = ",".join(t for t in (str(entry.get("tags") or ""), provenance_tags) if t)
                 content, tags = _apply_grounding_guard(content, tags, entry, chunk.text)
+                tags = _apply_prohibition_cap(content, tags, entry, chunk)
+                if "agent-asserted" in tags.split(",") and any(
+                    a <= i <= b for i in _cited_ids(entry) for a, b in disputed_ranges
+                ):
+                    content, tags = _dispute(content, tags, entry)
                 # Add date tag
                 tags = f"{tags},{time.strftime('%Y-%m-%d')}" if tags else time.strftime("%Y-%m-%d")
                 if session_type == "worker":

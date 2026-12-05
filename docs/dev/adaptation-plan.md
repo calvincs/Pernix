@@ -1077,7 +1077,7 @@ residency (1f); dill reintroduction tension with RLM's removal rationale
   producer" against the existing `routing_hint` kind.
 - **H3. Speculative best-of-N** — with H1 giving isolated discardable
   workspaces, serial reflect-retry becomes parallel selection; Reflect
-  judges, `# AUTO-STAMPED (reflect=...)` headers
+  judges, `# Worker result (...; reflect=...)` stamp headers (formerly `# AUTO-STAMPED`)
   (`sessions/manager.py:1456`) arbitrate.
 - **H4. Memory wiki-links** — `[[entry-title]]` with link-aware recall;
   compounds with 1f. *Hooks:* `sanitize_entry_content`

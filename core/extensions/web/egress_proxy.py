@@ -139,6 +139,9 @@ def proxy_port() -> int | None:
 # ---------------------------------------------------------------------------
 
 
+_OWN_SERVER_REASON = "the harness's own server is reachable only at /workspace/ paths"
+
+
 def _refusal_for(ip: ipaddress._BaseAddress, port: int, own_workspace: bool = False) -> str:
     """'' when the proxy may connect to ip:port, otherwise the reason it may not.
 
@@ -159,7 +162,7 @@ def _refusal_for(ip: ipaddress._BaseAddress, port: int, own_workspace: bool = Fa
         # it would only chain connections.
         own = getattr(_web.settings, "port", None)
         if port == own:
-            return "" if own_workspace else "the harness's own server is reachable only at /workspace/ paths"
+            return "" if own_workspace else _OWN_SERVER_REASON
         if port == _port:
             return "the egress proxy itself is not a destination"
     if _web._ip_blocked(ip, allow_loopback=_web._loopback_allowed()):
@@ -327,6 +330,14 @@ async def _handle(cr: asyncio.StreamReader, cw: asyncio.StreamWriter) -> None:
                 _reply(cw, 400, "malformed CONNECT target")
                 return
             infos, refusal = await _vetted_addresses(host, port)
+            if refusal.endswith(_OWN_SERVER_REASON):
+                # Say what to do instead: the agent reads this, and a bare
+                # tunnel failure reads like a network fault worth retrying.
+                refusal = (
+                    f"Blocked: {host}:{port} is the harness's own server; only plain-http /workspace/ paths "
+                    "are reachable there, and a tunnel to it is refused because the path inside cannot be "
+                    "checked. Use file_read or view_image for workspace files."
+                )
             if refusal:
                 _reply(cw, 403, refusal)
                 return
@@ -366,7 +377,7 @@ async def _handle(cr: asyncio.StreamReader, cw: asyncio.StreamWriter) -> None:
             _reply(cw, 400, "malformed request URL")
             return
         if own == "refused":
-            _reply(cw, 403, "the harness's own server is reachable only at /workspace/ paths")
+            _reply(cw, 403, _OWN_SERVER_REASON)
             return
         infos, refusal = await _vetted_addresses(host, port, own_workspace=own == "workspace")
         if refusal:

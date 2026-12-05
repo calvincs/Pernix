@@ -13,7 +13,12 @@ def _payload(base_url: str) -> dict:
     return provider._build_payload([], "m", 100, None, None, stream=True)
 
 
-def test_self_hosted_requests_stop_at_a_stray_think_close_tag():
+def test_self_hosted_requests_stop_at_a_stray_think_close_tag(monkeypatch):
+    # Thinking off is the case the stop was made for (see the 2026-12-04 test
+    # file for why a thinking model must not get it).
+    from config import settings
+
+    monkeypatch.setattr(settings, "reasoning_effort", "none")
     assert _payload("http://llm.example.internal:8000/v1")["stop"] == ["</think>"]
 
 

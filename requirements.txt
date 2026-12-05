@@ -21,6 +21,9 @@ qrcode==8.*              # terminal QR code for mobile onboarding (network mode)
 faster-whisper==1.*      # local speech-to-text for voice input (Settings → Voice Input);
                          # downloads the chosen model (~150MB for "base") on first use —
                          # pre-fetch when baking images for offline boxes
+av>=11,<19               # faster-whisper 1.2.x passes metadata_errors to av.open;
+                         # PyAV 19 removed it (voice transcribe 500). Drop the cap
+                         # once a faster-whisper release stops passing it
 
 tiktoken==0.9.*        # accurate token estimation
 playwright==1.58.*     # headless browser for browse_web + browser + eval screenshots

@@ -5221,6 +5221,16 @@ function handleEvent(event) {
         if (event.message) announce(event.message);
     }
 
+    else if (type === 'model.external') {
+        // A paid external model started working for this session. The server
+        // stores the same line as a notice row; the transcript replay shows it
+        // on load.
+        if (event.message) {
+            appendMessage('system', event.message);
+            announce(event.message);
+        }
+    }
+
     else if (type === 'eval.start') {
         updateStatus(`Eval: checking ${event.features || ''} feature(s)…`);
         if (state.sid) updateSessionActivity(state.sid, 'evaluating…');
