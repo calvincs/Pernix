@@ -95,3 +95,21 @@ def test_prune_dirs_drops_dot_and_dependency_trees():
     dirs = [".lake", ".git", "node_modules", "venv", "__pycache__", "build", "dist", "src", "docs"]
     prune_dirs(dirs)
     assert dirs == ["src", "docs"]
+
+
+def test_negation_before_a_write_cue_does_not_drop_the_deliverable():
+    cases = {
+        "Leave your findings in findings.md.": ["findings.md"],
+        "Do not stop until you have written results.json.": ["results.json"],
+        "If the file does not exist, create notes.md.": ["notes.md"],
+        "Don't forget to save the table to out/table.csv.": ["out/table.csv"],
+        "Without changing the public API, write tests to tests/test_api.py.": ["tests/test_api.py"],
+        "Write a report (not more than 2 pages) to report.md": ["report.md"],
+    }
+    for task, want in cases.items():
+        assert deliverable_paths(task) == want, task
+
+
+def test_real_negations_still_excluded():
+    assert deliverable_paths("Do not touch PLAN.md, SUMMARY.md") == []
+    assert deliverable_paths("Write out.md and leave config.yaml alone.") == ["out.md"]

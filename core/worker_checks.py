@@ -41,6 +41,7 @@ _PATH_RE = re.compile(
     rf"(?<![\w/:.])(?P<path>(?:~|\.{{1,2}})?/?[\w.\-]+(?:/[\w.\-]+)*\.{_EXT})(?![\w/])", re.IGNORECASE
 )
 _WRITE_CUE = re.compile(
+    r"\bleave\b[^.;\n]{0,60}?\b(?:in|at|to|into)\b|"
     r"\b(?:write|writes|writing|written|save|saves|saving|saved|create|creates|creating|produce|output|"
     r"outputs|deliverable|deliverables|destination|generate|export|store|persist|dump)\b",
     re.IGNORECASE,
@@ -54,9 +55,14 @@ _CUE_WINDOW = 160
 # "Do not touch A.md, B.md" names files the worker must leave alone. A path is
 # not a deliverable when one of these stands between its sentence start and it.
 _NEGATION_CUE = re.compile(
-    r"\b(?:do\s+not|don'?t|never|without|must\s+not|leave|avoid|except|not)\b",
+    r"\b(?:do\s+not|don'?t|never|without|must\s+not|avoid|except|not)\b",
     re.IGNORECASE,
 )
+# "Leave X alone" negates only with its object word after the path; a bare
+# "leave your findings in X" is a write.
+_LEAVE_RE = re.compile(r"\bleave\b", re.IGNORECASE)
+_LEAVE_TAIL = re.compile(r"^[^.;\n]{0,40}?\b(?:alone|untouched|as[\s-]+is|unchanged|intact)\b", re.IGNORECASE)
+_PARENS = re.compile(r"\([^()]*\)")
 _SENTENCE_BREAK = re.compile(r"\n|;|\.\s")
 _URLISH = re.compile(r"^(?:https?:|www\.)", re.IGNORECASE)
 
@@ -74,11 +80,21 @@ def prune_dirs(dirs: list[str]) -> None:
     dirs[:] = [d for d in dirs if not d.startswith(".") and d not in _PRUNE_DIRS]
 
 
-def _negated(text: str, start: int) -> bool:
-    """True when a negation cue sits between the path's sentence start and it."""
+def _negated(text: str, start: int, end: int) -> bool:
+    """True when the path is something the task says not to touch.
+
+    A negation cue between the sentence start and the path counts only when
+    no write cue follows it ("Do not stop until you have written X" is a
+    write); parenthesized asides ("(not more than 2 pages)") are ignored.
+    "Leave X alone/untouched/as is" negates too."""
     breaks = [m.end() for m in _SENTENCE_BREAK.finditer(text, 0, start)]
-    clause = text[breaks[-1] if breaks else 0 : start]
-    return bool(_NEGATION_CUE.search(clause))
+    clause = _PARENS.sub(" ", text[breaks[-1] if breaks else 0 : start])
+    if _LEAVE_RE.search(clause) and _LEAVE_TAIL.search(text[end:]):
+        return True
+    last_neg = max((m.end() for m in _NEGATION_CUE.finditer(clause)), default=-1)
+    if last_neg < 0:
+        return False
+    return not _WRITE_CUE.search(clause, last_neg)
 
 
 def deliverable_paths(task: str) -> list[str]:
@@ -94,12 +110,13 @@ def deliverable_paths(task: str) -> list[str]:
         line_start = text.rfind("\n", 0, start) + 1
         if re.search(r"https?://\S*$", text[line_start:start]):
             continue
-        if _negated(text, start):
+        if _negated(text, start, m.end()):
             continue
         window = text[max(0, start - _CUE_WINDOW) : start]
         last_write = max((w.end() for w in _WRITE_CUE.finditer(window)), default=-1)
         last_read = max((r.end() for r in _READ_CUE.finditer(window)), default=-1)
-        if last_write >= 0 and last_write > last_read:
+        # >=: a "leave ... in" write cue ends where its own "in" read cue does.
+        if last_write >= 0 and last_write >= last_read:
             out.append(p)
     return out[:8]
 
