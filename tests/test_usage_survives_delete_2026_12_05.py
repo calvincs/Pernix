@@ -75,3 +75,16 @@ def test_incognito_purge_still_removes_its_rows():
     db.delete_session(sid)
 
     assert _usage_rows("model = ?", ("private-model",)) == []
+
+
+def test_retention_of_zero_keeps_the_ledger_forever(monkeypatch):
+    from maintenance import MaintenanceRunner
+
+    monkeypatch.setattr("config.settings.token_usage_retention_days", 0, raising=False)
+    sid = db.create_session(title="ancient")
+    db.add_token_usage(session_id=sid, model="ancient-model", total_tokens=1)
+    _age_row(_usage_rows("model = ?", ("ancient-model",))[0]["id"], days=5000)
+
+    MaintenanceRunner()._duty_prune_hygiene()
+
+    assert len(_usage_rows("model = ?", ("ancient-model",))) == 1

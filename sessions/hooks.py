@@ -785,7 +785,7 @@ async def _await_deferred_grade(session_obj, snap: _DeferredGrade) -> str:
     deadline = started + delay
     while True:
         remaining = deadline - time.monotonic()
-        if remaining <= 0 or _real_turn_started(session_obj, snap) or _session_unloaded(snap):
+        if remaining <= 0 or _real_turn_started(session_obj, snap) or await _session_deleted(snap):
             break
         await asyncio.sleep(min(_GRADE_POLL_S, remaining))
     # The quiet period ran out, but the harness is still finishing this task
@@ -796,7 +796,7 @@ async def _await_deferred_grade(session_obj, snap: _DeferredGrade) -> str:
     # minutes into the work that finished it). Bounded, so a worker that never
     # ends cannot hold the grade forever.
     while not _real_turn_started(session_obj, snap):
-        if time.monotonic() - started >= _RESUME_CHAIN_MAX_WAIT_S or _session_unloaded(snap):
+        if time.monotonic() - started >= _RESUME_CHAIN_MAX_WAIT_S or await _session_deleted(snap):
             break
         if not await asyncio.to_thread(_resume_chain_live, session_obj):
             break
@@ -804,12 +804,16 @@ async def _await_deferred_grade(session_obj, snap: _DeferredGrade) -> str:
     return await asyncio.to_thread(_next_user_message, snap)
 
 
-def _session_unloaded(snap: _DeferredGrade) -> bool:
-    """True once the session is gone from the manager (deleted). The body
-    then confirms against the DB before skipping the grade."""
+async def _session_deleted(snap: _DeferredGrade) -> bool:
+    """True once the session is deleted. Not loaded is not enough: the idle
+    reaper evicts a session with no open tab while its workers may still be
+    running, and that grade must keep waiting. The DB is read only when the
+    manager no longer holds the session."""
     from sessions.manager import get_manager
 
-    return get_manager().get(snap.session_id) is None
+    if get_manager().get(snap.session_id) is not None:
+        return False
+    return await asyncio.to_thread(db.get_session, snap.session_id) is None
 
 
 # How long a pending grade waits on a live resume chain before grading anyway,

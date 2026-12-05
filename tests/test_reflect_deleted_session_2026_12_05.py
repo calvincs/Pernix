@@ -72,3 +72,48 @@ async def test_the_wait_ends_when_the_session_is_unloaded(mgr, monkeypatch):
     mgr.delete_session(sid)
 
     await asyncio.wait_for(_await_deferred_grade(session_obj, snap), timeout=2)
+
+
+async def test_an_evicted_session_still_in_the_db_keeps_waiting(mgr, monkeypatch):
+    """The idle reaper drops a session with no open tab from the manager
+    while its workers may still run. That is not a delete: the chain wait
+    goes on and the grade is not skipped."""
+    monkeypatch.setattr("config.settings.reflect_next_turn_grading", True)
+    monkeypatch.setattr("config.settings.reflect_defer_idle_s", 0)
+    monkeypatch.setattr(hooks, "_RESUME_CHAIN_POLL_S", 0.01)
+    checks = iter([True, True, False])
+    seen: list = []
+
+    def _live(_s):
+        v = next(checks)
+        seen.append(v)
+        return v
+
+    monkeypatch.setattr(hooks, "_resume_chain_live", _live)
+    sid = mgr.create_session(title="Evicted")
+    session_obj = mgr.get(sid)
+    mgr._sessions.pop(sid)  # evicted, row kept
+    assert db.get_session(sid) is not None
+
+    await asyncio.wait_for(_await_deferred_grade(session_obj, _snap(session_obj)), timeout=2)
+
+    assert seen == [True, True, False]
+
+
+async def test_an_evicted_session_is_still_graded(mgr, monkeypatch):
+    monkeypatch.setattr("config.settings.reflect_defer_idle_s", 0)
+    monkeypatch.setattr("config.settings.reflect_next_turn_grading", False)
+    calls = []
+
+    async def _run(session_obj, snap, next_user_message=""):
+        calls.append(snap.session_id)
+
+    monkeypatch.setattr(hooks, "_run_deferred_reflect", _run)
+    sid = mgr.create_session(title="Evicted")
+    session_obj = mgr.get(sid)
+    session_obj._deferred_reflect_seq = 1
+    mgr._sessions.pop(sid)
+
+    await _deferred_reflect_task(session_obj, _snap(session_obj))
+
+    assert calls == [sid]
