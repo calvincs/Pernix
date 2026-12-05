@@ -89,26 +89,33 @@ def test_call_label_clips_arguments_at_80_chars():
     assert label == "bash(" + "a" * 80 + "...)"
 
 
-def test_signal_3_forgives_one_retry_after_a_transient_failure():
+def test_a_transient_failure_gets_one_free_identical_retry():
+    """The real sequence: call, transient failure, identical retry (free),
+    failure again, identical retry (scored by signals 2 and 3)."""
     registry = ToolRegistry()
+    registry.exists = lambda name: True
     args = json.dumps({"model": "some/model", "prompt": "hi"})
     call = {"name": "call_model", "arguments": args}
-    failures = {"call_model": [_hash_args(args)]}
-
+    failures: dict = {}
     stuck = StuckDetector()
-    stuck.note_failure_text("call_model", args, "[transient] provider timed out")
 
-    score, _ = stuck.evaluate("", [call], failures, registry)
-    assert "error_loop" not in stuck.behavioral_flags
-    signal_3_first = score - (0.3 if "hallucinated_tool" in stuck.behavioral_flags else 0)
-    assert signal_3_first == 0
+    def _fail():
+        failures.setdefault("call_model", []).append(_hash_args(args))
+        stuck.note_failure_text("call_model", args, "[transient] provider timed out")
+        stuck.mark_failure(tool_name="call_model")
 
-    # A change in between keeps signal 2 out of the second reading.
-    stuck.mutation_epoch += 1
-    stuck.behavioral_flags.clear()
-    score, _ = stuck.evaluate("", [call], failures, registry)
-    assert "error_loop" in stuck.behavioral_flags
-    assert round(score - (0.3 if "hallucinated_tool" in stuck.behavioral_flags else 0), 3) == 0.4
+    stuck.evaluate("", [call], failures, registry)
+    _fail()
+
+    score, repeats = stuck.evaluate("", [call], failures, registry)
+    assert score <= 0.3, "the first retry after a transient failure must not read as a repeat"
+    assert repeats == 0
+    assert not {"tool_cycle", "error_loop"} & stuck.behavioral_flags
+    _fail()
+
+    score, repeats = stuck.evaluate("", [call], failures, registry)
+    assert {"tool_cycle", "error_loop"} <= stuck.behavioral_flags
+    assert score >= 0.8 and repeats == 1
 
 
 def test_signal_3_still_scores_a_retry_after_a_plain_failure():

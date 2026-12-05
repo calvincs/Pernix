@@ -240,12 +240,28 @@ class StuckDetector:
             score += 0.5
             self.behavioral_flags.add("content_repeat")
 
+        # The first identical retry of a call whose last failure said
+        # "[transient]" is what that tag asks for. Decided once here, so
+        # neither signal 2 nor signal 3 scores it; the second retry does.
+        forgiven_now: set = set()
+        for tc in tool_calls or []:
+            key = (tc.get("name", ""), _hash_args(tc.get("arguments", "")))
+            if (
+                self.transient_failures.get(key)
+                and key not in self.transient_forgiven
+                and any(key[1] in f for f in tool_failures.get(key[0], []))
+            ):
+                forgiven_now.add(key)
+        all_forgiven = bool(tool_calls) and all(
+            (tc.get("name", ""), _hash_args(tc.get("arguments", ""))) in forgiven_now for tc in tool_calls
+        )
+
         # Signal 2: Tool call cycle — same calls with NO intervening
         # workspace mutation. A verbatim rerun after a file edit or repl
         # execution is legitimate iteration and must not count.
         if tool_calls:
             sig = tuple(sorted(f"{tc.get('name','')}:{_hash_args(tc.get('arguments',''))}" for tc in tool_calls))
-            if any(s == sig and e == self.mutation_epoch for s, e in self.tool_call_history):
+            if not all_forgiven and any(s == sig and e == self.mutation_epoch for s, e in self.tool_call_history):
                 score += 0.4
                 self.behavioral_flags.add("tool_cycle")
                 self.matched_call = tool_calls[0]
@@ -256,9 +272,8 @@ class StuckDetector:
                 self.cycle_counts[key] = self.cycle_counts.get(key, 0) + 1
                 self.identical_calls = self.cycle_counts[key]
 
-        # Signal 3: Error-retry without change. The first retry of a call
-        # whose last failure said "[transient]" is what that tag asks for, so
-        # it is free; the second identical retry scores as before.
+        # Signal 3: Error-retry without change (a forgiven transient retry,
+        # above, is free; the second identical retry scores as before).
         if tool_calls:
             for tc in tool_calls:
                 name = tc.get("name", "")
@@ -266,7 +281,7 @@ class StuckDetector:
                 prev_fails = tool_failures.get(name, [])
                 if any(args_hash in f for f in prev_fails):
                     key = (name, args_hash)
-                    if self.transient_failures.get(key) and key not in self.transient_forgiven:
+                    if key in forgiven_now:
                         self.transient_forgiven.add(key)
                         continue
                     score += 0.4
