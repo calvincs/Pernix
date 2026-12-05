@@ -56,9 +56,14 @@ def spawn_worker(
     model: str = "",
     kind: str = "",
     auto_resume_parent: bool = False,
+    model_reason: str = "",
     _context: dict | None = None,
 ) -> str:
     """Spawn a worker session for a subtask. Returns worker session ID.
+
+    model_reason (capability | stuck | user_request) is required for a paid
+    model when paid_worker_requires_reason is on; the routing policy checks
+    it against facts the harness already has. Nothing waits on a person.
 
     If model is specified, the worker runs on that model instead of the default.
     Useful for delegating to specialized models (e.g. vision, code).
@@ -155,6 +160,12 @@ def spawn_worker(
                     )
         except Exception as e:
             logger.warning("Could not validate worker model '%s': %s", model, e)
+
+    # A paid model needs a reason the harness can check — before any session
+    # exists, so a refusal costs one round and leaves nothing behind.
+    refusal = _paid_model_refusal(model, model_reason, parent_id, task_description)
+    if refusal:
+        return refusal
 
     # Enforce limit atomically — count-check + create_session under a lock so
     # two concurrent spawn_worker calls can't both pass before either commits.
@@ -369,12 +380,82 @@ def spawn_worker(
     )
 
     _kind_note = f" [{worker_kind.name}]" if worker_kind is not None else ""
+    _model_note = f" on {model}{_price_note(model)}" if model else ""
     # Steered here because this is the moment a model polls too early. A result
     # asked for now can only say "not ready".
     return (
-        f'Worker spawned: {worker_id} — "{worker_title}"{_kind_note}. It has no result yet. '
+        f'Worker spawned: {worker_id} — "{worker_title}"{_kind_note}{_model_note}. It has no result yet. '
         "Spawn any other workers you need, then call await_workers."
     )
+
+
+def _worker_model_is_paid(model: str) -> bool:
+    """True when `model` is billed per token. The catalog's `paid` flag when
+    it has one; otherwise anything not served by a self-hosted server. An
+    error answers False: this check must never block a spawn on its own
+    failure."""
+    if not model:
+        return False
+    try:
+        from core.llm.pricing import is_paid as _is_paid
+    except ImportError:
+        _is_paid = None
+    try:
+        if _is_paid is not None:
+            return bool(_is_paid(model))
+        from core.llm.client import get_llm_client
+
+        client = get_llm_client()
+        info = client.router.registry.get_model_info(model)
+        paid = getattr(info, "paid", None)
+        if paid is not None:
+            return bool(paid)
+        return not client.is_self_hosted(model)
+    except Exception as e:  # noqa: BLE001
+        logger.debug("paid-model lookup failed for %s: %s", model, e)
+        return False
+
+
+def _paid_model_refusal(model: str, model_reason: str, parent_id: str, task_description: str) -> str:
+    """An "Error: ..." for a paid worker model the routing policy refuses,
+    else "". No check when the setting is off, the model is local, or the
+    policy module is not installed."""
+    if not model or not getattr(settings, "paid_worker_requires_reason", True):
+        return ""
+    if not _worker_model_is_paid(model):
+        return ""
+    try:
+        from core.llm import routing_policy as _policy
+    except ImportError:
+        return ""
+    try:
+        ok, text = _policy.check_worker_model(model, (model_reason or "").strip(), parent_id, task_description)
+    except Exception as e:  # noqa: BLE001 — a broken policy must not stop work
+        logger.warning("routing policy check failed for %s: %s", model, e)
+        return ""
+    if ok:
+        return ""
+    return f"Error: worker not spawned. {text or 'A paid model needs a model_reason the policy accepts.'}"
+
+
+def _price_note(model: str) -> str:
+    """' ($in / $out per 1M tokens)' when a price is known, else ''."""
+    try:
+        from core.llm.pricing import price_for
+    except ImportError:
+        return ""
+    try:
+        price = price_for(model)
+    except Exception:  # noqa: BLE001
+        return ""
+    if not price:
+        return ""
+    p_in, p_out = price.get("in"), price.get("out")
+    if p_in is None or p_out is None:
+        return ""
+    if not p_in and not p_out:
+        return " (local, free)"
+    return f" (${float(p_in):.2f} in / ${float(p_out):.2f} out per 1M tokens)"
 
 
 def _worker_has_output(wid: str) -> bool:
@@ -2549,7 +2630,8 @@ def register(reg) -> None:
         func=spawn_worker,
         description=(
             "Spawn a worker agent for a subtask. Worker runs in fresh context with its own scout. "
-            "Optionally runs on a specific model (e.g. vision model). Returns worker ID. "
+            "Leave model empty for the local default model; a paid model needs model_reason, and "
+            "should be the cheapest one that can do the subtask. Returns worker ID. "
             f"kind selects a typed worker bundle ({', '.join(builtin_kind_names())}) — a role "
             "preamble, a task-appropriate tool allowlist and a verification gate; prefer a kind "
             "over a free-form charter when one fits. "
@@ -2567,7 +2649,20 @@ def register(reg) -> None:
                 "title": {"type": "string", "description": "Short title for the worker"},
                 "model": {
                     "type": "string",
-                    "description": "Optional: specific model ID for the worker (e.g. a vision model). Leave empty to use default.",
+                    "description": (
+                        "Leave empty for the local default model. Set it only for a subtask the local "
+                        "model cannot do; a paid model needs model_reason. Pick the cheapest model "
+                        "that can do the subtask."
+                    ),
+                },
+                "model_reason": {
+                    "type": "string",
+                    "enum": ["", "capability", "stuck", "user_request"],
+                    "description": (
+                        "Required for a paid model: capability (the subtask needs vision, audio or a "
+                        "larger context than the current model has), stuck (this task has failed on the "
+                        "local model), or user_request (the user asked for it). Checked by the harness."
+                    ),
                 },
                 "kind": {
                     "type": "string",
