@@ -109,6 +109,10 @@ _NOT_AN_OUTAGE = frozenset({"auth", "model_not_found", "format_error", "context_
 def _is_local_outage(err: str, category: str) -> bool:
     if category in _NOT_AN_OUTAGE or _is_quota_error(err) or _is_budget_exhaustion(err):
         return False
+    # A read timeout is a slow server, not a missing one: it keeps the plain
+    # ladder. Only a connect timeout enters the local window.
+    if category == "timeout" and "ConnectTimeout" not in err:
+        return False
     return any(k in err for k in _LOCAL_OUTAGE_MARKERS)
 
 
@@ -484,6 +488,10 @@ async def stream_with_failover(
             # the database stored only the second one.
             emit({"type": "stream.reset", "discard_partial": True, "reason": "retry"})
             emit({"type": "stream.retry", **retry_event, "wait": math.ceil(wait), "error": err})
+            # Waiting out the window is still work: a worker that reports no
+            # activity for 90 s plus a cold first token reads as stalled.
+            if on_activity is not None:
+                on_activity()
             await asyncio.sleep(wait)
             continue
 

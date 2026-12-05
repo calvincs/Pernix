@@ -315,3 +315,48 @@ def test_outage_classification():
     assert router_mod.is_local_outage_error(httpx.RemoteProtocolError("peer closed"))
     assert not router_mod.is_local_outage_error(FailoverError(FailoverReason.AUTH, "OpenAI 401: no"))
     assert not router_mod.is_local_outage_error(ValueError("500"))
+
+
+async def test_the_local_wait_reports_activity(clock):
+    """A worker waiting out the window must not read as stalled."""
+    ticks: list[float] = []
+    client = _Client([_refused(), _refused(), _OK])
+    out, _ = await _run(client, on_activity=lambda: ticks.append(clock.now))
+    assert out.error is None and out.model == PRIMARY
+    # The failed attempts stream no events, so ticks before the last wait
+    # ends (clock 1000 + 2 + 4) can only come from the wait itself.
+    assert [t for t in ticks if t < 1006] == [1000, 1002]
+
+
+async def test_router_chat_does_not_rerun_a_read_timeout(clock):
+    """A slow but healthy server is not an outage: no re-run with the slot held."""
+
+    class _Slow(FauxProvider):
+        async def chat(self, messages, **kwargs):
+            self.chat_calls.append(kwargs)
+            raise httpx.ReadTimeout("read timed out")
+
+    router, _, backup = _router([])
+    slow = _Slow("openai")
+    slow.self_hosted = True
+    router._providers["openai"] = router._openai = slow
+    with pytest.raises(httpx.ReadTimeout):
+        await router.chat([{"role": "user", "content": "hi"}], model=PRIMARY)
+    assert len(slow.chat_calls) == 1 and clock.sleeps == []
+
+
+def test_timeouts_count_as_an_outage_only_when_connecting():
+    assert not router_mod.is_local_outage_error(httpx.ReadTimeout("x"))
+    assert not router_mod.is_local_outage_error(httpx.PoolTimeout("x"))
+    assert router_mod.is_local_outage_error(httpx.ConnectTimeout("x"))
+    assert not router_mod.is_local_outage_error(FailoverError(FailoverReason.TIMEOUT, "OpenAI stream ReadTimeout: "))
+    assert router_mod.is_local_outage_error(FailoverError(FailoverReason.TIMEOUT, "OpenAI stream ConnectTimeout: "))
+
+
+async def test_stream_read_timeout_keeps_the_plain_ladder(clock):
+    slow = FailoverError(FailoverReason.TIMEOUT, "OpenAI stream ReadTimeout: ")
+    client = _Client([], default=slow)
+    out, events = await _run(client)
+    assert out.model == BACKUP
+    assert clock.sleeps == list(STREAM_BACKOFFS)
+    assert not any(e.get("local") for e in events)

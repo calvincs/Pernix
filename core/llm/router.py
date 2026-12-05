@@ -50,10 +50,20 @@ _LOCAL_OUTAGE_TEXT = (
     "503",
     "504",
     "ConnectError",
-    "ReadTimeout",
     "ConnectTimeout",
     "Connection refused",
 ) + LOCAL_STREAM_BREAK_MARKERS
+
+# Transport errors that mean the server is not there. A read/pool timeout is
+# NOT one: a healthy server that is slow to answer would be re-run in full
+# (up to the read timeout each time) with the slot held.
+_LOCAL_OUTAGE_TRANSPORT = (
+    httpx.ConnectError,
+    httpx.ConnectTimeout,
+    httpx.RemoteProtocolError,
+    httpx.ReadError,
+    httpx.WriteError,
+)
 
 # Only these reasons can be an outage. Auth, bad request, context overflow,
 # model-not-found and rate limits are answers from a running server.
@@ -75,7 +85,7 @@ def local_retry_backoff(attempt: int) -> float:
 def is_local_outage_error(exc: BaseException) -> bool:
     """True when `exc` looks like the server being down, not refusing the request."""
     if isinstance(exc, httpx.TransportError):
-        return True
+        return isinstance(exc, _LOCAL_OUTAGE_TRANSPORT)
     if isinstance(exc, httpx.HTTPStatusError):
         return exc.response.status_code >= 500
     if isinstance(exc, FailoverError):
@@ -84,6 +94,9 @@ def is_local_outage_error(exc: BaseException) -> bool:
         original = getattr(exc, "original", None)
         if isinstance(original, (httpx.TransportError, httpx.HTTPStatusError)):
             return is_local_outage_error(original)
+        if exc.reason == FailoverReason.TIMEOUT:
+            # Only a connect timeout says the server is gone.
+            return "ConnectTimeout" in (exc.message or "")
         return any(marker in (exc.message or "") for marker in _LOCAL_OUTAGE_TEXT)
     return False
 
