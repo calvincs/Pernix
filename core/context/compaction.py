@@ -623,6 +623,58 @@ def kept_root_id_of(meta: dict) -> int | None:
         return None
 
 
+def _row_meta(row: dict) -> dict:
+    raw = row.get("metadata")
+    try:
+        meta = json.loads(raw) if isinstance(raw, str) else raw
+    except (json.JSONDecodeError, TypeError, ValueError):
+        return {}
+    return meta if isinstance(meta, dict) else {}
+
+
+def reasoning_echo_floor(rows: list[dict], turn_user_msg_id: int | None) -> int | None:
+    """The id above which assistant rows may carry echoed reasoning.
+
+    Scope "turn" (default): only the live turn's rows, those after its root,
+    or with no known root after the last user row that is not an injected
+    correction. Older rows then never carry thinking, so their text is the
+    same on every compile and a provider prefix cache keeps hitting; it is
+    also what the model's multi-turn guidance asks for. Scope "all" (the old
+    behaviour) returns None: every row qualifies.
+    """
+    scope = str(getattr(settings, "thinking_echo_scope", "turn") or "turn").strip().lower()
+    if scope == "all":
+        return None
+    if turn_user_msg_id is not None:
+        return int(turn_user_msg_id)
+    floor = 0
+    for r in rows:
+        if r.get("role") == "user" and not _row_meta(r).get("injected"):
+            try:
+                floor = max(floor, int(r.get("id") or 0))
+            except (TypeError, ValueError):
+                continue
+    return floor
+
+
+def reasoning_source(row: dict) -> str:
+    """The model that produced an assistant row's stored reasoning, or ""."""
+    meta = _row_meta(row)
+    return str(meta.get("reasoning_model") or meta.get("model") or "")
+
+
+def in_echo_scope(row: dict, floor: int | None) -> bool:
+    """Whether a stored row is inside the echo scope (see reasoning_echo_floor)."""
+    if row.get("role") != "assistant" or not row.get("reasoning"):
+        return False
+    if floor is None:
+        return True
+    try:
+        return int(row.get("id") or 0) > floor
+    except (TypeError, ValueError):
+        return False
+
+
 async def _record_usage(session_id: str, model: str, response) -> None:
     """Book one summarizer call to token_usage (source 'compaction').
 
@@ -734,10 +786,27 @@ async def compact_with_llm(
 
     # Find compaction boundary: keep recent messages totaling keep_tokens
     keep_tokens = _resolve_keep_tokens(session_id, history_budget)
+    # Rows whose thinking the compiler will echo weigh what they will cost in
+    # the window, or the kept tail can alone exceed the budget it was sized for.
+    echo_floor = reasoning_echo_floor(convo, turn_user_msg_id)
+    echo_ok: dict[str, bool] = {}
+
+    def _echoed(row: dict) -> bool:
+        if not in_echo_scope(row, echo_floor):
+            return False
+        source = reasoning_source(row)
+        if not source:
+            return False
+        if source not in echo_ok:
+            from core.llm import reasoning as reasoning_mod
+
+            echo_ok[source] = reasoning_mod.echo_enabled(source)
+        return echo_ok[source]
+
     total = 0
     boundary_idx = len(convo)
     for i in range(len(convo) - 1, -1, -1):
-        tokens = estimator.count_message(convo[i])
+        tokens = estimator.count_message(convo[i], with_reasoning=_echoed(convo[i]))
         if total + tokens > keep_tokens:
             boundary_idx = i + 1
             break

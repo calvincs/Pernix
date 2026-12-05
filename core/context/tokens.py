@@ -104,9 +104,17 @@ class TokenEstimator:
             return int(len(text) / 3.3)
         return len(text) // 4
 
-    def count_message(self, msg: dict) -> int:
-        """Count tokens for a full chat message including overhead."""
+    def count_message(self, msg: dict, with_reasoning: bool = False) -> int:
+        """Count tokens for a full chat message including overhead.
+
+        `with_reasoning` adds the row's stored reasoning, for a row whose
+        thinking will be echoed back to the model (it is prompt too).
+        """
         total = 4  # per-message overhead (role, separators)
+        if with_reasoning:
+            reasoning = msg.get("reasoning")
+            if isinstance(reasoning, str) and reasoning:
+                total += self.count(reasoning)
         content = msg.get("content") or ""
 
         if isinstance(content, list):

@@ -96,6 +96,9 @@ def test_prior_reasoning_goes_back_only_to_the_model_that_produced_it():
 def echo_on(monkeypatch):
     """A registry that routes MODEL to the openai provider on a self-hosted URL."""
     monkeypatch.setattr(settings, "openai_base_url", SELF_HOSTED)
+    # These rows sit in the turn before the root; the echo scope that leaves
+    # them out by default has its own tests (thinking echo cache stability).
+    monkeypatch.setattr(settings, "thinking_echo_scope", "all", raising=False)
     fake = SimpleNamespace(resolve_provider=lambda m: "openai" if m == MODEL else "openrouter")
     monkeypatch.setattr("core.llm.client.get_llm_client", lambda: fake)
 

@@ -15,7 +15,14 @@ from datetime import datetime, timezone
 from pathlib import Path
 
 from config import settings
-from core.context.compaction import apply_view_pruning, exclude_orphans, kept_root_id_of
+from core.context.compaction import (
+    apply_view_pruning,
+    exclude_orphans,
+    in_echo_scope,
+    kept_root_id_of,
+    reasoning_echo_floor,
+    reasoning_source,
+)
 from core.context.tokens import get_estimator, model_factor
 from core.llm import reasoning as reasoning_mod
 from core.llm.types import extract_tool_call_fields
@@ -1511,7 +1518,24 @@ def compile_context(
     # recompute it as `context_budget or settings.context_budget`, which
     # disagreed with the `is not None` form above for context_budget=0.
     _budget_tokens = budget
+    # Stored reasoning rides along only where the provider will send it back
+    # (a self-hosted OpenAI-compatible server), only for the model that
+    # produced it, and only inside the echo scope. Decided once here so that
+    # what is attached is exactly what is counted, by the pressure test below
+    # and by the budget.
+    echo_reasoning = reasoning_mod.echo_enabled(model_name)
+    _echo_floor = reasoning_echo_floor(history, turn_user_msg_id)
+
+    def _echoes(m: dict) -> bool:
+        return (
+            echo_reasoning
+            and in_echo_scope(m, _echo_floor)
+            and bool(model_name)
+            and reasoning_source(m) == model_name
+        )
+
     _history_chars = sum(len(str(m.get("content") or "")) for m in history)
+    _history_chars += sum(len(str(m.get("reasoning") or "")) for m in history if _echoes(m))
     _pressure_chars = _budget_tokens * 4 * float(getattr(settings, "view_prune_pressure", 0.5))
     if _history_chars > _pressure_chars:
         history = apply_view_pruning(history)
@@ -1555,12 +1579,6 @@ def compile_context(
             break
 
     attach_budget = int(settings.max_inline_attach_bytes or MAX_INLINE_ATTACH_BYTES)
-
-    # Stored reasoning rides along only where the provider will send it back
-    # (a self-hosted OpenAI-compatible server) and only for the model that
-    # produced it. Decided once here so that what is attached is exactly what
-    # is counted against the budget.
-    echo_reasoning = reasoning_mod.echo_enabled(model_name)
 
     # Convert DB rows to chat format
     for idx, msg in enumerate(history):
@@ -1622,12 +1640,9 @@ def compile_context(
             except (json.JSONDecodeError, TypeError):
                 pass
 
-        if echo_reasoning and msg["role"] == "assistant" and msg.get("reasoning"):
-            meta = _delivery_meta(msg)
-            source = meta.get("reasoning_model") or meta.get("model")
-            if source and source == model_name:
-                entry[reasoning_mod.REASONING_KEY] = msg["reasoning"]
-                entry[reasoning_mod.REASONING_MODEL_KEY] = source
+        if _echoes(msg):
+            entry[reasoning_mod.REASONING_KEY] = msg["reasoning"]
+            entry[reasoning_mod.REASONING_MODEL_KEY] = model_name
 
         # Internal metadata used by trim-notice generation and pin protection.
         # These keys are stripped before LLM dispatch (see _strip_private_fields).
@@ -1777,19 +1792,50 @@ def _trim_history(
     # Phase R: an old turn's reasoning is the cheapest thing in the window to
     # lose — the answer and the tool calls it led to stay, and the model can
     # think again. Shed it before any message is dropped, oldest first.
+    #
+    # Quantized: every compile starts again from the DB, so "shed until it
+    # fits" moved the cut forward a row or two every round, and the prompt
+    # changed from that row on — a prefix-cache miss nearly every round of a
+    # long turn. Shedding in whole steps of `thinking_shed_step` x budget
+    # makes the cut a function of the overflow's step count, so it stays put
+    # until the overflow crosses the next step. The newest assistant row
+    # keeps its thinking: it is the tail, so shedding it saves no cache, and
+    # it is what the model is reasoning on from. Step <= 0 = the old rule.
     if _total() > budget:
         shed = 0
-        for i in range(1, len(messages)):
-            m = messages[i]
-            if m.get("role") == "assistant" and m.get(reasoning_mod.REASONING_KEY):
-                if _total() <= budget:
+        try:
+            step_frac = float(getattr(settings, "thinking_shed_step", 0.35) or 0.0)
+        except (TypeError, ValueError):
+            step_frac = 0.35
+        drop_keys = (reasoning_mod.REASONING_KEY, reasoning_mod.REASONING_MODEL_KEY)
+        if step_frac > 0:
+            need = _total() - budget
+            step = max(1, int(step_frac * budget))
+            shed_target = -(-need // step) * step  # ceil to a whole step
+            newest = max(
+                (i for i in range(1, len(messages)) if messages[i].get("role") == "assistant"),
+                default=-1,
+            )
+            removed = 0
+            for i in range(1, len(messages)):
+                if removed >= shed_target:
                     break
-                messages[i] = {
-                    k: v
-                    for k, v in m.items()
-                    if k not in (reasoning_mod.REASONING_KEY, reasoning_mod.REASONING_MODEL_KEY)
-                }
-                shed += 1
+                m = messages[i]
+                if i == newest:
+                    continue
+                reasoning = m.get(reasoning_mod.REASONING_KEY)
+                if m.get("role") == "assistant" and reasoning:
+                    messages[i] = {k: v for k, v in m.items() if k not in drop_keys}
+                    removed += estimator.count(reasoning) if isinstance(reasoning, str) else 0
+                    shed += 1
+        else:
+            for i in range(1, len(messages)):
+                m = messages[i]
+                if m.get("role") == "assistant" and m.get(reasoning_mod.REASONING_KEY):
+                    if _total() <= budget:
+                        break
+                    messages[i] = {k: v for k, v in m.items() if k not in drop_keys}
+                    shed += 1
         if shed:
             logger.info("Context trim shed the reasoning of %d assistant message(s) before dropping any", shed)
 
