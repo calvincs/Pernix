@@ -34,7 +34,9 @@ logger = logging.getLogger("pernix.worker_checks")
 # before it (within the same short window) is a write cue, not a read cue.
 # Field case afa58208c13a: the task put the path under an "Output file
 # requirements" heading as "- Path: /app/docs/x.md" — no verb in that clause.
-_EXT = r"(?:md|markdown|txt|json|jsonl|csv|tsv|yaml|yml|html|xml|py|sh|sql|log|toml|ini|png|svg)"
+_EXT = (
+    r"(?:md|markdown|txt|json|jsonl|csv|tsv|yaml|yml|html|xml|py|sh|sql|log|toml|ini|png|svg|lean|tex|ipynb)"
+)
 _PATH_RE = re.compile(
     rf"(?<![\w/:.])(?P<path>(?:~|\.{{1,2}})?/?[\w.\-]+(?:/[\w.\-]+)*\.{_EXT})(?![\w/])", re.IGNORECASE
 )
@@ -49,9 +51,34 @@ _READ_CUE = re.compile(
     re.IGNORECASE,
 )
 _CUE_WINDOW = 160
+# "Do not touch A.md, B.md" names files the worker must leave alone. A path is
+# not a deliverable when one of these stands between its sentence start and it.
+_NEGATION_CUE = re.compile(
+    r"\b(?:do\s+not|don'?t|never|without|must\s+not|leave|avoid|except|not)\b",
+    re.IGNORECASE,
+)
+_SENTENCE_BREAK = re.compile(r"\n|;|\.\s")
 _URLISH = re.compile(r"^(?:https?:|www\.)", re.IGNORECASE)
 
 _WALK_CAP = 20000  # files visited when looking for a deliverable by basename
+# Trees no deliverable lives in, and big enough (a Lean .lake holds tens of
+# thousands of files) to use up the walk cap before the real folders.
+_PRUNE_DIRS = frozenset({".lake", ".venv", "venv", "node_modules", "__pycache__", "build", "dist"})
+# Filesystem mtimes and the recorded run start come from different clocks
+# (and some filesystems keep 1-2 s resolution).
+_FRESH_SLACK_S = 2.0
+
+
+def prune_dirs(dirs: list[str]) -> None:
+    """Drop dot-directories and build/dependency trees from an os.walk, in place."""
+    dirs[:] = [d for d in dirs if not d.startswith(".") and d not in _PRUNE_DIRS]
+
+
+def _negated(text: str, start: int) -> bool:
+    """True when a negation cue sits between the path's sentence start and it."""
+    breaks = [m.end() for m in _SENTENCE_BREAK.finditer(text, 0, start)]
+    clause = text[breaks[-1] if breaks else 0 : start]
+    return bool(_NEGATION_CUE.search(clause))
 
 
 def deliverable_paths(task: str) -> list[str]:
@@ -67,6 +94,8 @@ def deliverable_paths(task: str) -> list[str]:
         line_start = text.rfind("\n", 0, start) + 1
         if re.search(r"https?://\S*$", text[line_start:start]):
             continue
+        if _negated(text, start):
+            continue
         window = text[max(0, start - _CUE_WINDOW) : start]
         last_write = max((w.end() for w in _WRITE_CUE.finditer(window)), default=-1)
         last_read = max((r.end() for r in _READ_CUE.finditer(window)), default=-1)
@@ -75,34 +104,57 @@ def deliverable_paths(task: str) -> list[str]:
     return out[:8]
 
 
-def _find(path: str, workspace: Path) -> str | None:
-    """Where the deliverable is, or None. Exact location first, then the same
-    basename anywhere under the workspace (agents often pick a subfolder)."""
+def _usable(c: Path, since: float | None) -> str:
+    """'fresh', 'stale' (exists but older than this run) or '' (absent/empty)."""
+    try:
+        st = c.stat()
+    except OSError:
+        return ""
+    if not c.is_file() or st.st_size <= 0:
+        return ""
+    if since is not None and st.st_mtime + _FRESH_SLACK_S < since:
+        return "stale"
+    return "fresh"
+
+
+def _find_ex(path: str, roots: list[Path], since: float | None = None) -> tuple[str | None, str | None]:
+    """(fresh hit, stale hit) for a deliverable. Exact location under each root
+    first, then the same basename anywhere under the roots (agents often pick a
+    subfolder). A file older than `since` (the run's start) was not written by
+    this run: it is returned as the stale hit, never as the fresh one."""
     p = Path(os.path.expanduser(path))
-    candidates = [p] if p.is_absolute() else [workspace / p]
+    stale: str | None = None
+    candidates = [p] if p.is_absolute() else [r / p for r in roots]
     for c in candidates:
-        try:
-            if c.is_file() and c.stat().st_size > 0:
-                return str(c)
-        except OSError:
-            continue
+        state = _usable(c, since)
+        if state == "fresh":
+            return str(c), None
+        if state == "stale" and stale is None:
+            stale = str(c)
     base = p.name
     seen = 0
-    try:
-        for root, _dirs, files in os.walk(workspace):
-            if base in files:
-                hit = Path(root) / base
-                try:
-                    if hit.stat().st_size > 0:
-                        return str(hit)
-                except OSError:
-                    pass
-            seen += len(files)
-            if seen > _WALK_CAP:
-                break
-    except OSError:
-        pass
-    return None
+    for root in roots:
+        try:
+            for dirpath, dirs, files in os.walk(root):
+                prune_dirs(dirs)
+                if base in files:
+                    hit = Path(dirpath) / base
+                    state = _usable(hit, since)
+                    if state == "fresh":
+                        return str(hit), None
+                    if state == "stale" and stale is None:
+                        stale = str(hit)
+                seen += len(files)
+                if seen > _WALK_CAP:
+                    return None, stale
+        except OSError:
+            continue
+    return None, stale
+
+
+def _find(path: str, workspace: Path) -> str | None:
+    """Where the deliverable is, or None (no freshness check)."""
+    return _find_ex(path, [workspace])[0]
 
 
 def run_checks(
@@ -113,18 +165,29 @@ def run_checks(
     attempt_msgs: list[dict],
     workspace: Path,
     gate_results: list | None = None,
+    roots: list[Path] | None = None,
+    run_started: float | None = None,
 ) -> dict:
-    """Every deterministic check that applies to this turn, and what it found."""
+    """Every deterministic check that applies to this turn, and what it found.
+
+    `roots` are searched in order (the worker's own home first); `workspace`
+    alone is used when none are given. With `run_started` (epoch seconds), a
+    file older than the run counts as missing: it was there before the worker.
+    """
     from core.gates import failing
 
+    search = list(roots or []) or [workspace]
     found: dict[str, str] = {}
     missing: list[str] = []
+    stale: dict[str, str] = {}
     for path in deliverable_paths(task):
-        where = _find(path, workspace)
+        where, old = _find_ex(path, search, run_started)
         if where:
             found[path] = where
         else:
             missing.append(path)
+            if old:
+                stale[path] = old
 
     ungrounded: list[str] = []
     unverified_rows: list[str] = []
@@ -148,7 +211,7 @@ def run_checks(
     # tool result). A noisy flag is the false-ESCALATED problem again.
     flags: list[str] = []
     if missing:
-        flags.append("missing deliverable: " + ", ".join(missing))
+        flags.append("missing deliverable: " + ", ".join(_describe_missing(missing, stale)))
     if gates_failed:
         flags.append("gate failed: " + ", ".join(gates_failed))
 
@@ -156,6 +219,7 @@ def run_checks(
     return {
         "deliverables_found": found,
         "deliverables_missing": missing,
+        "deliverables_stale": stale,
         "gates_failed": gates_failed,
         "gates_passed": gates_passed,
         "ungrounded": ungrounded[:12],
@@ -163,6 +227,10 @@ def run_checks(
         "flags": flags,
         "checked": checked,
     }
+
+
+def _describe_missing(missing: list[str], stale: dict[str, str]) -> list[str]:
+    return [f"{p} (pre-existing, not written by this run)" if p in stale else p for p in missing]
 
 
 def checks_row(checks: dict) -> dict:
@@ -196,10 +264,12 @@ def checks_row(checks: dict) -> dict:
     }
 
 
-def missing_deliverable_gate(missing: list[str]):
+def missing_deliverable_gate(missing: list[str], stale: dict[str, str] | None = None):
     """A synthetic failing gate, so a missing named file rides the existing
     deterministic retry path (_apply_gate_retry_fallback)."""
     from core.gates import GateResult
+
+    named = ", ".join(_describe_missing(missing, stale or {}))
 
     return GateResult(
         name="deliverable_exists",
@@ -207,9 +277,10 @@ def missing_deliverable_gate(missing: list[str]):
         passed=False,
         exit_code=1,
         output_tail=(
-            "The task asked for these file(s) and none exists (checked the path and the same "
-            "file name anywhere in the workspace): " + ", ".join(missing) + ". Write them, or say "
-            "plainly in your final reply why they cannot be written."
+            "The task asked for these file(s) and this run wrote none of them (checked the path and "
+            "the same file name anywhere in the workspace): " + named + ". Write them, or say "
+            "plainly in your final reply why they cannot be written (a pre-existing file may "
+            "already be correct: say so)."
         ),
         scope="turn",
     )

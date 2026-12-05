@@ -121,6 +121,32 @@ def _worker_task_text(session_id: str, tail: list[dict], turn_msg_id: int | None
     return "\n\n".join(parts)
 
 
+def _worker_check_scope(session_id: str, ws: Path, override: bool) -> tuple[list[Path], float | None]:
+    """Where to look for a worker's deliverables, and when its run began.
+
+    Roots: an override workspace alone; else the worker's own home first (its
+    relative writes land there), then the shared workspace. Run start: the
+    current run record's start (a resumed worker), else the session's
+    creation. A file older than that was not written by this run. Blocking."""
+    from core.extensions.orchestration import report as _report
+
+    roots: list[Path] = [ws]
+    if not override:
+        try:
+            roots = list(_report.search_roots(session_id)) or [ws]
+        except Exception as e:
+            logger.debug("worker check roots failed for %s: %s", session_id, e)
+    started: float | None = None
+    try:
+        run = _report.load_run(session_id) or {}
+        started = _report._epoch(run.get("started_at"))
+        if started is None:
+            started = _report._epoch((db.get_session(session_id) or {}).get("created_at"))
+    except Exception as e:
+        logger.debug("worker run start lookup failed for %s: %s", session_id, e)
+    return roots, started
+
+
 async def _run_worker_checks(session_id: str, session_obj, gate_results: list) -> list:
     """Run core.worker_checks for this turn, record the result, and return the
     gate list — plus a synthetic failing gate when a named deliverable is
@@ -136,7 +162,8 @@ async def _run_worker_checks(session_id: str, session_obj, gate_results: list) -
             (m["content"] for m in reversed(messages) if m["role"] == "assistant" and m.get("content")), ""
         )
         attempt_msgs = _messages_since_attempt_start(messages, turn_msg_id)
-        ws, _ = _effective_workspace(session_id)
+        ws, override = _effective_workspace(session_id)
+        roots, run_started = await asyncio.to_thread(_worker_check_scope, session_id, Path(ws), override)
         checks = await asyncio.to_thread(
             wc.run_checks,
             session_id,
@@ -145,13 +172,15 @@ async def _run_worker_checks(session_id: str, session_obj, gate_results: list) -
             attempt_msgs=attempt_msgs,
             workspace=Path(ws),
             gate_results=gate_results,
+            roots=roots,
+            run_started=run_started,
         )
     except Exception as e:
         logger.warning("Worker checks failed for %s: %s", session_id, e)
         return gate_results
     gates = list(gate_results or [])
     if checks["deliverables_missing"] and settings.worker_deliverable_retry and session_obj.turn.reflect_count == 0:
-        gates.append(wc.missing_deliverable_gate(checks["deliverables_missing"]))
+        gates.append(wc.missing_deliverable_gate(checks["deliverables_missing"], checks.get("deliverables_stale")))
     row = wc.checks_row(checks)
     try:
         await asyncio.to_thread(db.add_message, session_id, "reflect", wc.dumps(row))

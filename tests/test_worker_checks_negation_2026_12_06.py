@@ -1,0 +1,97 @@
+"""Worker checks: negated paths are not deliverables, a file older than the
+run does not count as written, and big dependency trees do not hide a
+deliverable from the basename walk."""
+
+import os
+import time
+
+from core.worker_checks import checks_row, deliverable_paths, missing_deliverable_gate, run_checks
+
+
+def test_do_not_touch_list_is_not_a_deliverable():
+    assert deliverable_paths("Do not touch A.md, B.md. Write C.md") == ["C.md"]
+
+
+def test_write_then_do_not_modify():
+    assert deliverable_paths("Write A.md; do not modify B.md") == ["A.md"]
+
+
+def test_lean_tex_ipynb_are_deliverables():
+    assert deliverable_paths("Write the proof to Proof/Main.lean") == ["Proof/Main.lean"]
+    assert deliverable_paths("Create paper.tex and save the notebook as nb.ipynb") == ["paper.tex", "nb.ipynb"]
+
+
+def test_pre_existing_file_counts_as_missing(tmp_path):
+    f = tmp_path / "report.md"
+    f.write_text("old")
+    old = time.time() - 3600
+    os.utime(f, (old, old))
+    checks = run_checks(
+        "w", task="Write report.md", final_reply="done", attempt_msgs=[], workspace=tmp_path, run_started=time.time()
+    )
+    assert checks["deliverables_missing"] == ["report.md"]
+    assert "report.md" in checks["deliverables_stale"]
+    row = checks_row(checks)
+    assert row["verdict"] == "flagged"
+    assert "pre-existing, not written by this run" in row["reasoning"]
+    gate = missing_deliverable_gate(checks["deliverables_missing"], checks["deliverables_stale"])
+    assert "pre-existing" in gate.output_tail
+
+
+def test_fresh_file_is_found(tmp_path):
+    start = time.time()
+    (tmp_path / "report.md").write_text("new")
+    checks = run_checks(
+        "w", task="Write report.md", final_reply="done", attempt_msgs=[], workspace=tmp_path, run_started=start
+    )
+    assert checks["deliverables_found"] == {"report.md": str(tmp_path / "report.md")}
+    assert checks["deliverables_stale"] == {}
+
+
+def test_fresh_copy_elsewhere_beats_stale_exact_path(tmp_path):
+    stale = tmp_path / "report.md"
+    stale.write_text("old")
+    old = time.time() - 3600
+    os.utime(stale, (old, old))
+    start = time.time()
+    (tmp_path / "sub").mkdir()
+    (tmp_path / "sub" / "report.md").write_text("new")
+    checks = run_checks(
+        "w", task="Write report.md", final_reply="done", attempt_msgs=[], workspace=tmp_path, run_started=start
+    )
+    assert checks["deliverables_found"]["report.md"].endswith("sub/report.md")
+
+
+def test_big_lake_tree_does_not_hide_a_deliverable(tmp_path):
+    lake = tmp_path / ".lake" / "packages"
+    lake.mkdir(parents=True)
+    for i in range(25):
+        d = lake / f"p{i}"
+        d.mkdir()
+        for j in range(1000):
+            (d / f"f{j}.olean").touch()
+    (tmp_path / "zz").mkdir()
+    (tmp_path / "zz" / "out.md").write_text("x")
+    checks = run_checks("w", task="Write out.md", final_reply="done", attempt_msgs=[], workspace=tmp_path)
+    assert "out.md" in checks["deliverables_found"]
+
+
+def test_home_root_searched_first(tmp_path):
+    home = tmp_path / "home"
+    shared = tmp_path / "shared"
+    home.mkdir()
+    shared.mkdir()
+    (home / "a.md").write_text("home")
+    (shared / "a.md").write_text("shared")
+    checks = run_checks(
+        "w", task="Write a.md", final_reply="", attempt_msgs=[], workspace=shared, roots=[home, shared]
+    )
+    assert checks["deliverables_found"]["a.md"] == str(home / "a.md")
+
+
+def test_prune_dirs_drops_dot_and_dependency_trees():
+    from core.worker_checks import prune_dirs
+
+    dirs = [".lake", ".git", "node_modules", "venv", "__pycache__", "build", "dist", "src", "docs"]
+    prune_dirs(dirs)
+    assert dirs == ["src", "docs"]
