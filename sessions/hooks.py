@@ -775,27 +775,74 @@ def _grade_lock(session_obj) -> asyncio.Lock:
     return lock
 
 
+def _row_origin(row: dict) -> str:
+    """Who wrote a user-role row: "user" for a person, else the harness
+    source ("worker", "correction", "scheduled", "injected", "resume").
+
+    Worker rows are recognized by metadata (origin / delivery_kind) and by the
+    "[Worker " content prefix, so rows written before that metadata existed
+    still read right."""
+    import json as _json
+
+    from sessions.manager import _WORKER_RESUME_PREFIX
+
+    try:
+        meta = _json.loads(row.get("metadata") or "{}")
+    except (ValueError, TypeError):
+        meta = {}
+    if not isinstance(meta, dict):
+        meta = {}
+    content = (row.get("content") or "").lstrip()
+    if meta.get("origin") == "worker" or content.startswith("[Worker "):
+        return "worker"
+    if content.startswith(_WORKER_RESUME_PREFIX):
+        return "resume"
+    if meta.get("injected"):
+        return str(meta.get("delivery_kind") or "injected")
+    kind = meta.get("delivery_kind")
+    if kind and kind != "user":
+        return str(kind)
+    return "user"
+
+
 def _next_user_message(snap: _DeferredGrade) -> str:
     """The user's first message after the graded turn, or "" if they never replied.
 
-    Harness-authored user rows (the worker-resume injection) are skipped: the
-    point of this text is that a HUMAN wrote it after reading the response.
+    Anchored on the turn's last row, so a correction typed DURING the graded
+    turn is not taken for the reply to it. Harness-authored user rows (worker
+    notices, worker-resume injections, scheduled prompts, injected
+    corrections) are skipped: the point of this text is that a HUMAN wrote it
+    after reading the response.
     """
-    from sessions.manager import _WORKER_RESUME_PREFIX
-
-    anchor = snap.turn_user_msg_id if snap.turn_user_msg_id is not None else snap.turn_last_msg_id
+    anchor = snap.turn_last_msg_id if snap.turn_last_msg_id is not None else snap.turn_user_msg_id
     if anchor is None:
         return ""
     try:
-        rows = db.user_messages_after(snap.session_id, int(anchor), limit=4)
+        rows = db.user_messages_after(snap.session_id, int(anchor), limit=8)
     except Exception as e:
         logger.debug("Next-message lookup failed for %s: %s", snap.session_id, e)
         return ""
     for row in rows:
         content = (row.get("content") or "").strip()
-        if content and not content.startswith(_WORKER_RESUME_PREFIX):
+        if content and _row_origin(row) == "user":
             return content
     return ""
+
+
+def _turn_root_origin(snap: _DeferredGrade) -> str:
+    """Who started the graded turn (see _row_origin). Blocking DB read."""
+    if snap.turn_user_msg_id is None:
+        return "user"
+    try:
+        with db.connect_sessions() as conn:
+            row = conn.execute(
+                "SELECT content, metadata FROM messages WHERE id = ? AND session_id = ?",
+                (int(snap.turn_user_msg_id), snap.session_id),
+            ).fetchone()
+    except Exception as e:
+        logger.debug("root-origin lookup failed for %s: %s", snap.session_id, e)
+        return "user"
+    return _row_origin(dict(row)) if row else "user"
 
 
 async def _await_deferred_grade(session_obj, snap: _DeferredGrade) -> str:
@@ -1119,6 +1166,7 @@ async def _run_deferred_reflect(session_obj, snap: _DeferredGrade, next_user_mes
         if snap.turn_last_msg_id is not None:
             messages = [m for m in messages if (m.get("id") or 0) <= snap.turn_last_msg_id]
         extra_evidence = await _recall_lesson_evidence(session_id, messages)
+        root_origin = await asyncio.to_thread(_turn_root_origin, snap)
 
         result = await reflect_on_session(
             session_id,
@@ -1164,6 +1212,9 @@ async def _run_deferred_reflect(session_obj, snap: _DeferredGrade, next_user_mes
             # often inside the next turn, so the timeline cannot place it by
             # time alone.
             "graded_turn_id": snap.turn_id,
+            # Who started the turn. A turn a worker notice or a schedule
+            # started has no person waiting to "reply in the session".
+            "root_origin": root_origin,
         }
         await asyncio.to_thread(db.add_message, session_id, "reflect", json.dumps(reflect_event))
         if result.verdict in ("retry", "escalate") and result.failure_cause == "agent":
@@ -1175,7 +1226,7 @@ async def _run_deferred_reflect(session_obj, snap: _DeferredGrade, next_user_mes
         # have; the strategy reaches the next scout through build_retry_context
         # either way, and pushing them to answer a message they already
         # answered is pure noise.
-        if not next_user_message:
+        if not next_user_message and root_origin == "user":
             _deferred_verdict_notification(session_id, result)
         logger.info(
             "Deferred reflect verdict=%s (%s) for session %s (observe-only): %s",
