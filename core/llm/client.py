@@ -333,6 +333,13 @@ class LLMClient:
         except Exception:
             return self.resolve_provider(model)
 
+    def is_self_hosted(self, model: str = "") -> bool:
+        """True when this model runs on a self-hosted server (local outage window applies)."""
+        try:
+            return bool(self.router.is_self_hosted(model or settings.llm_model))
+        except Exception:
+            return False
+
     def has_capacity(self, model: str = "") -> bool:
         """Check if the provider for this model has an available semaphore slot."""
         model = model or settings.llm_model

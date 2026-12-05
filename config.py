@@ -102,6 +102,12 @@ class Settings:
     # doomed request and — worse — replaces the original error with the
     # quota 403, masking what actually went wrong (0 disables the breaker).
     provider_quota_cooldown_s: int = 600
+    # How long a self-hosted model server (vLLM/Ollama) that is down or
+    # restarting is retried, with backoff, before a call falls back to the
+    # backup model. A model reload takes about a minute; the old 30 s ladder
+    # sent every reload to the paid backup. Hosted providers are not affected.
+    # 0 = off (the plain 5/10/15 s ladder).
+    local_llm_retry_window_s: int = 90
     # Automatic-failover watch: trailing 24h of recorded streaming usage.
     # Only attributed automatic failovers count in the numerator; selected
     # models and unknown historical routes do not prove provider failure.

@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import asyncio
 import logging
+import time
 
 import httpx
 
@@ -21,6 +23,69 @@ logger = logging.getLogger("pernix.llm.router")
 # normalize_for_openrouter() applied to compiled messages. Ollama is more
 # permissive and gets the raw compile output.
 OPENAI_FORMAT_PROVIDERS = frozenset({"openrouter", "openai"})
+
+# --- Local outage window ------------------------------------------------------
+# A self-hosted model server that restarts (a model reload takes about a
+# minute) refuses connections, answers 5xx, or drops an open stream. That is a
+# short outage of a free server, not a reason to pay the backup model, so both
+# the stream ladder and one-shot chat() keep retrying it for
+# settings.local_llm_retry_window_s before they fall back.
+LOCAL_RETRY_BACKOFFS = (2, 4, 8, 15)  # seconds; the last step repeats
+
+# Error text that a dropped connection or killed stream leaves behind. The
+# stream ladder adds these to its own 5xx/transport markers for a local model:
+# a server killed mid-stream reports "OpenAI stream RemoteProtocolError: ...".
+LOCAL_STREAM_BREAK_MARKERS = (
+    "RemoteProtocolError",
+    "ReadError",
+    "WriteError",
+    "peer closed",
+    "Server disconnected",
+    "Connection reset",
+)
+
+_LOCAL_OUTAGE_TEXT = (
+    "500",
+    "502",
+    "503",
+    "504",
+    "ConnectError",
+    "ReadTimeout",
+    "ConnectTimeout",
+    "Connection refused",
+) + LOCAL_STREAM_BREAK_MARKERS
+
+# Only these reasons can be an outage. Auth, bad request, context overflow,
+# model-not-found and rate limits are answers from a running server.
+_LOCAL_OUTAGE_REASONS = frozenset({FailoverReason.OVERLOADED, FailoverReason.TIMEOUT, FailoverReason.UNKNOWN})
+
+
+def local_retry_window_s() -> float:
+    try:
+        return max(0.0, float(getattr(settings, "local_llm_retry_window_s", 0) or 0))
+    except (TypeError, ValueError):
+        return 0.0
+
+
+def local_retry_backoff(attempt: int) -> float:
+    """Wait before local retry number `attempt` (0-based)."""
+    return float(LOCAL_RETRY_BACKOFFS[min(max(attempt, 0), len(LOCAL_RETRY_BACKOFFS) - 1)])
+
+
+def is_local_outage_error(exc: BaseException) -> bool:
+    """True when `exc` looks like the server being down, not refusing the request."""
+    if isinstance(exc, httpx.TransportError):
+        return True
+    if isinstance(exc, httpx.HTTPStatusError):
+        return exc.response.status_code >= 500
+    if isinstance(exc, FailoverError):
+        if exc.reason not in _LOCAL_OUTAGE_REASONS:
+            return False
+        original = getattr(exc, "original", None)
+        if isinstance(original, (httpx.TransportError, httpx.HTTPStatusError)):
+            return is_local_outage_error(original)
+        return any(marker in (exc.message or "") for marker in _LOCAL_OUTAGE_TEXT)
+    return False
 
 
 def _carry_parts(content: list) -> list:
@@ -279,6 +344,18 @@ class ProviderRouter:
                 )
         return self._ollama
 
+    def is_self_hosted(self, model: str = "") -> bool:
+        """True when `model` is served by a self-hosted server (Ollama, or an
+        OpenAI-compatible server that is not the hosted OpenAI API)."""
+        try:
+            provider = self.get_provider(model)
+            name = getattr(provider, "name", "")
+            if name == "ollama":
+                return True
+            return name == "openai" and bool(getattr(provider, "self_hosted", False))
+        except Exception:
+            return False
+
     def get_semaphore(self, provider=None) -> SessionAwareLLMScheduler:
         """Return the semaphore for a provider instance."""
         return self._semaphores.get(getattr(provider, "name", "ollama"), self._ollama_semaphore)
@@ -348,7 +425,7 @@ class ProviderRouter:
         await sem.acquire(session_id=sid, session_created_at=s_at, priority=s_pri)
         released = False
         try:
-            return await provider.chat(messages, **kwargs)
+            return await self._chat_local_window(provider, model, messages, kwargs)
         except FailoverError as fe:
             if fe.reason in FALLBACK_REASONS and self._can_fall_back(provider, model, kwargs.get("tools")):
                 sem.release()
@@ -371,6 +448,43 @@ class ProviderRouter:
         finally:
             if not released:
                 sem.release()
+
+    async def _chat_local_window(self, provider, model: str, messages: list[dict], kwargs: dict) -> ChatResponse:
+        """provider.chat, retried through a local server's outage window.
+
+        A hosted provider, or a window of 0, gets exactly one attempt (the old
+        behavior). The slot stays held while waiting: the server is down, so
+        nothing else could use it. The wait is a plain asyncio.sleep, so a
+        cancelled task stops at once.
+        """
+        window = local_retry_window_s()
+        local = window > 0 and self.is_self_hosted(model)
+        deadline: float | None = None
+        attempt = 0
+        while True:
+            try:
+                return await provider.chat(messages, **kwargs)
+            except Exception as e:
+                if not local or not is_local_outage_error(e):
+                    raise
+                now = time.monotonic()
+                if deadline is None:
+                    deadline = now + window
+                remaining = deadline - now
+                if remaining <= 0:
+                    raise
+                wait = min(local_retry_backoff(attempt), remaining)
+                attempt += 1
+                logger.warning(
+                    "%s is unreachable for %s (local retry %d, %.0fs left in the window), retrying in %.0fs: %s",
+                    getattr(provider, "name", "?"),
+                    model,
+                    attempt,
+                    remaining,
+                    wait,
+                    describe_exception(e),
+                )
+                await asyncio.sleep(wait)
 
     async def chat_stream(self, messages: list[dict], **kwargs):
         """Route streaming chat with a per-provider semaphore.

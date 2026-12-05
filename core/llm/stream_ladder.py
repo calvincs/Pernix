@@ -29,6 +29,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import math
 import re
 import time
 from dataclasses import dataclass, field
@@ -38,7 +39,12 @@ from config import settings
 from core.context.compiler import attach_cache_breakpoints, normalize_for_openrouter
 from core.llm.budget import derive_max_output
 from core.llm.errors import FailoverError, FailoverReason, classify_http_error
-from core.llm.router import OPENAI_FORMAT_PROVIDERS
+from core.llm.router import (
+    LOCAL_STREAM_BREAK_MARKERS,
+    OPENAI_FORMAT_PROVIDERS,
+    local_retry_backoff,
+    local_retry_window_s,
+)
 from core.llm.types import StreamEventType
 from db import models as db
 
@@ -90,6 +96,28 @@ _RETRYABLE_MARKERS = (
 
 def is_stream_retryable(error: str) -> bool:
     return any(k in error for k in _RETRYABLE_MARKERS)
+
+
+# A self-hosted server that is restarting also breaks open streams; those are
+# retried within the local window but stay non-retryable for hosted models.
+_LOCAL_OUTAGE_MARKERS = _RETRYABLE_MARKERS + LOCAL_STREAM_BREAK_MARKERS
+
+# Failure categories that come from a running server refusing the request.
+_NOT_AN_OUTAGE = frozenset({"auth", "model_not_found", "format_error", "context_overflow", "rate_limit"})
+
+
+def _is_local_outage(err: str, category: str) -> bool:
+    if category in _NOT_AN_OUTAGE or _is_quota_error(err) or _is_budget_exhaustion(err):
+        return False
+    return any(k in err for k in _LOCAL_OUTAGE_MARKERS)
+
+
+def _is_self_hosted(client, model: str) -> bool:
+    """Fakes and older clients without is_self_hosted keep the plain ladder."""
+    try:
+        return bool(getattr(client, "is_self_hosted", lambda m: False)(model))
+    except Exception:
+        return False
 
 
 def stream_failure_category(error: str) -> str:
@@ -264,6 +292,10 @@ async def stream_with_failover(
     # sends its usage frame should not erase what the previous attempt
     # reported to the caller's stream.done payload.
     usage: Any | None = None
+    # Local outage window: set on the first outage error of a self-hosted
+    # model, then retried with backoff until it passes (see router.py).
+    local_deadline: float | None = None
+    local_attempts = 0
 
     while True:
         content = ""
@@ -397,9 +429,44 @@ async def stream_with_failover(
         if _is_budget_exhaustion(err):
             return outcome
 
-        if retries < len(STREAM_BACKOFFS) and is_stream_retryable(err):
+        # Same-model retry: first the local outage window (self-hosted model
+        # only), else the plain 5/10/15 s ladder.
+        wait: float | None = None
+        retry_event: dict = {}
+        window = local_retry_window_s()
+        if (
+            window > 0
+            and not tried_fallback
+            and _is_local_outage(err, attempt_failure_reason)
+            and _is_self_hosted(client, current_model)
+        ):
+            now = time.monotonic()
+            if local_deadline is None:
+                local_deadline = now + window
+            remaining = local_deadline - now
+            if remaining > 0:
+                wait = min(local_retry_backoff(local_attempts), remaining)
+                local_attempts += 1
+                retry_event = {"attempt": local_attempts, "local": True}
+                logger.warning(
+                    "%s local server unreachable (retry %d, %.0fs left in the window) in session %s, "
+                    "retrying in %.0fs: %s",
+                    label,
+                    local_attempts,
+                    remaining,
+                    session_id,
+                    wait,
+                    err,
+                )
+            else:
+                # The window is spent: go straight to the fallback instead of
+                # adding the 30 s ladder on top of it.
+                retries = len(STREAM_BACKOFFS)
+
+        if wait is None and retries < len(STREAM_BACKOFFS) and is_stream_retryable(err):
             wait = STREAM_BACKOFFS[retries]
             retries += 1
+            retry_event = {"attempt": retries}
             logger.warning(
                 "%s error (attempt %d/%d) in session %s, retrying in %ds: %s",
                 label,
@@ -409,12 +476,14 @@ async def stream_with_failover(
                 wait,
                 err,
             )
+
+        if wait is not None:
             # Tell the UI to drop whatever partial text it has already
             # rendered: the retry re-streams the answer from the beginning,
             # and without this the viewer saw <partial><full answer> while
             # the database stored only the second one.
             emit({"type": "stream.reset", "discard_partial": True, "reason": "retry"})
-            emit({"type": "stream.retry", "attempt": retries, "wait": wait, "error": err})
+            emit({"type": "stream.retry", **retry_event, "wait": math.ceil(wait), "error": err})
             await asyncio.sleep(wait)
             continue
 
