@@ -16,7 +16,7 @@ from pathlib import Path
 
 from config import settings
 from core.context.compaction import apply_view_pruning, exclude_orphans, kept_root_id_of
-from core.context.tokens import get_estimator
+from core.context.tokens import get_estimator, model_factor
 from core.llm import reasoning as reasoning_mod
 from core.llm.types import extract_tool_call_fields
 from db import models as db
@@ -1372,6 +1372,11 @@ def compile_context(
             _HISTORY_BUDGET_FLOOR,
         )
         history_budget = _HISTORY_BUDGET_FLOOR
+    # The estimator is cl100k for every model. A per-model factor corrects the
+    # history side only: system and tool counts already over-estimate.
+    _factor = model_factor(model_name or settings.llm_model)
+    if _factor != 1.0:
+        history_budget = max(_HISTORY_BUDGET_FLOOR, int(history_budget / _factor))
 
     # --- Load messages from DB ---
     raw_messages = db.get_messages(session_id)

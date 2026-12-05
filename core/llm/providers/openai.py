@@ -285,10 +285,11 @@ class OpenAIProvider:
         # count. Only a nearly full window pays for the tokenizer.
         if (len(body) + len(tools_body)) // 2 + want + _WINDOW_MARGIN_TOKENS <= window:
             return want
-        from core.context.tokens import get_estimator
+        from core.context.tokens import get_estimator, model_factor
 
         estimator = get_estimator()
         prompt = estimator.count_messages(messages) + (estimator.count(tools_body) if tools_body else 0)
+        prompt = int(prompt * model_factor(model))
         room = window - int(prompt * (1 + _WINDOW_MARGIN_RATIO)) - _WINDOW_MARGIN_TOKENS
         if room >= want:
             return want

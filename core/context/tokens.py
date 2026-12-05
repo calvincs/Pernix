@@ -2,8 +2,11 @@
 
 from __future__ import annotations
 
+import base64
+import io
 import json
 import logging
+import math
 import os
 from pathlib import Path
 
@@ -113,7 +116,7 @@ class TokenEstimator:
                     if part.get("type") == "text":
                         total += self.count(part.get("text", ""))
                     elif part.get("type") == "image_url":
-                        total += 85  # flat estimate for images
+                        total += estimate_image_tokens(part)
                 else:
                     total += self.count(str(part))
         else:
@@ -139,6 +142,120 @@ class TokenEstimator:
     def count_messages(self, messages: list[dict]) -> int:
         """Count total tokens across all messages."""
         return sum(self.count_message(m) for m in messages)
+
+
+# ---------------------------------------------------------------------------
+# Images and per-model correction
+# ---------------------------------------------------------------------------
+
+# A flat 85 per picture was the old estimate. A vision model reads one token
+# per patch, so a 512 px picture is ~370 tokens and a 2048 px one ~3,300:
+# the compiler under-counted by thousands and the window could overflow.
+_AUDIO_PART_TOKENS = 85  # audio is out of scope; no audio model is configured
+_IMAGE_OVERHEAD_TOKENS = 32  # start/end markers around the patches
+_HEADER_B64_CHARS = 64 * 1024  # enough base64 for any PNG/JPEG/WebP/GIF header
+_IMAGE_CACHE_MAX = 256
+_image_token_cache: dict[tuple[int, int, int], int] = {}
+
+_FACTOR_MIN = 0.8
+_FACTOR_MAX = 1.5
+
+
+def _setting(name: str, default):
+    try:
+        from config import settings
+
+        return getattr(settings, name, default)
+    except Exception:
+        return default
+
+
+def _patch_px() -> int:
+    try:
+        px = int(_setting("image_token_patch_px", 28) or 28)
+    except (TypeError, ValueError):
+        px = 28
+    return max(px, 1)
+
+
+def _image_size(url: str) -> tuple[int, int] | None:
+    """Width and height from a base64 data URL, reading only its header."""
+    if not url.startswith("data:"):
+        return None
+    head, sep, data = url.partition(",")
+    if not sep or ";base64" not in head:
+        return None
+    chunk = data[:_HEADER_B64_CHARS]
+    chunk = chunk[: len(chunk) - len(chunk) % 4]
+    try:
+        raw = base64.b64decode(chunk, validate=False)
+        from PIL import Image
+
+        # Image.open reads the header only; it does not decode the pixels,
+        # so a truncated payload is enough.
+        with Image.open(io.BytesIO(raw)) as img:
+            w, h = img.size
+    except Exception:  # bad base64, unknown format, no PIL: size unknown
+        return None
+    if w <= 0 or h <= 0:
+        return None
+    return int(w), int(h)
+
+
+def estimate_image_tokens(part: dict) -> int:
+    """Tokens one `image_url` part costs a vision model, over- rather than under-estimated.
+
+    ceil(w/P) * ceil(h/P) + overhead, P = settings.image_token_patch_px. When
+    the size cannot be read (remote URL, broken data) assume the largest
+    picture the compiler sends: a square at image_max_edge.
+    """
+    image = part.get("image_url")
+    url = image.get("url", "") if isinstance(image, dict) else (image if isinstance(image, str) else "")
+    url = url or ""
+    if url.startswith("data:audio/"):
+        return _AUDIO_PART_TOKENS
+    px = _patch_px()
+    key = (len(url), hash(url), px)
+    cached = _image_token_cache.get(key)
+    if cached is not None:
+        return cached
+    size = _image_size(url)
+    if size is None:
+        try:
+            edge = int(_setting("image_max_edge", 2048) or 2048)
+        except (TypeError, ValueError):
+            edge = 2048
+        size = (edge, edge)
+    w, h = size
+    tokens = math.ceil(w / px) * math.ceil(h / px) + _IMAGE_OVERHEAD_TOKENS
+    if len(_image_token_cache) >= _IMAGE_CACHE_MAX:
+        _image_token_cache.clear()
+    _image_token_cache[key] = tokens
+    return tokens
+
+
+def model_factor(model: str | None) -> float:
+    """Per-model correction for the cl100k estimate (settings.token_estimate_factors).
+
+    The estimator is cl100k for every model; a model whose tokenizer packs
+    text less tightly can be given a factor > 1. Default 1.0; clamped so a
+    typo cannot starve or overflow the window.
+    """
+    factors = _setting("token_estimate_factors", None) or {}
+    if not isinstance(factors, dict) or not model:
+        return 1.0
+    raw = factors.get(model)
+    if raw is None and "/" in model:
+        raw = factors.get(model.rsplit("/", 1)[-1])
+    if raw is None:
+        return 1.0
+    try:
+        value = float(raw)
+    except (TypeError, ValueError):
+        return 1.0
+    if not math.isfinite(value) or value <= 0:
+        return 1.0
+    return min(max(value, _FACTOR_MIN), _FACTOR_MAX)
 
 
 # Module-level singleton
