@@ -2917,11 +2917,20 @@ def token_usage_by_model_since(since_iso: str, until_iso: str | None = None) -> 
         return [dict(r) for r in rows]
 
 
+# Rows the harness writes as user turns. They continue work the user
+# started, so the scan goes back past them to the user's own message.
+_SYNTHETIC_USER_PREFIXES = ("[Worker ", "[Watched workers have completed", "[goal continuation ", "[REFLECT")
+_SYNTHETIC_KINDS = frozenset({"worker", "refine", "skill_change_sweep", "rlm_probe"})
+
+
 def turn_user_rows(session_id: str, scan: int = 200) -> list[dict]:
     """The running turn's user rows, oldest first: the row that opened the
-    turn plus the corrections sent after it. Worker deliveries are not the
-    user's words and are skipped (metadata delivery_kind "worker", or the
-    "[Worker " prefix on older rows)."""
+    turn plus the corrections sent after it.
+
+    Harness-written rows (worker deliveries, worker resumes, goal
+    continuations, reflect retries) are not the user's words: they are
+    skipped and the scan goes on back to the message that started the work.
+    """
     with connect_sessions() as conn:
         rows = conn.execute(
             """SELECT id, content, metadata, created_at FROM messages
@@ -2935,12 +2944,14 @@ def turn_user_rows(session_id: str, scan: int = 200) -> list[dict]:
             meta = json.loads(row.get("metadata") or "{}") or {}
         except (TypeError, ValueError):
             meta = {}
-        kind = meta.get("delivery_kind") if isinstance(meta, dict) else None
+        if not isinstance(meta, dict):
+            meta = {}
+        kind = meta.get("delivery_kind")
         content = row.get("content") or ""
-        if kind == "worker" or content.startswith("[Worker "):
+        if kind in _SYNTHETIC_KINDS or content.startswith(_SYNTHETIC_USER_PREFIXES):
             continue
         out.append(row)
-        if kind != "correction" and not (isinstance(meta, dict) and meta.get("injected")):
+        if kind != "correction" and not meta.get("injected"):
             break
     return list(reversed(out))
 

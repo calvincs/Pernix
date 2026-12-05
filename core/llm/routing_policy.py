@@ -24,7 +24,34 @@ logger = logging.getLogger("pernix.llm.routing_policy")
 
 REASONS = ("capability", "stuck", "user_request")
 STUCK_TERMINATIONS = frozenset({"stuck_loop", "round_ceiling", "compaction_failed", "reasoning_cap"})
-_ASK_WORDS = re.compile(r"\b(paid|external|stronger|better model|bigger model|smarter model)\b", re.I)
+# Generic words count only as part of "<word> model": "I paid the invoice" or
+# "the external drive" is not a request for a paid model.
+_ASK_WORDS = re.compile(
+    r"\b(paid|external|stronger|bigger|larger|better|smarter|cloud|hosted|remote)\s+(models?|llms?)\b", re.I
+)
+# Id tokens too common to name one model.
+_GENERIC_TOKENS = frozenset(
+    {
+        "chat",
+        "instruct",
+        "preview",
+        "latest",
+        "mini",
+        "nano",
+        "flash",
+        "turbo",
+        "free",
+        "beta",
+        "base",
+        "large",
+        "small",
+        "medium",
+        "thinking",
+        "model",
+        "exacto",
+        "online",
+    }
+)
 
 POLICY = (
     "Policy: stay on the local model. Use a paid model only when the local model lacks a capability the "
@@ -119,14 +146,30 @@ def stuck_evidence(session_id: str) -> str:
     return "; ".join(found)
 
 
+def _name_tokens(model: str) -> set[str]:
+    """Words in a model id a user would say: the vendor and the alphabetic
+    name parts of 4+ letters ("anthropic", "claude", "sonnet")."""
+    parts = [p for p in re.split(r"[/\-_.:\s]+", model.lower()) if p]
+    tokens = {p for p in parts if p.isalpha() and len(p) >= 4 and p not in _GENERIC_TOKENS}
+    if "/" in model:
+        vendor = model.split("/", 1)[0].lower()
+        if len(vendor) >= 3:
+            tokens.add(vendor)
+    return tokens
+
+
 def _user_asked(model: str, session_id: str, user_text: str | None) -> bool:
     texts = [r.get("content") or "" for r in _turn_rows(session_id)] if session_id else []
     if user_text:
         texts.append(user_text)
     tail = model.rsplit("/", 1)[-1].lower()
+    tokens = _name_tokens(model)
     for text in texts:
         low = text.lower()
         if model.lower() in low or (len(tail) >= 3 and tail in low) or _ASK_WORDS.search(text):
+            return True
+        words = set(re.findall(r"[a-z]+", low))
+        if tokens & words:
             return True
     return False
 
