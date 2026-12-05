@@ -2023,6 +2023,9 @@ async def run_agent(
         # compiler is reading rows may or may not make it into this payload, and
         # an extra pass is recoverable where a dropped correction is not.
         _compiled_user_row_version = turn_state(session).user_row_version
+        # Same reasoning for a mid-turn correction: one that lands after this
+        # read is not in the payload, so it may interrupt the call below.
+        _compiled_steer_seq = getattr(session, "user_steer_seq", 0)
         payload = await asyncio.to_thread(
             compile_context,
             session_id=session_id,
@@ -2162,30 +2165,52 @@ async def run_agent(
         if _low_effort_call:
             reasoning_mod.set_session_effort("low")
         try:
-            outcome = await stream_with_failover(
-                client=client,
-                session_id=session_id,
-                emit=session.emit_event,
-                on_activity=session.touch,
-                messages=messages,
-                base_messages=payload.messages,
-                static_prefix_chars=payload.static_prefix_chars,
-                tools=stream_tools,
-                model=settings.fallback_model if _tried_fallback else model,
-                max_output_cap=payload.effective_max_output,
-                goal_id=session.active_goal_id,
-                sched_created_at=_sched_created_at,
-                sched_priority=_sched_priority,
-                tried_fallback=_tried_fallback,
-                requested_model=_routing_requested_model if _tried_fallback else effective_model,
-                failure_reason=_routing_failure_reason,
-                # Only worth surfacing while we can still act on it; once the
-                # budget is spent an overflow is just another fatal stream error.
-                surface_context_overflow=compaction.can_help_with_overflow,
+            outcome = await _stream_unless_corrected(
+                session,
+                since_seq=_compiled_steer_seq,
+                after_s=float(getattr(settings, "steer_interrupt_stream_after_s", 10) or 0),
+                call=lambda: stream_with_failover(
+                    client=client,
+                    session_id=session_id,
+                    emit=session.emit_event,
+                    on_activity=session.touch,
+                    messages=messages,
+                    base_messages=payload.messages,
+                    static_prefix_chars=payload.static_prefix_chars,
+                    tools=stream_tools,
+                    model=settings.fallback_model if _tried_fallback else model,
+                    max_output_cap=payload.effective_max_output,
+                    goal_id=session.active_goal_id,
+                    sched_created_at=_sched_created_at,
+                    sched_priority=_sched_priority,
+                    tried_fallback=_tried_fallback,
+                    requested_model=_routing_requested_model if _tried_fallback else effective_model,
+                    failure_reason=_routing_failure_reason,
+                    # Only worth surfacing while we can still act on it; once the
+                    # budget is spent an overflow is just another fatal stream error.
+                    surface_context_overflow=compaction.can_help_with_overflow,
+                ),
             )
         finally:
             if _low_effort_call:
                 reasoning_mod.set_session_effort(getattr(session, "reasoning_effort", None))
+        if outcome is None:
+            # The user sent a correction while the model was still writing an
+            # answer to the old ask. The whole reply is dropped, tool calls
+            # included (never a partial list), nothing is saved, and the round
+            # re-compiles with the correction in it. Not counted as a round.
+            logger.info(
+                "Session %s round %d: user correction arrived mid-generation — call cancelled, re-compiling",
+                session_id,
+                tool_round,
+            )
+            session.emit_event({"type": "stream.reset", "discard_partial": True, "reason": "user_correction"})
+            # One-shot round settings were spent on a call that did not
+            # finish; the re-run round still owes them.
+            stuck.force_text = stuck.force_text or _loop_break_round
+            _reasoning_low_next = _reasoning_low_next or _low_effort_call
+            session.touch()
+            continue
         _routing_requested_model = outcome.requested_model
         _routing_failure_reason = outcome.failure_reason
         _tried_fallback = outcome.tried_fallback
@@ -3504,6 +3529,58 @@ def _is_recovery_move(
 
 HARNESS_NOTE_PREFIX = "Harness note (not from the user): "
 
+# How often a running generation checks for a user correction.
+_STEER_POLL_S = 0.5
+
+
+async def _stream_unless_corrected(session, *, since_seq: int, after_s: float, call):
+    """Run one LLM call; give it up if the user corrects the turn.
+
+    `call()` makes the coroutine (stream_with_failover). It runs as its own
+    task, created here so it copies this task's context (reasoning effort,
+    incognito, workspace). Every _STEER_POLL_S the user's steer counter is
+    compared with `since_seq`, its value when the request was compiled; once
+    it differs and the call has run `after_s` seconds, the task is cancelled
+    and None is returned. Cancelling unwinds the provider generators, whose
+    `finally` blocks release the router slot and close the HTTP stream.
+    A usage row already being written finishes in its thread, whole.
+
+    after_s <= 0 turns this off: the call is awaited as before. A worker's
+    steer does not move the counter, so only a person can interrupt. If the
+    turn itself is cancelled while waiting, the call is cancelled too and
+    the cancellation propagates.
+    """
+    if after_s <= 0:
+        return await call()
+    task = asyncio.ensure_future(call())
+    started = time.monotonic()
+    try:
+        while True:
+            done, _ = await asyncio.wait({task}, timeout=_STEER_POLL_S)
+            if done:
+                return task.result()
+            if getattr(session, "user_steer_seq", 0) == since_seq:
+                continue
+            if time.monotonic() - started < after_s:
+                continue
+            if not task.cancel():
+                return task.result()  # finished in the same instant: keep it
+            await asyncio.wait({task})
+            if not task.cancelled():
+                # It ended before the cancel landed. All or nothing: the
+                # reply is still dropped for the correction. Read the
+                # exception so asyncio does not log it as unretrieved.
+                task.exception()
+            return None
+    except asyncio.CancelledError:
+        task.cancel()
+        try:
+            await asyncio.wait({task})
+        except asyncio.CancelledError:
+            pass
+        raise
+
+
 # Rows that open a turn on someone's behalf other than the user's. The
 # content prefixes cover rows written before the origin metadata existed.
 _NON_USER_DELIVERY_KINDS = frozenset({"worker", "scheduled"})
@@ -3588,6 +3665,7 @@ async def _handle_stuck_signals(
     spinning and burns LLM time each round (observed: 16 in a row before the
     agent self-corrected).
     """
+
     # These notices are advice about THIS round's behavior. Stamped with the
     # turn they belong to, the compiler drops them from every later turn's
     # history — a stale "You are repeating tool calls" read as standing policy
@@ -4114,7 +4192,7 @@ def _build_resource_status(
     renewals = max(0, int(renewals_remaining or 0))
     if renewals:
         limit_note = (
-            f"in this window, {renewals} automatic renewal(s) of " f"{settings.max_tool_rounds} rounds still authorized"
+            f"in this window, {renewals} automatic renewal(s) of {settings.max_tool_rounds} rounds still authorized"
         )
     else:
         limit_note = "the only binding limit"
