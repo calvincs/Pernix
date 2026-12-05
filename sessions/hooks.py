@@ -1068,6 +1068,28 @@ def _deferred_verdict_notification(session_id: str, result) -> None:
         logger.warning("Deferred verdict notification failed for %s: %s", session_id, e)
 
 
+def _dispute_distilled(session_id: str, snap: _DeferredGrade) -> None:
+    """Mark what distill already stored from this turn as disputed: the grade
+    says the agent got it wrong, and a refusal or a wrong rule saved at high
+    weight would otherwise outlive the verdict. Blocking; never raises."""
+    if snap.turn_user_msg_id is None or snap.turn_last_msg_id is None:
+        return
+    try:
+        from core.memory.distill import dispute_turn_entries
+        from core.extensions.orchestration.report import _epoch
+
+        after = None
+        with db.connect_sessions() as conn:
+            row = conn.execute(
+                "SELECT created_at FROM messages WHERE id = ?", (int(snap.turn_last_msg_id),)
+            ).fetchone()
+        if row and row[0]:
+            after = _epoch(row[0])
+        dispute_turn_entries(session_id, int(snap.turn_user_msg_id), int(snap.turn_last_msg_id), after_epoch=after)
+    except Exception as e:
+        logger.warning("Disputing distilled entries failed for %s: %s", session_id, e)
+
+
 async def _run_deferred_reflect(session_obj, snap: _DeferredGrade, next_user_message: str = "") -> None:
     """Grade the snapshotted turn, observe-only.
 
@@ -1144,6 +1166,8 @@ async def _run_deferred_reflect(session_obj, snap: _DeferredGrade, next_user_mes
             "graded_turn_id": snap.turn_id,
         }
         await asyncio.to_thread(db.add_message, session_id, "reflect", json.dumps(reflect_event))
+        if result.verdict in ("retry", "escalate") and result.failure_cause == "agent":
+            await asyncio.to_thread(_dispute_distilled, session_id, snap)
 
         session_obj.emit_event({"type": "reflect.deferred", **reflect_event})
         # The notification's whole ask is "reply in the session so the agent

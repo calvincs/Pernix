@@ -1069,6 +1069,54 @@ class MemoryStore:
             conn.close()
         return True
 
+    def set_entry_weight(self, file_name: str, epoch: int, weight: str, add_tags: tuple[str, ...] = ()) -> bool:
+        """Set one entry's @weight (and optionally add tags) in markdown and the
+        index. True on change. "normal" removes the line: it is the default."""
+        file_name = self._validate_name(file_name)
+        if weight not in ("high", "normal", "low"):
+            raise ValueError(f"Invalid weight: {weight}")
+        marker = f"<!-- @epoch: {epoch} -->"
+        changed = {"n": 0, "raw": ""}
+
+        def edit(sec: str) -> str:
+            sec = re.sub(r"\n?<!-- @weight:\s*\w+\s*-->", "", sec)
+            if weight != "normal":
+                sec = re.sub(r"(<!-- @type:[^\n]*-->)", rf"\1\n<!-- @weight: {weight} -->", sec, count=1)
+            extra = [t for t in add_tags if t]
+            if extra:
+                m = re.search(r"<!-- @tags:\s*(.*?)\s*-->", sec)
+                if m:
+                    have = [t.strip() for t in m.group(1).split(",") if t.strip()]
+                    tags = ",".join(have + [t for t in extra if t not in have])
+                    sec = sec[: m.start()] + f"<!-- @tags: {tags} -->" + sec[m.end() :]
+                else:
+                    sec = re.sub(r"(<!-- @type:[^\n]*-->)", rf"\1\n<!-- @tags: {','.join(extra)} -->", sec, count=1)
+            return sec
+
+        def transform(raw: str) -> str | None:
+            out = []
+            hits = 0
+            for sec in raw.split("\n---\n"):
+                if marker in sec and "<!-- @archived: true -->" not in sec:
+                    hits += 1
+                    new = edit(sec)
+                    if new != sec:
+                        changed["n"] += 1
+                        sec = new
+                out.append(sec)
+            if hits != 1 or changed["n"] != 1:
+                return None
+            changed["raw"] = "\n---\n".join(out)
+            return changed["raw"]
+
+        if not self.rewrite_file(file_name, transform):
+            return False
+        # The index carries weight and tags; rebuild this file's rows from
+        # the markdown just written (the source of truth).
+        current = self.read_file(file_name)
+        self._reindex_commit(file_name, current if current is not None else changed["raw"])
+        return True
+
     def delete_entry(self, file_name: str, epoch: int) -> str:
         """Remove an entry (identified by epoch) from its file and FTS5 index.
 
@@ -2203,6 +2251,7 @@ _INCOGNITO_READ_ONLY = (
     "write_file",
     "update_entry",
     "retype_entry",
+    "set_entry_weight",
     "delete_entry",
     "archive_file",
     "delete_file",
