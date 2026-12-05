@@ -145,6 +145,13 @@ class Settings:
     # Set it to the server's own limit (vLLM --limit-mm-per-prompt); one
     # picture over that limit is a 400 and a failover. 0 = no limit.
     image_max_per_prompt: int = 0
+    # Pixels per side of one image token, for the context-size estimate of a
+    # picture (Qwen-style vision encoders: 28). Estimate only; nothing is sent.
+    image_token_patch_px: int = 28
+    # Per-model multiplier on the history token estimate: model id -> factor
+    # (clamped to 0.8-1.5). For a model whose tokenizer counts more tokens
+    # than the estimator does. Empty = 1.0 for every model.
+    token_estimate_factors: dict = field(default_factory=dict)
     # Force supports_audio=True for models where auto-detection misses audio capability.
     # Audio-capable Ollama models (gemma4, nemotron3, …) accept WAV bytes via the
     # same `images[]` field; the server dispatches by RIFF/WAVE magic bytes.
@@ -596,6 +603,9 @@ class Settings:
     # default, and deliberately: the archive is what "not delete" means, so
     # a horizon on it is the user opting back in to losing transcripts.
     session_delete_archived_days: int = 0
+    # Token-usage rows (the cost ledger) older than this are pruned. Rows
+    # outlive their session on purpose, so deleting a chat keeps its spend.
+    token_usage_retention_days: int = 400
     # The agent's scratch folder, <workspace>/tmp (its TMPDIR), lives in the
     # bind-mounted data dir and survives rebuilds, so snooze deletes its
     # top-level entries once nothing in them has changed for this many days.
