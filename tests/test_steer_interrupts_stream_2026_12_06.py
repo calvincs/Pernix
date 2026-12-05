@@ -307,3 +307,27 @@ async def test_cancelling_the_ladder_releases_the_provider_slot(monkeypatch):
     assert result is None
     assert sem.available == 1, "slot count must return to zero in use"
     assert provider_closed == [True], "the provider stream must be closed"
+
+
+async def test_a_turn_cancel_reads_the_calls_exception():
+    """A call that raised while the turn was being cancelled must not be
+    logged as "Task exception was never retrieved"."""
+    gate = asyncio.Event()
+    inner = {}
+
+    async def _call():
+        inner["task"] = asyncio.current_task()
+        try:
+            await gate.wait()
+        except asyncio.CancelledError:
+            raise RuntimeError("provider blew up while closing") from None
+
+    session = AgentSession(session_id="x")
+    outer = asyncio.create_task(_stream_unless_corrected(session, since_seq=0, after_s=5, call=_call))
+    await asyncio.sleep(0.05)
+    outer.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await outer
+    task = inner["task"]
+    assert task.done() and not task.cancelled()
+    assert task._log_traceback is False, "the exception must have been retrieved"

@@ -3604,6 +3604,8 @@ async def _stream_unless_corrected(session, *, since_seq: int, after_s: float, c
             await asyncio.wait({task})
         except asyncio.CancelledError:
             pass
+        if task.done() and not task.cancelled():
+            task.exception()  # retrieved, so asyncio does not log it
         raise
 
 
