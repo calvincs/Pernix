@@ -2336,15 +2336,20 @@ async def run_agent(
                         metadata=json.dumps(_note_meta),
                     )
                     _reasoning_low_next = True
+                    # A cap on a tools-off round retries with tools still off.
+                    if _loop_break_round:
+                        stuck.force_text = True
                     session.touch()
                     tool_round += 1
                     _rounds_spent += 1
                     continue
-                # The retry ended the same way. Leave a row so a parent or the
-                # worker stamp has text to read, and end the turn with its own
+                # Two in a row: the retry ended the same way. Leave a row so a
+                # parent or the worker stamp has text to read, and end the turn with its own
                 # reason instead of a silent "complete".
                 _n = max(_reasoning_cap_tokens)
-                _cap_text = f"(no answer: the output budget was used up by reasoning twice, {_n} tokens each)"
+                _cap_text = (
+                    f"(no answer: the output budget was used up by reasoning on two calls in a row, {_n} tokens each)"
+                )
                 await _save_turn_msg("assistant", _cap_text)
                 session.emit_event(
                     {
@@ -2355,6 +2360,10 @@ async def run_agent(
                 )
                 session.termination_reason = "reasoning_cap"
                 return
+        elif collected_content or collected_tool_calls:
+            # The limit is two caps in a row, not two per turn: a reply with
+            # something in it resets the count for a later cap.
+            _reasoning_cap_tokens.clear()
 
         # --- Length-truncation continuation ---
         if (

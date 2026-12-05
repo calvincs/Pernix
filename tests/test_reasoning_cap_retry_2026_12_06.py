@@ -105,7 +105,7 @@ async def test_a_second_cap_ends_the_turn_with_a_readable_row(monkeypatch):
     assert len(fake.calls) == 2
     assert session.termination_reason == "reasoning_cap"
     last = [m for m in db.get_messages(sid) if m["role"] == "assistant"][-1]
-    assert last["content"].startswith("(no answer: the output budget was used up by reasoning twice")
+    assert last["content"].startswith("(no answer: the output budget was used up by reasoning on two calls in a row")
     assert "4096 tokens each" in last["content"]
     assert reasoning_mod.effort_for("") == "high", "effort must be restored after the low call"
 
@@ -163,3 +163,40 @@ async def test_effort_is_restored_when_the_low_call_raises(monkeypatch):
 
     assert calls["n"] == 2
     assert reasoning_mod.effort_for("") == "high"
+
+
+async def test_the_limit_is_two_caps_in_a_row_not_two_per_turn(monkeypatch):
+    from db import models as db
+
+    fake = _install(monkeypatch, [_cap(), _length_with_text(), _cap(), _answer()])
+    sid, _root, session = _session(db)
+
+    await run_agent(sid, "Work it out.", session, pre_saved=True)
+
+    assert len(fake.calls) == 4
+    assert fake.efforts == ["high", "low", "high", "low"]
+    assert session.termination_reason == "complete"
+    notes = [m for m in db.get_messages(sid) if NOTE in (m.get("content") or "")]
+    assert len(notes) == 2
+
+
+async def test_a_cap_on_a_tools_off_round_retries_with_tools_off(monkeypatch, tool_registry):
+    import core.agent as agent_mod
+    from db import models as db
+
+    fake = _install(monkeypatch, [_cap(), _answer()])
+    monkeypatch.setattr("core.agent.get_registry", lambda: tool_registry)
+
+    class _LoopBroken(agent_mod.StuckDetector):
+        def __init__(self, *a, **k):
+            super().__init__(*a, **k)
+            self.force_text = True  # the first round is a loop-break round
+
+    monkeypatch.setattr("core.agent.StuckDetector", _LoopBroken)
+    sid, _root, session = _session(db)
+
+    await run_agent(sid, "Work it out.", session, pre_saved=True)
+
+    assert len(fake.calls) == 2
+    assert fake.calls[0]["tools"] is None
+    assert fake.calls[1]["tools"] is None, "the retry must keep tools off"
