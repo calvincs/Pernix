@@ -273,3 +273,38 @@ async def test_manual_path_is_unchanged(mock_llm_client, small_keep):
     assert "kept_root_id" not in meta["coverage"]
     assert meta["compacted_up_to"] < live
     assert "kept verbatim" not in _summarizer_input(mock_llm_client)
+
+
+@pytest.mark.asyncio
+async def test_manual_compact_after_a_kept_root_still_folds(mock_llm_client, small_keep):
+    """A manual /compact (no turn id) on an idle session must not read the
+    refolded old root as the live turn and clamp everything away."""
+    from db import models as db
+
+    sid = db.create_session(title="manual after kept")
+    root, _ = await _long_turn(db, mock_llm_client, sid)
+    first = _markers(db, sid)[-1]
+    for r in range(8):
+        db.add_message(sid, "assistant", f"more {r} " * 300, metadata=json.dumps({"parent_user_msg_id": root}))
+
+    mock_llm_client.calls.clear()
+    outcome = CompactionOutcome()
+    assert await compact_with_llm(sid, [], history_budget=4_000, outcome=outcome) is True
+    latest = _markers(db, sid)[-1]
+    assert latest["compacted_up_to"] > first["compacted_up_to"]
+    assert "kept_root_id" not in latest["coverage"]
+    sent = _summarizer_input(mock_llm_client)
+    assert f"[user #{root}] DOC-HEAD" in sent and "more 0" in sent
+
+
+@pytest.mark.asyncio
+async def test_small_kept_root_is_not_refolded_alone(mock_llm_client, small_keep, monkeypatch):
+    from db import models as db
+
+    monkeypatch.setattr("core.context.compaction._REFOLD_ALONE_MIN_TOKENS", 10**9)
+    sid = db.create_session(title="small refold")
+    await _long_turn(db, mock_llm_client, sid)
+    turn2 = db.add_message(sid, "user", "short")
+    outcome = CompactionOutcome()
+    assert await compact_with_llm(sid, [], history_budget=4_000, turn_user_msg_id=turn2, outcome=outcome) is False
+    assert outcome.reason == NOTHING_TO_SUMMARIZE

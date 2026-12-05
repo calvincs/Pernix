@@ -392,6 +392,8 @@ class CompactionOutcome:
 # message: it is counted as covered (so the boundary may pass it) but its
 # body is not given to the summarizer. The compiler keeps the row itself.
 _KEPT_VERBATIM = "_kept_verbatim"
+# A kept root is folded even as the only foldable row only above this size.
+_REFOLD_ALONE_MIN_TOKENS = 1_000
 
 
 @dataclass
@@ -738,7 +740,13 @@ async def compact_with_llm(
         total += tokens
 
     # Hard floor: whatever the token arithmetic says, the live turn stays.
-    clamped = _clamp_boundary_to_live_turn(convo, boundary_idx, turn_user_msg_id)
+    if refold_id is not None and turn_user_msg_id is None and boundary_idx >= 1:
+        # The refolded row sits at convo[0] and is an old turn's root, not the
+        # live one; the positional guess must not see it, or a manual compact
+        # clamps to 0 and never folds anything again.
+        clamped = 1 + _clamp_boundary_to_live_turn(convo[1:], boundary_idx - 1, None)
+    else:
+        clamped = _clamp_boundary_to_live_turn(convo, boundary_idx, turn_user_msg_id)
     if clamped != boundary_idx:
         logger.info(
             "Compaction boundary moved from %d to %d to keep the live turn intact (session %s)",
@@ -768,9 +776,12 @@ async def compact_with_llm(
             to_summarize[root_pos] = {**to_summarize[root_pos], _KEPT_VERBATIM: True}
         outcome.in_turn = root_pos is not None
     foldable = [m for m in to_summarize if not m.get(_KEPT_VERBATIM)]
-    # An earlier turn's kept root may be folded on its own: it can be most of
-    # the window, and leaving it for "enough rows" kept it there for turns.
-    refolding = refold_id is not None and any(m.get("id") == refold_id for m in foldable)
+    # An earlier turn's kept root may be folded on its own when it is large:
+    # it can be most of the window, and leaving it for "enough rows" kept it
+    # there for turns. A small one is not worth a summarizer call by itself.
+    refolding = refold_id is not None and any(
+        m.get("id") == refold_id and estimator.count_message(m) > _REFOLD_ALONE_MIN_TOKENS for m in foldable
+    )
     if len(foldable) < 4 and not refolding:
         # Not a failure: there is nothing older than the live turn that this
         # compactor is permitted to fold. Callers must not read this as the

@@ -157,6 +157,8 @@ _HEADER_B64_CHARS = 64 * 1024  # enough base64 for any PNG/JPEG/WebP/GIF header
 _IMAGE_CACHE_MAX = 256
 _image_token_cache: dict[tuple[int, int, int], int] = {}
 
+_UNFITTED_EDGE_CAP = 2048
+
 _FACTOR_MIN = 0.8
 _FACTOR_MAX = 1.5
 
@@ -219,14 +221,19 @@ def estimate_image_tokens(part: dict) -> int:
     cached = _image_token_cache.get(key)
     if cached is not None:
         return cached
+    try:
+        max_edge = int(_setting("image_max_edge", 2048) or 0)
+    except (TypeError, ValueError):
+        max_edge = 0
     size = _image_size(url)
     if size is None:
-        try:
-            edge = int(_setting("image_max_edge", 2048) or 2048)
-        except (TypeError, ValueError):
-            edge = 2048
+        edge = max_edge or _UNFITTED_EDGE_CAP
         size = (edge, edge)
     w, h = size
+    if not max_edge:
+        # Fitting is off: the server scales a huge picture down itself, so
+        # count no more than a 2048 px square rather than the raw pixels.
+        w, h = min(w, _UNFITTED_EDGE_CAP), min(h, _UNFITTED_EDGE_CAP)
     tokens = math.ceil(w / px) * math.ceil(h / px) + _IMAGE_OVERHEAD_TOKENS
     if len(_image_token_cache) >= _IMAGE_CACHE_MAX:
         _image_token_cache.clear()

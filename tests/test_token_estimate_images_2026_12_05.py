@@ -104,3 +104,10 @@ def test_factor_shrinks_history_budget_for_that_model_only(monkeypatch):
     monkeypatch.setattr("config.settings.token_estimate_factors", {"m-a": 1.2}, raising=False)
     assert budget("m-a") == int(base_a / 1.2)
     assert budget("m-b") == base_b
+
+
+def test_fitting_off_caps_the_estimate_at_2048(monkeypatch):
+    monkeypatch.setattr("config.settings.image_max_edge", 0)
+    huge = estimate_image_tokens(_part(_data_url((3000, 1000), "PNG")))
+    assert huge == 74 * 36 + 32  # width capped at 2048, height as read
+    assert estimate_image_tokens(_part("https://example.invalid/x.png")) == 74 * 74 + 32
