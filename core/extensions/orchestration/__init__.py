@@ -397,12 +397,14 @@ def _worker_model_is_paid(model: str) -> bool:
     if not model:
         return False
     try:
-        from core.llm.pricing import is_paid as _is_paid
+        from core.llm.pricing import paid_status as _paid_status
     except ImportError:
-        _is_paid = None
+        _paid_status = None
     try:
-        if _is_paid is not None:
-            return bool(_is_paid(model))
+        if _paid_status is not None:
+            # A model the catalog cannot resolve is "could not validate",
+            # never "paid": spawn already proceeds on that path.
+            return bool(_paid_status(model))
         from core.llm.client import get_llm_client
 
         client = get_llm_client()

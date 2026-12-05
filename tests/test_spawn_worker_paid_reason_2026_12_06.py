@@ -16,6 +16,7 @@ import types
 import pytest
 
 import core.extensions.orchestration as orch
+import core.llm
 from config import settings
 from db import models as db
 from sessions import state_v2 as sv2
@@ -54,6 +55,9 @@ def policy(monkeypatch):
     fake = types.ModuleType("core.llm.routing_policy")
     fake.check_worker_model = check_worker_model
     monkeypatch.setitem(sys.modules, "core.llm.routing_policy", fake)
+    # `from core.llm import routing_policy` reads the package attribute once
+    # the real module is loaded, so swap that too.
+    monkeypatch.setattr(core.llm, "routing_policy", fake, raising=False)
     monkeypatch.setattr(orch, "_worker_model_is_paid", lambda model: model == PAID)
     return calls
 
@@ -108,6 +112,7 @@ async def test_setting_off_skips_the_check(mgr, policy, monkeypatch):
 
 async def test_missing_policy_module_skips_the_check(mgr, monkeypatch):
     monkeypatch.setitem(sys.modules, "core.llm.routing_policy", None)  # import raises ImportError
+    monkeypatch.delattr(core.llm, "routing_policy", raising=False)
     monkeypatch.setattr(orch, "_worker_model_is_paid", lambda model: True)
     pid = _parent(mgr)
     out = await _spawn(pid, model=PAID)
@@ -133,3 +138,12 @@ def test_the_schema_offers_model_reason():
     orch.register(_Reg())
     props = seen["spawn_worker"]["parameters"]["properties"]
     assert props["model_reason"]["enum"] == ["", "capability", "stuck", "user_request"]
+
+
+def test_paid_status_is_none_for_a_model_nothing_knows(monkeypatch):
+    from core.llm import pricing
+
+    monkeypatch.setattr(pricing, "_known_info", lambda m: None)
+    monkeypatch.setattr(pricing, "_tags_entry", lambda m: {})
+    assert pricing.paid_status("qwen3:test") is None
+    assert orch._worker_model_is_paid("qwen3:test") is False

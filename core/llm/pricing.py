@@ -278,6 +278,20 @@ def is_paid(model: str, provider: str = "") -> bool:
     return not _provider_is_self_hosted(provider, model)
 
 
+def paid_status(model: str) -> bool | None:
+    """is_paid() for a model the catalog or `model_tags` knows; None when
+    neither knows it, so a caller can tell "unknown" from "self-hosted"."""
+    if not model:
+        return None
+    tag = _tags_entry(model)
+    if "paid" in tag:
+        return bool(tag["paid"])
+    info = _known_info(model)
+    if info is None:
+        return None
+    return is_paid(model, getattr(info, "provider", ""))
+
+
 def price_for(model: str) -> dict | None:
     """Per-1M prices for a model, or None when the price is unknown."""
     if not model:
