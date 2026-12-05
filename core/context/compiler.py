@@ -8,9 +8,12 @@ from __future__ import annotations
 
 import base64
 import bisect
+import hashlib
 import json
 import logging
 import re
+import threading
+from collections import OrderedDict
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
@@ -1274,6 +1277,64 @@ def _stepwise_view_prune(history: list[dict], history_chars: int, pressure_chars
     return result
 
 
+# --- Prefix diagnostics ----------------------------------------------------
+# A self-hosted server with a prefix cache reuses it only up to the first byte
+# where the prompt differs from the previous call. When a call misses the
+# cache, the log should say where the prompt changed. One short hash per
+# message, kept per session for the previous live compile, bounded LRU.
+PREFIX_TRACK_SESSIONS = 64
+_prefix_state: OrderedDict[str, tuple[str, tuple[str, ...]]] = OrderedDict()
+_prefix_lock = threading.Lock()
+
+
+def _short_hash(obj) -> str:
+    text = obj if isinstance(obj, str) else json.dumps(obj, sort_keys=True, default=str)
+    return hashlib.blake2b(text.encode("utf-8", "surrogatepass"), digest_size=8).hexdigest()
+
+
+def _prefix_diff(session_id: str, messages: list[dict], tools: list[dict] | None) -> dict | None:
+    """Compare this payload with the session's previous one; log a prefix break.
+
+    Each message is serialized and hashed once. Returns None when there is
+    no previous payload for the session, else the diff fields. The last two
+    rows of the previous payload are expected to change (the volatile tail
+    and the slot the new rows land in), so only a change before them counts.
+    """
+    tools_h = _short_hash(tools) if tools else ""
+    msg_h = tuple(_short_hash(m) for m in messages)
+    with _prefix_lock:
+        prev = _prefix_state.pop(session_id, None)
+        _prefix_state[session_id] = (tools_h, msg_h)
+        while len(_prefix_state) > PREFIX_TRACK_SESSIONS:
+            _prefix_state.popitem(last=False)
+    if prev is None:
+        return None
+    prev_tools, prev_msgs = prev
+    sys_changed = prev_msgs[:1] != msg_h[:1]  # messages[0] is the system prompt
+    tools_changed = prev_tools != tools_h
+    first = -1
+    for i in range(1, max(1, len(prev_msgs) - 2)):
+        if i >= len(msg_h) or prev_msgs[i] != msg_h[i]:
+            first = i
+            break
+    diff = {
+        "sys_changed": sys_changed,
+        "tools_changed": tools_changed,
+        "first_changed_msg": first,
+        "n": len(msg_h),
+    }
+    if sys_changed or tools_changed or first >= 0:
+        logger.info(
+            "context.prefix_diff session=%s sys_changed=%s tools_changed=%s first_changed_msg=%d of %d",
+            session_id,
+            sys_changed,
+            tools_changed,
+            first,
+            len(msg_h),
+        )
+    return diff
+
+
 @dataclass
 class ContextPayload:
     """Fully assembled context ready for an LLM call."""
@@ -1310,6 +1371,14 @@ class ContextMetadata:
     tool_schema_tokens: int
     messages_included: int
     messages_trimmed: int
+    # Prefix diagnostics against this session's previous live compile (see
+    # _prefix_diff). prefix_compared is False when there was nothing to
+    # compare with; first_changed_msg is -1 when the prefix held.
+    prefix_compared: bool = False
+    prefix_sys_changed: bool = False
+    prefix_tools_changed: bool = False
+    prefix_first_changed_msg: int = -1
+    prefix_msg_count: int = 0
 
 
 def compile_context(
@@ -1809,6 +1878,29 @@ def compile_context(
     )
     messages = _strip_private_fields(messages)
 
+    metadata = ContextMetadata(
+        system_tokens=system_tokens,
+        history_tokens=history_tokens,
+        tool_schema_tokens=tool_tokens,
+        messages_included=len(messages) - 1,
+        messages_trimmed=messages_trimmed,
+    )
+    # Only live-turn compiles are tracked: the status bar and the payload
+    # viewer compile without a turn and with other inputs, and comparing
+    # against them would report breaks the model never saw.
+    if turn_user_msg_id is not None:
+        try:
+            diff = _prefix_diff(session_id, messages, tool_schemas)
+        except Exception:  # diagnostics must never fail a compile
+            logger.debug("prefix diff failed for %s", session_id, exc_info=True)
+            diff = None
+        if diff is not None:
+            metadata.prefix_compared = True
+            metadata.prefix_sys_changed = diff["sys_changed"]
+            metadata.prefix_tools_changed = diff["tools_changed"]
+            metadata.prefix_first_changed_msg = diff["first_changed_msg"]
+            metadata.prefix_msg_count = diff["n"]
+
     return ContextPayload(
         messages=messages,
         tools=tool_schemas,
@@ -1816,13 +1908,7 @@ def compile_context(
         history_budget=history_budget,
         needs_compaction=needs_compaction,
         has_compaction_summary=has_compaction,
-        metadata=ContextMetadata(
-            system_tokens=system_tokens,
-            history_tokens=history_tokens,
-            tool_schema_tokens=tool_tokens,
-            messages_included=len(messages) - 1,
-            messages_trimmed=messages_trimmed,
-        ),
+        metadata=metadata,
         static_prefix_chars=static_prefix_chars,
         effective_max_output=effective_max_output,
         delivered_message_ids=delivered_message_ids,
