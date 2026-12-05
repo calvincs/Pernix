@@ -431,7 +431,10 @@ async def _goto(sess: _PageSession, url: str, allow_loopback: bool, opened: bool
         if "timeout" not in err.lower():
             if opened:
                 await _close_one(sess.id)
-            return {"text": f"Error navigating to {url}: {err[:300]}"}
+            from core.extensions.web import _own_tunnel_error
+
+            own = _own_tunnel_error(url)
+            return {"text": own or f"Error navigating to {url}: {err[:300]}"}
         note = (note + "; " if note else "") + f"page did not finish loading within {settings.browser_timeout}s"
     try:
         await sess.page.wait_for_load_state("networkidle", timeout=min(timeout_ms, 5000))

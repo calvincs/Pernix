@@ -892,10 +892,31 @@ def _own_server_refusal(url: str) -> str:
 
     parts = urlsplit(url)
     port = getattr(settings, "port", None)
+    # Under https the browser's tunnel to this address is refused (the proxy
+    # cannot see the path inside it), so no workspace URL is offered as an
+    # example the agent could not open.
+    example = "" if getattr(settings, "network_enabled", False) else f" (for example localhost:{port}/workspace/<file>)"
     return (
         f"Blocked: {parts.hostname}:{port}{parts.path or '/'} is the harness's own server. "
-        f"Only /workspace/ paths on its own address are reachable "
-        f"(for example localhost:{port}/workspace/<file>); its API and other pages are not."
+        f"Only /workspace/ paths on its own address are reachable{example}; its API and other pages are not."
+    )
+
+
+def _own_tunnel_error(url: str) -> str | None:
+    """The browser's error for an https URL on the harness's own address.
+
+    The egress proxy refuses a CONNECT tunnel to the own port, and Chromium
+    reports that as a bare tunnel failure that reads like a network fault.
+    Returns None for any other URL.
+    """
+    try:
+        if urlparse(url).scheme != "https" or not _own_server_target(url):
+            return None
+    except ValueError:
+        return None
+    return (
+        f"Error: {_own_server_refusal(url)} The browser cannot open this server's own https address; "
+        "use file_read or view_image for workspace files."
     )
 
 
@@ -1068,6 +1089,9 @@ async def _browse_and_extract_async(url: str, allow_loopback: bool, ctx: dict | 
         err = str(e)
         if "timeout" in err.lower():
             return f"Error: Page load timed out after {settings.browser_timeout}s for {url}"
+        own = _own_tunnel_error(url)
+        if own:
+            return own
         return f"Error navigating to {url}: {err}"
     finally:
         if page:
