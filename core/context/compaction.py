@@ -621,6 +621,40 @@ def kept_root_id_of(meta: dict) -> int | None:
         return None
 
 
+async def _record_usage(session_id: str, model: str, response) -> None:
+    """Book one summarizer call to token_usage (source 'compaction').
+
+    Only the stream ladder wrote usage rows, so the summarizer's tokens, and
+    a paid backup's cost when the local model failed, were invisible. A
+    failed write never fails the compaction.
+    """
+    try:
+        from core.llm.stream_ladder import estimate_cost
+
+        usage = getattr(response, "usage", None)
+        prompt = int(getattr(usage, "prompt_tokens", 0) or 0)
+        completion = int(getattr(usage, "completion_tokens", 0) or 0)
+        total = int(getattr(usage, "total_tokens", 0) or 0) or prompt + completion
+        served = getattr(response, "model", "") or model
+        await asyncio.to_thread(
+            db.add_token_usage,
+            session_id=session_id,
+            model=served,
+            prompt_tokens=prompt,
+            completion_tokens=completion,
+            total_tokens=total,
+            cache_read_tokens=int(getattr(usage, "cache_read_tokens", 0) or 0),
+            cache_write_tokens=int(getattr(usage, "cache_write_tokens", 0) or 0),
+            cost_estimate=estimate_cost(served, prompt, completion),
+            source="compaction",
+            provider=getattr(response, "provider", "") or "",
+            requested_model=model,
+            routing_reason="automatic_failover" if served != model else "selected",
+        )
+    except Exception as e:
+        logger.warning("Compaction usage row not written for %s: %s", session_id, e)
+
+
 async def compact_with_llm(
     session_id: str,
     messages: list[dict],
@@ -798,6 +832,7 @@ async def compact_with_llm(
         except Exception as e:
             logger.error("Compaction LLM call failed on chunk %d/%d: %s", index + 1, len(chunks), e)
             break
+        await _record_usage(session_id, model, response)
 
         # Quality gates, measured against the input this call was actually
         # given. The old gate divided by the whole slice — including the ~70%
