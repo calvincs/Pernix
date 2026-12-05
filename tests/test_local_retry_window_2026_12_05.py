@@ -47,7 +47,12 @@ class _Clock:
 
 def _install_clock(monkeypatch, module, clock: _Clock, sleep=None):
     fake_time = types.SimpleNamespace(monotonic=clock.monotonic)
-    fake_asyncio = types.SimpleNamespace(sleep=sleep or clock.sleep, to_thread=asyncio.to_thread)
+    fake_asyncio = types.SimpleNamespace(
+        sleep=sleep or clock.sleep,
+        to_thread=asyncio.to_thread,
+        CancelledError=asyncio.CancelledError,
+        get_running_loop=asyncio.get_running_loop,
+    )
     monkeypatch.setattr(module, "time", fake_time)
     monkeypatch.setattr(module, "asyncio", fake_asyncio)
 
