@@ -2499,7 +2499,12 @@ async def run_agent(
             # before unwinding so the transcript never carries a tool_use
             # with no result (the compiler also repairs the view, but the
             # persisted row is what every later compile starts from).
-            await _stub_unanswered_calls(parsed_calls, save_turn_msg=_save_turn_msg, exc=exc)
+            await _stub_unanswered_calls(
+                parsed_calls,
+                save_turn_msg=_save_turn_msg,
+                exc=exc,
+                user_cancel=_is_user_cancel(session),
+            )
             raise
         await _record_round_results(
             parsed_calls,
@@ -3111,11 +3116,39 @@ def record_tool_outcome(turn, result) -> None:
         a_entry["failures"] += 1
 
 
-async def _stub_unanswered_calls(parsed_calls: list[dict], *, save_turn_msg, exc: BaseException) -> None:
-    """Persist an error tool row for every call in a round that died before
+USER_CANCEL_STUB = (
+    "[cancelled by the user before it returned. The command was stopped. Do not run it again unless the user asks.]"
+)
+
+
+def _is_user_cancel(session) -> bool:
+    """A cancel the user asked for, as opposed to a shutdown drain."""
+    if not getattr(session, "cancel_requested", False):
+        return False
+    try:
+        from sessions.manager import get_manager
+
+        return not getattr(get_manager(), "shutting_down", False)
+    except Exception:
+        return True
+
+
+async def _stub_unanswered_calls(
+    parsed_calls: list[dict], *, save_turn_msg, exc: BaseException, user_cancel: bool = False
+) -> None:
+    """Persist a tool row for every call in a round that died before
     `_record_round_results` ran, so the already-saved assistant `tool_calls`
-    row is never left unanswered."""
-    if isinstance(exc, asyncio.CancelledError):
+    row is never left unanswered.
+
+    A user cancel gets its own wording and is not an error: the model only
+    sees this row (cancel notices are filtered from its context), and an
+    "Error: ... cancelled" row read like a flaky tool, so it re-ran the very
+    command the user had stopped."""
+    meta = {"was_error": True, "aborted": True}
+    if user_cancel and isinstance(exc, asyncio.CancelledError):
+        why = USER_CANCEL_STUB
+        meta = {"was_error": False, "aborted": True, "cancelled_by_user": True}
+    elif isinstance(exc, asyncio.CancelledError):
         why = "Error: tool call cancelled before it returned."
     elif isinstance(exc, (asyncio.TimeoutError, TimeoutError)):
         why = "Error: tool round timed out before this call returned."
@@ -3131,7 +3164,7 @@ async def _stub_unanswered_calls(parsed_calls: list[dict], *, save_turn_msg, exc
                 why,
                 tool_call_id=tcid,
                 latency_ms=0,
-                metadata=json.dumps({"was_error": True, "aborted": True}),
+                metadata=json.dumps(meta),
             )
         except Exception as e:  # never mask the original unwind
             logger.warning("Could not stub aborted tool call %s: %s", tcid, e)
