@@ -1361,7 +1361,7 @@ class SessionManager:
 
         if sv2._current_state(session) is not sv2.SessionStateV2.FINALIZING:
             return
-        if session.termination_reason not in ("complete", "round_ceiling", "budget_exhausted"):
+        if session.termination_reason not in ("complete", "round_ceiling", "budget_exhausted", "reasoning_cap"):
             return
         if session.pending_messages:
             return
