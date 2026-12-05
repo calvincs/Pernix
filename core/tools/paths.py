@@ -175,8 +175,9 @@ def root_mismatch_hint(path: str) -> str:
     glob/grep/file_read/file_write resolve relative paths under the workspace
     root, so `data/memories` silently becomes <workspace>/data/memories and fails
     with an error that reads as "wrong path" when the real fault is "wrong
-    root". Returns "" unless the path is one of those cases — an ordinary
-    workspace typo must keep its clean error.
+    root". Otherwise, when a file of the same name exists elsewhere in the
+    session's roots, names it (moved_file_hint). Returns "" for anything else
+    — an ordinary workspace typo must keep its clean error.
     """
     if not path:
         return ""
@@ -200,7 +201,7 @@ def root_mismatch_hint(path: str) -> str:
             return ""
         # An absolute path inside the workspace is not a root mistake.
         if not target.is_relative_to(data) or target.is_relative_to(ws):
-            return ""
+            return moved_file_hint(raw)
     else:
         # The tools resolve relative paths under the contract roots; if that
         # resolution would have worked, the root was never the problem.
@@ -216,7 +217,7 @@ def root_mismatch_hint(path: str) -> str:
         elif first in HARNESS_DATA_DIRS and (data / first).exists():
             pass
         else:
-            return ""
+            return moved_file_hint(raw)
 
     return (
         f" — resolved against workspace root ({ws}). Harness data (memory files, canary "
@@ -224,6 +225,73 @@ def root_mismatch_hint(path: str) -> str:
         f"absolute path (e.g. ls {data}/memories/) or purpose-built tools "
         f"(recall, search_sessions)."
     )
+
+
+_MOVED_WALK_CAP = 20000  # files visited looking for a missing file by name
+_MOVED_WALK_S = 0.5
+_MOVED_MAX_HITS = 3
+
+
+def moved_file_hint(path: str) -> str:
+    """Suffix naming where a missing file's basename exists now, or "".
+
+    The workspace maintenance job moves files into folders, and a later
+    file_read by the old path failed with a bare "File not found". Searches
+    only the session's own roots (an incognito session: its folder alone),
+    skipping dot-directories and build/dependency trees, within a file and a
+    time budget. Up to three hits, newest first."""
+    import os
+    import time
+
+    name = Path(path).name
+    if not name or name in (".", ".."):
+        return ""
+    try:
+        inc = _incognito_root()
+        if inc:
+            from core import incognito
+
+            roots = [incognito.workspace_dir(inc).resolve()]
+        else:
+            roots = list(relative_path_roots())
+    except Exception:
+        return ""
+    from core.worker_checks import prune_dirs
+
+    try:
+        requested = Path(path).resolve() if Path(path).is_absolute() else None
+    except OSError:
+        requested = None
+    walked: list[Path] = []
+    hits: list[tuple[float, str]] = []
+    seen = 0
+    deadline = time.monotonic() + _MOVED_WALK_S
+    for root in roots:
+        if any(root.is_relative_to(w) for w in walked) or not root.is_dir():
+            continue
+        walked.append(root)
+        try:
+            for dirpath, dirs, files in os.walk(root):
+                prune_dirs(dirs)
+                if name in files:
+                    hit = Path(dirpath) / name
+                    if hit != requested:
+                        try:
+                            hits.append((hit.stat().st_mtime, str(hit.relative_to(root))))
+                        except (OSError, ValueError):
+                            pass
+                seen += len(files)
+                if seen > _MOVED_WALK_CAP or time.monotonic() > deadline:
+                    break
+        except OSError:
+            continue
+        if seen > _MOVED_WALK_CAP or time.monotonic() > deadline:
+            break
+    if not hits:
+        return ""
+    hits.sort(key=lambda h: h[0], reverse=True)
+    named = ", ".join(rel for _, rel in hits[:_MOVED_MAX_HITS])
+    return f" A file with this name exists at: {named} (it may have been moved)."
 
 
 def _incognito_root() -> str | None:
