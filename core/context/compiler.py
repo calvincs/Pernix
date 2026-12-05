@@ -7,6 +7,7 @@ and provider normalization.
 from __future__ import annotations
 
 import base64
+import bisect
 import json
 import logging
 import re
@@ -1443,6 +1444,12 @@ def compile_context(
     # every LATER turn's history — a stale "You are repeating tool calls" read
     # as standing policy and steered turns it had nothing to do with (session
     # 3dc5a307d751). The rows remain in the DB for the transcript UI.
+    #
+    # A row stamped `ephemeral_rounds: N` is also dropped once N assistant
+    # rows follow it (N = 1: seen by exactly the next model call). A nudge
+    # that stayed for the rest of the turn kept being read as a fresh one.
+    _assistant_ids = sorted(m["id"] for m in raw_messages if m.get("role") == "assistant" and m.get("id") is not None)
+
     def _is_stale_ephemeral(m: dict) -> bool:
         if m.get("role") != "system":
             return False
@@ -1451,11 +1458,18 @@ def compile_context(
             return False
         try:
             meta = json.loads(meta_raw) if isinstance(meta_raw, str) else meta_raw
-            owner = meta.get("ephemeral_turn") if isinstance(meta, dict) else None
+            if not isinstance(meta, dict):
+                return False
+            rounds = meta.get("ephemeral_rounds")
+            if rounds is not None and int(rounds) > 0:
+                after = len(_assistant_ids) - bisect.bisect_right(_assistant_ids, int(m["id"]))
+                if after >= int(rounds):
+                    return True
+            owner = meta.get("ephemeral_turn")
             if owner is None:
                 return False
             return turn_user_msg_id is None or int(owner) != int(turn_user_msg_id)
-        except (json.JSONDecodeError, TypeError, ValueError):
+        except (json.JSONDecodeError, TypeError, ValueError, KeyError):
             return False
 
     history = [
