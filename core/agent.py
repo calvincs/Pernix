@@ -209,10 +209,18 @@ class StuckDetector:
     # The next round runs without tools so the model has to answer.
     force_text: bool = False
     loop_break_used: bool = False
+    # (tool name, args hash) → whether that call's latest failure was tagged
+    # "[transient]", and the keys whose one free retry is already spent.
+    transient_failures: dict = field(default_factory=dict)
+    transient_forgiven: set = field(default_factory=set)
+    # The call this round that matched an earlier one (signal 2 or 3), for
+    # the notice to name. Reset by every evaluate().
+    matched_call: dict | None = None
 
     def evaluate(self, content: str, tool_calls: list[dict] | None, tool_failures: dict, registry) -> tuple[float, int]:
         """Evaluate stuck signals. Returns (score 0-1, repeat_count)."""
         score = 0.0
+        self.matched_call = None
 
         # What THIS response actually touches. Signals 7 and 11 read counters
         # that stay sticky for the rest of the turn; charging them to a
@@ -240,6 +248,7 @@ class StuckDetector:
             if any(s == sig and e == self.mutation_epoch for s, e in self.tool_call_history):
                 score += 0.4
                 self.behavioral_flags.add("tool_cycle")
+                self.matched_call = tool_calls[0]
             self.tool_call_history.append((sig, self.mutation_epoch))
             self.identical_calls = 0
             if not any(_is_poll_call(tc, registry) for tc in tool_calls):
@@ -247,15 +256,22 @@ class StuckDetector:
                 self.cycle_counts[key] = self.cycle_counts.get(key, 0) + 1
                 self.identical_calls = self.cycle_counts[key]
 
-        # Signal 3: Error-retry without change
+        # Signal 3: Error-retry without change. The first retry of a call
+        # whose last failure said "[transient]" is what that tag asks for, so
+        # it is free; the second identical retry scores as before.
         if tool_calls:
             for tc in tool_calls:
                 name = tc.get("name", "")
                 args_hash = _hash_args(tc.get("arguments", ""))
                 prev_fails = tool_failures.get(name, [])
                 if any(args_hash in f for f in prev_fails):
+                    key = (name, args_hash)
+                    if self.transient_failures.get(key) and key not in self.transient_forgiven:
+                        self.transient_forgiven.add(key)
+                        continue
                     score += 0.4
                     self.behavioral_flags.add("error_loop")
+                    self.matched_call = tc
 
         # Signal 4: Noop (no tools, no substance)
         if not tool_calls and content and _is_meta_commentary(content):
@@ -448,6 +464,10 @@ class StuckDetector:
         if host_token:
             self.domain_hits[host_token] = self.domain_hits.get(host_token, 0) + 1
         self.web_result_history.append((tool_name, host_token, low_info, body_size))
+
+    def note_failure_text(self, tool_name: str, raw_args, content: str) -> None:
+        """Remember whether this call's latest failure was tagged transient."""
+        self.transient_failures[(tool_name, _hash_args(raw_args))] = "[transient]" in (content or "")
 
     def mark_failure(self, tool_name: str = "", args: dict | None = None) -> None:
         """Record that a tool failure occurred this round.
@@ -3405,6 +3425,7 @@ async def _record_round_results(
         # The result is still an error the model sees, and still not cached.
         if result.was_error and not is_command_failure(result):
             tool_failures.setdefault(result.tool_name, []).append(_hash_args(tc.get("arguments", "")))
+            stuck.note_failure_text(result.tool_name, tc.get("arguments", ""), result.content)
             stuck.mark_failure(tool_name=result.tool_name, args=item["parsed_args"])
         else:
             stuck.mark_success(tool_name=result.tool_name, args=item["parsed_args"], content=result.content)
@@ -3475,6 +3496,23 @@ def _is_recovery_move(
     return True
 
 
+HARNESS_NOTE_PREFIX = "Harness note (not from the user): "
+
+
+def _call_label(tc: dict | None) -> str:
+    """One call, named exactly: the tool plus the start of its arguments."""
+    if not tc:
+        return "unknown"
+    args = tc.get("arguments", "")
+    if not isinstance(args, str):
+        try:
+            args = json.dumps(args, sort_keys=True)
+        except (TypeError, ValueError):
+            args = str(args)
+    args = " ".join(args.split())
+    return f"{tc.get('name', '') or 'unknown'}({args[:80]}{'...' if len(args) > 80 else ''})"
+
+
 async def _handle_stuck_signals(
     *,
     session_id: str,
@@ -3522,7 +3560,20 @@ async def _handle_stuck_signals(
     # and steered turns that had nothing to do with it (session 3dc5a307d751:
     # a notice from an earlier turn was still being obeyed rounds later). The
     # rows stay in the DB for the transcript UI.
-    _ephemeral = json.dumps({"ephemeral_turn": int(turn_user_msg_id)}) if turn_user_msg_id is not None else None
+    #
+    # They are also one-round: shown to the next model call and then dropped,
+    # so an old nudge does not sit in every later round of a long turn. The
+    # count is assistant rows after the notice. A "proceed" notice is written
+    # before this round's own assistant row is saved, so it needs two to
+    # reach the next call; the other paths discard the round and save none.
+    def _stamp(rounds: int) -> str:
+        meta: dict = {"ephemeral_rounds": rounds}
+        if turn_user_msg_id is not None:
+            meta["ephemeral_turn"] = int(turn_user_msg_id)
+        return json.dumps(meta)
+
+    _ephemeral = _stamp(1)
+    _named = _call_label((stuck.matched_call if stuck is not None else None) or (tool_calls or [None])[0])
 
     # Sessions with a user get an answer instead of another try. Workers and
     # jobs keep their tools below, because they may still owe a file.
@@ -3540,8 +3591,8 @@ async def _handle_stuck_signals(
             db.add_message,
             session_id,
             "system",
-            f"Tools are off for this reply: {names} was called {stuck.identical_calls} times with the same "
-            "arguments and nothing changed. Answer the user now from what you already have. Say what is "
+            f"{HARNESS_NOTE_PREFIX}Tools are off for this reply: {_named} was called {stuck.identical_calls} "
+            "times with the same arguments and nothing changed. Answer the user now from what you already have. Say what is "
             "done, what is not, and what you would try next.",
             metadata=_ephemeral,
         )
@@ -3551,15 +3602,14 @@ async def _handle_stuck_signals(
         # Not stuck this round — reset the consecutive-nudge counter so a
         # later separate stuck episode gets the full nudge budget.
         if repeats >= 1 and score > 0.3:
-            names = sorted({tc.get("name", "") for tc in (tool_calls or [])})
             await asyncio.to_thread(
                 db.add_message,
                 session_id,
                 "system",
-                f"You are repeating tool calls ({', '.join(names) if names else 'unknown'}). "
+                f"{HARNESS_NOTE_PREFIX}You are repeating tool calls ({_named}). "
                 "Do NOT retry the same operation. "
                 "Review what you have already accomplished and proceed to the next unfinished step.",
-                metadata=_ephemeral,
+                metadata=_stamp(2),
             )
         return "proceed", 0
 
@@ -3591,11 +3641,10 @@ async def _handle_stuck_signals(
     ask_user_available = "ask_user" in (active_tools or [])
     if nudges_used < nudge_limit:
         nudges_used += 1
-        recent_tool_names = sorted({tc.get("name", "") for tc in (tool_calls or [])})
-        used = ", ".join(recent_tool_names) or "n/a"
+        used = _named
         if ask_user_available:
             body = (
-                f"You appear to be stuck in a loop (recently used: {used}). "
+                f"{HARNESS_NOTE_PREFIX}You appear to be stuck in a loop (repeated call: {used}). "
                 "Do NOT retry the same approach. Call ask_user with a specific "
                 "clarifying question that names what you tried, what failed, and "
                 "what you need from the user to proceed. After ask_user returns, "
@@ -3603,7 +3652,7 @@ async def _handle_stuck_signals(
             )
         else:
             body = (
-                f"You appear to be stuck in a loop (recently used: {used}). "
+                f"{HARNESS_NOTE_PREFIX}You appear to be stuck in a loop (repeated call: {used}). "
                 "No user is reachable from this session, so decide for yourself. "
                 "Do NOT repeat those calls. Change approach: a different tool, a "
                 "different source, or fewer moving parts. If nothing else works, "
@@ -3622,13 +3671,13 @@ async def _handle_stuck_signals(
     )
     if ask_user_available:
         final = (
-            f"Stuck-detection nudged you {nudges_used} times to call ask_user and "
+            f"{HARNESS_NOTE_PREFIX}Stuck-detection nudged you {nudges_used} times to call ask_user and "
             "you did not. Write any file deliverable your task named, then "
             "summarize what you have and stop."
         )
     else:
         final = (
-            f"Stuck-detection nudged you {nudges_used} times to change approach and "
+            f"{HARNESS_NOTE_PREFIX}Stuck-detection nudged you {nudges_used} times to change approach and "
             "the loop continued. Write any file deliverable your task named — even "
             "partial, with gaps marked — then summarize what you have and stop."
         )
