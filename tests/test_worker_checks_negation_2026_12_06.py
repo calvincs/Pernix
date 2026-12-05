@@ -113,3 +113,27 @@ def test_negation_before_a_write_cue_does_not_drop_the_deliverable():
 def test_real_negations_still_excluded():
     assert deliverable_paths("Do not touch PLAN.md, SUMMARY.md") == []
     assert deliverable_paths("Write out.md and leave config.yaml alone.") == ["out.md"]
+
+
+def test_follow_up_run_keeps_run_one_deliverable_and_holds_new_one_to_the_turn(tmp_path):
+    created = time.time() - 3600
+    run1 = tmp_path / "report.md"
+    run1.write_text("from run 1")
+    os.utime(run1, (created + 60, created + 60))
+    extra = tmp_path / "extra.md"
+    extra.write_text("older than the follow-up")
+    os.utime(extra, (created + 120, created + 120))
+    turn_started = time.time() - 5
+    checks = run_checks(
+        "w",
+        task="Write report.md\n\nAlso write extra.md",
+        final_reply="",
+        attempt_msgs=[],
+        workspace=tmp_path,
+        run_started=created,
+        turn_task="Also write extra.md",
+        turn_started=turn_started,
+    )
+    assert "report.md" in checks["deliverables_found"]
+    assert checks["deliverables_missing"] == ["extra.md"]
+    assert "extra.md" in checks["deliverables_stale"]

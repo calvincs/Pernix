@@ -101,9 +101,11 @@ async def run_post_task_hooks(session_id: str, emit=None, session_obj=None) -> N
         _apply_gate_retry_fallback(session_id, session, session_obj, gate_results, emit=emit)
 
 
-def _worker_task_text(session_id: str, tail: list[dict], turn_msg_id: int | None) -> str:
-    """The spawn task (the worker's first user row) plus this turn's own user
-    row when it differs (a resume_worker follow-up). Blocking DB read."""
+def _worker_task_text(session_id: str, tail: list[dict], turn_msg_id: int | None) -> tuple[str, str]:
+    """(full task, this turn's own text). The full task is the spawn task (the
+    worker's first user row) plus this turn's user row when it differs (a
+    resume_worker follow-up); the second item is that follow-up alone, or "".
+    Blocking DB read."""
     parts: list[str] = []
     try:
         with db.connect_sessions() as conn:
@@ -116,18 +118,21 @@ def _worker_task_text(session_id: str, tail: list[dict], turn_msg_id: int | None
     except Exception as e:
         logger.debug("worker task lookup failed for %s: %s", session_id, e)
     cur = next((m for m in tail if m.get("id") == turn_msg_id and m.get("role") == "user"), None)
+    turn_text = ""
     if cur and cur.get("content") and cur["content"] not in parts:
         parts.append(cur["content"])
-    return "\n\n".join(parts)
+        turn_text = cur["content"]
+    return "\n\n".join(parts), turn_text
 
 
-def _worker_check_scope(session_id: str, ws: Path, override: bool) -> tuple[list[Path], float | None]:
-    """Where to look for a worker's deliverables, and when its run began.
+def _worker_check_scope(session_id: str, ws: Path, override: bool) -> tuple[list[Path], float | None, float | None]:
+    """Where to look for a worker's deliverables, and since when they count.
 
     Roots: an override workspace alone; else the worker's own home first (its
-    relative writes land there), then the shared workspace. Run start: the
-    current run record's start (a resumed worker), else the session's
-    creation. A file older than that was not written by this run. Blocking."""
+    relative writes land there), then the shared workspace. Times: the
+    session's creation (for files the spawn task names: run 1 may have
+    written them) and the current run's start (for files only this turn's
+    follow-up names; begin_run fires on every message/resume). Blocking."""
     from core.extensions.orchestration import report as _report
 
     roots: list[Path] = [ws]
@@ -136,15 +141,14 @@ def _worker_check_scope(session_id: str, ws: Path, override: bool) -> tuple[list
             roots = list(_report.search_roots(session_id)) or [ws]
         except Exception as e:
             logger.debug("worker check roots failed for %s: %s", session_id, e)
-    started: float | None = None
+    created: float | None = None
+    run_start: float | None = None
     try:
-        run = _report.load_run(session_id) or {}
-        started = _report._epoch(run.get("started_at"))
-        if started is None:
-            started = _report._epoch((db.get_session(session_id) or {}).get("created_at"))
+        created = _report._epoch((db.get_session(session_id) or {}).get("created_at"))
+        run_start = _report._epoch((_report.load_run(session_id) or {}).get("started_at"))
     except Exception as e:
         logger.debug("worker run start lookup failed for %s: %s", session_id, e)
-    return roots, started
+    return roots, created, run_start
 
 
 async def _run_worker_checks(session_id: str, session_obj, gate_results: list) -> list:
@@ -157,13 +161,13 @@ async def _run_worker_checks(session_id: str, session_obj, gate_results: list) -
     try:
         messages = await asyncio.to_thread(db.get_messages, session_id, last=REFLECT_TAIL_MESSAGES)
         turn_msg_id = getattr(session_obj, "current_turn_user_msg_id", None)
-        task = await asyncio.to_thread(_worker_task_text, session_id, messages, turn_msg_id)
+        task, turn_task = await asyncio.to_thread(_worker_task_text, session_id, messages, turn_msg_id)
         final_reply = next(
             (m["content"] for m in reversed(messages) if m["role"] == "assistant" and m.get("content")), ""
         )
         attempt_msgs = _messages_since_attempt_start(messages, turn_msg_id)
         ws, override = _effective_workspace(session_id)
-        roots, run_started = await asyncio.to_thread(_worker_check_scope, session_id, Path(ws), override)
+        roots, created, run_start = await asyncio.to_thread(_worker_check_scope, session_id, Path(ws), override)
         checks = await asyncio.to_thread(
             wc.run_checks,
             session_id,
@@ -173,7 +177,9 @@ async def _run_worker_checks(session_id: str, session_obj, gate_results: list) -
             workspace=Path(ws),
             gate_results=gate_results,
             roots=roots,
-            run_started=run_started,
+            run_started=created,
+            turn_task=turn_task,
+            turn_started=run_start or created,
         )
     except Exception as e:
         logger.warning("Worker checks failed for %s: %s", session_id, e)

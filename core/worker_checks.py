@@ -184,12 +184,16 @@ def run_checks(
     gate_results: list | None = None,
     roots: list[Path] | None = None,
     run_started: float | None = None,
+    turn_task: str = "",
+    turn_started: float | None = None,
 ) -> dict:
     """Every deterministic check that applies to this turn, and what it found.
 
     `roots` are searched in order (the worker's own home first); `workspace`
     alone is used when none are given. With `run_started` (epoch seconds), a
     file older than the run counts as missing: it was there before the worker.
+    A path that only `turn_task` (this turn's follow-up) names is held to
+    `turn_started` instead: the follow-up asked for it, so this run owes it.
     """
     from core.gates import failing
 
@@ -197,8 +201,10 @@ def run_checks(
     found: dict[str, str] = {}
     missing: list[str] = []
     stale: dict[str, str] = {}
+    spawn_paths = set(deliverable_paths(task.replace(turn_task, "") if turn_task else task))
     for path in deliverable_paths(task):
-        where, old = _find_ex(path, search, run_started)
+        since = run_started if (path in spawn_paths or turn_started is None) else turn_started
+        where, old = _find_ex(path, search, since)
         if where:
             found[path] = where
         else:
