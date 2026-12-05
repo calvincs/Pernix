@@ -2040,14 +2040,22 @@ async def run_agent(
         # A refusal costs no attempt, so `attempts == 0` alone would re-run
         # the compactor — a full transcript read — on every round of a turn
         # it has already said it cannot help with.
+        #
+        # A compaction that ran re-compiles this same round: `payload` was
+        # built before the fold, and sending it anyway paid for the summary
+        # and then shipped the full pre-fold history one more time. The
+        # recompiled round is not due again (attempts counted, _last_round is
+        # this round), so this cannot loop; a refusal or failure falls through
+        # and sends the payload it has.
         if payload.needs_compaction and compaction.proactive_due(tool_round):
-            await compaction.run(
+            if await compaction.run(
                 payload,
                 transition_reason="compact-proactive",
                 restore_state_on_failure=True,
                 tool_round=tool_round,
                 count_success=compaction.attempts == 0,
-            )
+            ):
+                continue
 
         # Normalize for provider
         messages = payload.messages
