@@ -1738,6 +1738,33 @@ def await_workers(
         parent.blocking_await_active = False
 
 
+def _unread_injection(parent) -> str:
+    """"user" or "worker" when the parent's current turn holds an injected
+    row not yet read by a model call (user wins), else ""."""
+    root = int(getattr(parent, "current_turn_user_msg_id", 0) or 0)
+    if not root:
+        return ""
+    found = ""
+    try:
+        rows = db.get_messages(parent.session_id, last=100)
+    except Exception:
+        return ""
+    for m in rows:
+        if m.get("role") != "user" or int(m.get("id") or 0) <= root:
+            continue
+        try:
+            meta = json.loads(m.get("metadata") or "{}")
+        except (ValueError, TypeError):
+            continue
+        if not meta.get("injected") or meta.get("delivery_status") != "pending":
+            continue
+        is_worker = meta.get("origin") == "worker" or str(m.get("content") or "").startswith("[Worker ")
+        if not is_worker:
+            return "user"
+        found = "worker"
+    return found
+
+
 # Poll interval of the blocking wait. A module constant so tests can shorten it.
 _AWAIT_POLL_S = 3
 
@@ -1878,12 +1905,13 @@ def _blocking_wait(
 
         all_done = pending_count == 0
         min_satisfied = effective_min_done > 0 and done_count >= effective_min_done
-        # Workers already finished on the first pass do not count as news:
-        # calling again after a partial return must wait for the NEXT one.
-        if done_at_start is None:
-            done_at_start = set(done_ids)
         total = len(worker_snapshot)
         remaining = total - done_count
+        # Workers already finished on the first pass do not count as news:
+        # calling again after a partial return must wait for the NEXT one.
+        first_pass = done_at_start is None
+        if first_pass:
+            done_at_start = set(done_ids)
 
         if all_done or min_satisfied:
             result = _await_result(worker_snapshot, done_ids, _context)
@@ -1891,13 +1919,17 @@ def _blocking_wait(
                 result = f"[Partial: {done_count}/{total} done]\n" + result
             return result
 
-        if getattr(parent, "worker_notify_seq", 0) != notify_seq0:
+        # The counters were read when this call started, so a message that
+        # landed while the model was still writing the call is already in
+        # them. Unread injected rows in this turn are that message.
+        unread = _unread_injection(parent) if first_pass else ""
+        if unread == "worker" or getattr(parent, "worker_notify_seq", 0) != notify_seq0:
             return (
                 "[Partial: a worker sent a message; it is in your context]\n"
                 + _await_result(worker_snapshot, done_ids, _context)
                 + f"\n{remaining} worker(s) still running: call await_workers again to keep waiting."
             )
-        if getattr(parent, "user_steer_seq", 0) != steer_seq0:
+        if unread == "user" or getattr(parent, "user_steer_seq", 0) != steer_seq0:
             return (
                 "[Interrupted: the user sent a message]\n"
                 + _await_result(worker_snapshot, done_ids, _context)

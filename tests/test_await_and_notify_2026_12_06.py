@@ -315,3 +315,50 @@ async def test_a_single_watched_worker_waits_for_it(mgr):
         assert out.startswith("Workers: 1/1 done"), out
     finally:
         await busy.close()
+
+
+# ---------------------------------------------------------------------------
+# A message that landed while the model was writing the await call
+# ---------------------------------------------------------------------------
+
+
+def _inject(parent_id: str, content: str, origin: str, status: str = "pending") -> int:
+    meta = {"injected": True, "delivery_kind": "correction", "delivery_status": status, "origin": origin}
+    return db.add_message(parent_id, "user", content, metadata=json.dumps(meta))
+
+
+async def test_an_unread_worker_message_from_before_the_call_returns_at_once(mgr):
+    busy = _BusyParent(mgr)
+    for _ in range(2):
+        _worker(mgr, busy.parent_id)
+    _inject(busy.parent_id, "[Worker abcd1234 notification]\nlook", "worker")
+    try:
+        out = await asyncio.wait_for(_start_await(busy.parent_id), 5)
+        assert out.startswith("[Partial: a worker sent a message"), out
+    finally:
+        await busy.close()
+
+
+async def test_an_unread_user_message_from_before_the_call_returns_at_once(mgr):
+    busy = _BusyParent(mgr)
+    for _ in range(2):
+        _worker(mgr, busy.parent_id)
+    _inject(busy.parent_id, "[Worker abcd1234 notification]\nlook", "worker")
+    _inject(busy.parent_id, "stop", "user")
+    try:
+        out = await asyncio.wait_for(_start_await(busy.parent_id), 5)
+        assert out.startswith("[Interrupted: the user sent a message]"), out
+    finally:
+        await busy.close()
+
+
+async def test_a_message_already_read_does_not_end_the_wait(mgr):
+    busy = _BusyParent(mgr)
+    for _ in range(2):
+        _worker(mgr, busy.parent_id)
+    _inject(busy.parent_id, "stop", "user", status="consumed")
+    try:
+        assert await _still_waiting(_start_await(busy.parent_id))
+    finally:
+        await busy.close()
+
