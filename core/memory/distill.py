@@ -308,8 +308,12 @@ def _dispute(content: str, tags: str, entry: dict) -> tuple[str, str]:
 
 def _graded_ranges(messages: list[dict]) -> list[tuple[int, int]]:
     """(first id, last id) of every turn in `messages` whose grade says the
-    agent got it wrong (retry/escalate, failure_cause "agent"). A turn starts
-    at the user row before its grade."""
+    agent got it wrong (retry/escalate, failure_cause "agent").
+
+    A grade that names its turn (turn_user_msg_id / turn_last_msg_id) is
+    taken at its word. A deferred grade is written minutes later, often
+    inside the next turn, so one without those ids is skipped; a synchronous
+    grade covers the user row before it up to itself."""
     import json as _json
 
     out: list[tuple[int, int]] = []
@@ -324,23 +328,34 @@ def _graded_ranges(messages: list[dict]) -> list[tuple[int, int]]:
                 row = _json.loads(m.get("content") or "")
             except (ValueError, TypeError):
                 continue
-            if (
+            if not (
                 isinstance(row, dict)
                 and row.get("verdict") in ("retry", "escalate")
                 and row.get("failure_cause") == "agent"
-                and start
             ):
+                continue
+            first, last = row.get("turn_user_msg_id"), row.get("turn_last_msg_id")
+            if isinstance(first, int) and isinstance(last, int):
+                out.append((first, last))
+            elif row.get("reflect_mode") != "deferred" and start:
                 out.append((start, mid))
     return out
 
 
-def dispute_turn_entries(session_id: str, first_id: int, last_id: int, after_epoch: float | None = None) -> int:
+def dispute_turn_entries(
+    session_id: str,
+    first_id: int,
+    last_id: int,
+    after_epoch: float | None = None,
+    before_epoch: float | None = None,
+) -> int:
     """Demote what distill stored from a turn graded retry/escalate (agent fault).
 
     Touches only entries with @source distill, tagged agent-asserted, whose
     provenance names this session and either cites a message in
     [first_id, last_id] or cites none and was written after `after_epoch` (the
-    turn's last message). Text gets a DISPUTED prefix, weight goes to low, tag
+    turn's last message) and before `before_epoch` (the next user row, when
+    there is one). Text gets a DISPUTED prefix, weight goes to low, tag
     retry-graded. Never deletes. Blocking: run in a thread. Returns the count.
     """
     from core.memory.format import parse_entries_from_markdown
@@ -370,7 +385,11 @@ def dispute_turn_entries(session_id: str, first_id: int, last_id: int, after_epo
             if ids:
                 hit = any(first_id <= i <= last_id for i in ids)
             else:
-                hit = after_epoch is not None and e.epoch >= after_epoch
+                hit = (
+                    after_epoch is not None
+                    and e.epoch >= after_epoch
+                    and (before_epoch is None or e.epoch < before_epoch)
+                )
             if not hit:
                 continue
             try:

@@ -183,3 +183,41 @@ async def test_distill_after_a_retry_grade_stores_disputed(mock_llm_client, stor
     await distill_session(sid, title="t", messages=db.get_messages(sid))
     e = _find(store, "Staging deploys are refused")
     assert e.content.startswith("DISPUTED") and e.weight == "low" and "retry-graded" in e.tags
+
+
+def test_graded_ranges_use_the_grade_own_turn_ids():
+    from core.memory.distill import _graded_ranges
+
+    msgs = [
+        {"id": 1, "role": "user"},
+        {"id": 2, "role": "assistant"},
+        {"id": 3, "role": "user"},  # next turn; the deferred grade lands inside it
+        {"id": 4, "role": "reflect", "content": json.dumps(
+            {"verdict": "retry", "failure_cause": "agent", "reflect_mode": "deferred",
+             "turn_user_msg_id": 1, "turn_last_msg_id": 2})},
+        {"id": 5, "role": "reflect", "content": json.dumps(
+            {"verdict": "retry", "failure_cause": "agent", "reflect_mode": "deferred"})},
+    ]
+    assert _graded_ranges(msgs) == [(1, 2)]
+
+
+async def test_uncited_entry_after_the_next_user_row_is_not_disputed(mock_llm_client, store):
+    from db import models as db
+
+    sid, u, a, _ = _session(db)
+    mock_llm_client.responses = [
+        _reply([{"type": "note", "content": "A later turn learned this.", "file": "pernix.lessons"}])
+    ]
+    await distill_session(sid, title="t", messages=db.get_messages(sid))
+    e = _find(store, "later turn learned")
+    assert dispute_turn_entries(sid, u, a, after_epoch=e.epoch - 100, before_epoch=e.epoch - 10) == 0
+    assert dispute_turn_entries(sid, u, a, after_epoch=e.epoch - 100, before_epoch=e.epoch + 10) == 1
+
+
+async def test_deferred_event_records_its_turn_window(mock_llm_client, store, monkeypatch):
+    from db import models as db
+
+    sid, u, a = await _stored(mock_llm_client, store, db)
+    await _grade(monkeypatch, sid, u, a, "pass", "")
+    row = json.loads([m for m in db.get_messages(sid) if m["role"] == "reflect"][-1]["content"])
+    assert row["turn_user_msg_id"] == u and row["turn_last_msg_id"] == a

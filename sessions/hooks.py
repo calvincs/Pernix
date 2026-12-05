@@ -1131,14 +1131,23 @@ def _dispute_distilled(session_id: str, snap: _DeferredGrade) -> None:
         from core.memory.distill import dispute_turn_entries
         from core.extensions.orchestration.report import _epoch
 
-        after = None
+        after = before = None
         with db.connect_sessions() as conn:
             row = conn.execute(
                 "SELECT created_at FROM messages WHERE id = ?", (int(snap.turn_last_msg_id),)
             ).fetchone()
         if row and row[0]:
             after = _epoch(row[0])
-        dispute_turn_entries(session_id, int(snap.turn_user_msg_id), int(snap.turn_last_msg_id), after_epoch=after)
+        nxt = db.user_messages_after(session_id, int(snap.turn_last_msg_id), limit=1)
+        if nxt and nxt[0].get("created_at"):
+            before = _epoch(nxt[0]["created_at"])
+        dispute_turn_entries(
+            session_id,
+            int(snap.turn_user_msg_id),
+            int(snap.turn_last_msg_id),
+            after_epoch=after,
+            before_epoch=before,
+        )
     except Exception as e:
         logger.warning("Disputing distilled entries failed for %s: %s", session_id, e)
 
@@ -1218,6 +1227,11 @@ async def _run_deferred_reflect(session_obj, snap: _DeferredGrade, next_user_mes
             # often inside the next turn, so the timeline cannot place it by
             # time alone.
             "graded_turn_id": snap.turn_id,
+            # The message window graded. Distill reads these to know which
+            # entries a retry verdict disputes: this row lands inside a later
+            # turn, so its own position says nothing about its turn.
+            "turn_user_msg_id": snap.turn_user_msg_id,
+            "turn_last_msg_id": snap.turn_last_msg_id,
             # Who started the turn. A turn a worker notice or a schedule
             # started has no person waiting to "reply in the session".
             "root_origin": root_origin,
