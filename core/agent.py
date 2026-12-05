@@ -1426,6 +1426,11 @@ class _CompactionController:
     # works through a batch grows by one item every few rounds; compacting
     # every round would re-summarize constantly and spoil the prompt cache.
     PROACTIVE_GAP_ROUNDS = 8
+    # New rows after a "nothing to summarize" refusal before the compactor
+    # may be asked again. A fold of the live turn needs about four rows; eight
+    # keeps a long turn from paying a refusal (a full transcript read) every
+    # round.
+    REFUSAL_RETRY_ROWS = 8
 
     def __init__(self, session: AgentSession, session_id: str):
         self._session = session
@@ -1435,6 +1440,10 @@ class _CompactionController:
         self._awaiting_measure = False
         self._stalled = False
         self._refused = False
+        # A refusal of a failed in-turn fold stays for the turn; a plain
+        # "nothing to summarize" lapses once enough new rows exist.
+        self._refused_sticky = False
+        self._refused_at_rows: int | None = None
         self._floor_announced = False
         self._last_productive = False
         self._last_round: int | None = None
@@ -1477,11 +1486,32 @@ class _CompactionController:
         and the caller must not end the turn over it. Relief for a single
         long turn comes from the compiler's trim, which works.
 
-        Sticky for the turn because it cannot un-become true: the slice is
-        everything before the root, the transcript is append-only, and rows
-        only ever arrive after it.
+        No longer sticky for the whole turn: the compactor can now fold the
+        live turn's own finished rounds, so a turn that had nothing to fold
+        may have plenty a few rounds later. `recheck_refusal()` voids the
+        refusal once REFUSAL_RETRY_ROWS new rows exist. A failed fold of the
+        live turn (`outcome.in_turn`) stays sticky as before.
         """
         return self._refused
+
+    async def recheck_refusal(self) -> None:
+        """Void a lapsed refusal. One COUNT query per round, only while a
+        non-sticky refusal stands."""
+        if not self._refused or self._refused_sticky or self._refused_at_rows is None:
+            return
+        try:
+            rows = await asyncio.to_thread(db.count_messages, self._session_id)
+        except Exception:
+            logger.debug("refusal recheck failed for %s", self._session_id, exc_info=True)
+            return
+        if rows - self._refused_at_rows >= self.REFUSAL_RETRY_ROWS:
+            logger.info(
+                "Session %s: %d new rows since the compactor declined — it may be asked again",
+                self._session_id,
+                rows - self._refused_at_rows,
+            )
+            self._refused = False
+            self._refused_at_rows = None
 
     def announce_floor(self) -> bool:
         """True the first time per turn — so a turn riding the trim floor
@@ -1574,10 +1604,19 @@ class _CompactionController:
         # and burning the attempt budget on it only walked a long first turn
         # to compaction_failed three rounds sooner.
         self._refused = not compacted and outcome.reason == NOTHING_TO_SUMMARIZE
+        self._refused_sticky = False
+        self._refused_at_rows = None
         if not compacted and outcome.in_turn:
             # A failed fold of the live turn's own rounds is the old refusal
             # case: keep the turn on the compiler's trim, stop compacting.
             self._refused = True
+            self._refused_sticky = True
+        elif self._refused:
+            try:
+                self._refused_at_rows = await asyncio.to_thread(db.count_messages, self._session_id)
+            except Exception:
+                # Unknown baseline: keep the old sticky behaviour.
+                logger.debug("row count at refusal failed for %s", self._session_id, exc_info=True)
         if not self._refused and (count_success or not compacted):
             self.attempts += 1
         self._last_productive = bool(compacted)
@@ -1973,6 +2012,7 @@ async def run_agent(
 
         _last_context_tokens = payload.token_count
         compaction.observe(payload.token_count)
+        await compaction.recheck_refusal()
 
         # Context health check
         utilization = payload.token_count / max(effective_budget, 1)

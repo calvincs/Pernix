@@ -129,3 +129,68 @@ async def test_a_refusal_sends_the_original_payload_once(fake_stream, compile_fl
     assert len(fake_stream.calls) == 1
     assert compile_flag["compiles"] == 1, "a refusal must not recompile"
     assert "Do the thing." in _texts(fake_stream.calls[0]["messages"])
+
+
+# --- Item 3c (agent side): the refusal lapses once new rows exist ---------
+
+
+def _controller(monkeypatch, db, behaviour):
+    from core.agent import _CompactionController
+    from sessions import state_v2 as sv2
+
+    calls = []
+
+    async def _compactor(session_id, messages, **kwargs):
+        calls.append(1)
+        outcome = kwargs.get("outcome")
+        if behaviour == "refuse" and outcome is not None:
+            outcome.reason = NOTHING_TO_SUMMARIZE
+        if behaviour == "in_turn_fail" and outcome is not None:
+            outcome.in_turn = True
+        return False
+
+    monkeypatch.setattr("core.agent.compact_with_llm", _compactor)
+    sid = db.create_session(title="refusal lapse")
+    db.add_message(sid, "user", "long ask")
+    session = AgentSession(session_id=sid)
+    session.emit_event = lambda e: None
+    sv2._set_state(session, sv2.SessionStateV2.PROCESSING)
+    payload = type("P", (), {"token_count": 19_000, "messages": [], "history_budget": 15_000})()
+    return _CompactionController(session, sid), sid, payload, calls
+
+
+def _add_rows(db, sid, n):
+    for i in range(n):
+        db.add_message(sid, "assistant" if i % 2 == 0 else "tool", f"row {i}")
+
+
+async def test_a_refusal_lapses_after_eight_new_rows(monkeypatch):
+    from db import models as db
+
+    ctl, sid, payload, calls = _controller(monkeypatch, db, "refuse")
+    await ctl.run(payload, transition_reason="compact-proactive", tool_round=0)
+    assert ctl.cannot_help and not ctl.proactive_due(1)
+
+    _add_rows(db, sid, 3)
+    await ctl.recheck_refusal()
+    assert ctl.cannot_help, "three rows later the refusal still stands"
+    assert not ctl.proactive_due(2)
+
+    _add_rows(db, sid, 5)
+    await ctl.recheck_refusal()
+    assert not ctl.cannot_help, "eight rows later the compactor may be asked again"
+    assert ctl.proactive_due(3)
+    await ctl.run(payload, transition_reason="compact-proactive", tool_round=3)
+    assert len(calls) == 2
+
+
+async def test_a_failed_in_turn_fold_stays_sticky(monkeypatch):
+    from db import models as db
+
+    ctl, sid, payload, calls = _controller(monkeypatch, db, "in_turn_fail")
+    await ctl.run(payload, transition_reason="compact-proactive", tool_round=0)
+    assert ctl.cannot_help
+    _add_rows(db, sid, 20)
+    await ctl.recheck_refusal()
+    assert ctl.cannot_help
+    assert not ctl.proactive_due(9)
