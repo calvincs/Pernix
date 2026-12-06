@@ -25,6 +25,7 @@ from core.context.compaction import (
     in_echo_scope,
     kept_ids_of,
     reasoning_echo_floor,
+    reasoning_echo_window,
     reasoning_source,
 )
 from core.context.tokens import get_estimator, model_factor
@@ -1694,10 +1695,27 @@ def compile_context(
     echo_reasoning = reasoning_mod.echo_enabled(model_name)
     _echo_floor = reasoning_echo_floor(history, turn_user_msg_id)
 
-    def _echoes(m: dict) -> bool:
+    def _echo_eligible(m: dict) -> bool:
         return (
             echo_reasoning and in_echo_scope(m, _echo_floor) and bool(model_name) and reasoning_source(m) == model_name
         )
+
+    # Within the scope only the newest rows echo, cut in whole steps (see
+    # reasoning_echo_window): a pure function of the stored rows, never of
+    # pressure or pruning, so the cut holds across rounds.
+    _echo_window = reasoning_echo_window(history, _echo_eligible) if echo_reasoning else None
+    if _echo_window is not None:
+        _echo_total = sum(1 for m in history if _echo_eligible(m))
+        if len(_echo_window) < _echo_total:
+            logger.info(
+                "Reasoning echo window for %s: %d of %d rows echo their thinking",
+                session_id,
+                len(_echo_window),
+                _echo_total,
+            )
+
+    def _echoes(m: dict) -> bool:
+        return _echo_eligible(m) and (_echo_window is None or m.get("id") in _echo_window)
 
     _history_chars = sum(len(str(m.get("content") or "")) for m in history)
     _history_chars += sum(len(str(m.get("reasoning") or "")) for m in history if _echoes(m))

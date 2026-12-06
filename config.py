@@ -267,6 +267,13 @@ class Settings:
     view_prune_keep_recent: int = 30
     view_prune_min_chars: int = 2000
     view_prune_pressure: float = 0.5
+    # Inside the echo scope only the newest rows that carry thinking echo it,
+    # the cut moving in whole steps of this many rows (so N to 2N - 1 echo,
+    # and the prompt changes at the cut once every N rounds). 0 = no limit.
+    thinking_echo_keep_rows: int = 12
+    # When the windowed thinking is over this many chars, the cut moves
+    # forward by further whole steps until it is under. 0 = no cap.
+    thinking_echo_max_chars: int = 120_000
     # Ceiling on the total bytes of attachment data inlined into one compile
     # (core/context/compiler.py). Past it, the oldest attachments are dropped
     # back to text markers. 32MB fits audio (a 19MB WAV → ~25MB base64).

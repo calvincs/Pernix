@@ -709,6 +709,40 @@ def in_echo_scope(row: dict, floor: int | None) -> bool:
         return False
 
 
+def reasoning_echo_window(rows: list[dict], eligible) -> set | None:
+    """Ids of the rows whose stored reasoning is echoed, or None for all of them.
+
+    A long tool-driven run is one turn, so the echo scope alone re-sent every
+    earlier round's thinking on every round. Only the newest eligible rows
+    echo now (`thinking_echo_keep_rows`, N). The cut moves in whole steps of
+    N, so between N and 2N - 1 rows echo and the prompt changes at the cut
+    once every N rounds, not every round. When the windowed thinking is over
+    `thinking_echo_max_chars`, the cut moves forward by further whole steps
+    until it is under, keeping at least the newest step.
+
+    A pure function of the stored rows (their order, ids and reasoning), so
+    the same rows give the same window on every compile.
+    """
+    try:
+        keep = int(getattr(settings, "thinking_echo_keep_rows", 12) or 0)
+    except (TypeError, ValueError):
+        keep = 12
+    if keep <= 0:
+        return None
+    try:
+        max_chars = int(getattr(settings, "thinking_echo_max_chars", 120_000) or 0)
+    except (TypeError, ValueError):
+        max_chars = 120_000
+    cands = [r for r in rows if eligible(r)]
+    n = len(cands)
+    cut = ((n - keep) // keep) * keep if n > keep else 0
+    if max_chars > 0:
+        sizes = [len(str(r.get("reasoning") or "")) for r in cands]
+        while cut + keep < n and sum(sizes[cut:]) > max_chars:
+            cut += keep
+    return {r.get("id") for r in cands[cut:]}
+
+
 def kept_ids_of(meta: dict) -> list[int]:
     """Every row a compaction marker passed over but kept verbatim.
 
@@ -874,7 +908,7 @@ async def compact_with_llm(
     echo_floor = reasoning_echo_floor(convo, turn_user_msg_id)
     echo_ok: dict[str, bool] = {}
 
-    def _echoed(row: dict) -> bool:
+    def _echo_eligible(row: dict) -> bool:
         if not in_echo_scope(row, echo_floor):
             return False
         source = reasoning_source(row)
@@ -885,6 +919,12 @@ async def compact_with_llm(
 
             echo_ok[source] = reasoning_mod.echo_enabled(source)
         return echo_ok[source]
+
+    # Same window the compiler applies: thinking outside it is not sent.
+    echo_window = reasoning_echo_window(convo, _echo_eligible)
+
+    def _echoed(row: dict) -> bool:
+        return _echo_eligible(row) and (echo_window is None or row.get("id") in echo_window)
 
     total = 0
     boundary_idx = len(convo)

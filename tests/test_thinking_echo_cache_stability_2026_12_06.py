@@ -26,6 +26,9 @@ def echo_on(monkeypatch):
     monkeypatch.setattr("core.context.compiler.model_factor", lambda m: 1.0)
     monkeypatch.setattr(settings, "thinking_echo_scope", "turn", raising=False)
     monkeypatch.setattr(settings, "thinking_shed_step", 0.35, raising=False)
+    # These tests pin the scope and the trim shedding; the row window has its
+    # own tests (thinking echo window).
+    monkeypatch.setattr(settings, "thinking_echo_keep_rows", 0, raising=False)
 
 
 def _thought(i: int) -> str:
