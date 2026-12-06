@@ -17,26 +17,17 @@ from core.extensions.web import egress_proxy
 OWN = 8090
 
 
-def test_https_context_makes_no_browser_promise(monkeypatch):
+@pytest.mark.parametrize("network,scheme", [(True, "https"), (False, "http")])
+def test_context_offers_own_workspace_pages_in_both_modes(monkeypatch, network, scheme):
+    """Since 2026-12-06 the web tools read own /workspace/ URLs from disk,
+    so both modes promise them, and only them."""
     from core.context.compiler import _build_server_context
 
-    monkeypatch.setattr(settings, "network_enabled", True)
-    monkeypatch.setattr(settings, "port", OWN)
-    text = _build_server_context()
-    assert "cannot open this server's own address" in text
-    assert "file_read" in text and "view_image" in text
-    assert "To VIEW a file yourself (e.g." not in text
-    assert "except /workspace/ paths" not in text
-
-
-def test_http_context_is_unchanged(monkeypatch):
-    from core.context.compiler import _build_server_context
-
-    monkeypatch.setattr(settings, "network_enabled", False)
+    monkeypatch.setattr(settings, "network_enabled", network)
     monkeypatch.setattr(settings, "port", OWN)
     text = _build_server_context()
     assert (
-        f"To VIEW a file yourself (e.g. myproject/app.html): http://localhost:{OWN}/workspace/myproject/app.html"
+        f"To VIEW a file yourself (e.g. myproject/app.html): {scheme}://localhost:{OWN}/workspace/myproject/app.html"
         in text
     )
     assert "everywhere on this address except /workspace/ paths." in text

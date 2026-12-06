@@ -566,31 +566,19 @@ def _build_server_context() -> str:
     base_url = f"{scheme}://localhost:{port}"
     db_path = Path(settings.db_path).resolve()
     code_root = Path(__file__).resolve().parents[2]
-    if scheme == "https":
-        # The egress proxy refuses a tunnel to the own port (it cannot see
-        # the path inside one), so the browser tools fail on these URLs with
-        # a raw tunnel error. Do not promise what they cannot do.
-        viewing = [
-            f"Workspace files are served at: {base_url}/workspace/{{path}} (for the user's browser).",
-            "",
-            "On this deployment http_get, browse_web and browser cannot open this server's own address.",
-            "To VIEW a file yourself, read it with file_read, or view_image for a picture; to check",
-            "an HTML page, run a script on it in bash.",
-        ]
-        api_reach = [
-            "- Reach this API from bash (curl) or repl. http_get, browse_web and browser are refused",
-            "  everywhere on this address.",
-        ]
-    else:
-        viewing = [
-            f"Workspace files are served at: {base_url}/workspace/{{path}}",
-            "",
-            f"To VIEW a file yourself (e.g. myproject/app.html): {base_url}/workspace/myproject/app.html",
-        ]
-        api_reach = [
-            "- Reach this API from bash (curl) or repl. http_get, browse_web and browser are refused",
-            "  everywhere on this address except /workspace/ paths.",
-        ]
+    # The web tools answer the harness's own /workspace/ (and /wsview/) URLs
+    # from disk, over http or https, so no network hop and no tunnel is
+    # needed. Every other path on this address stays refused.
+    viewing = [
+        f"Workspace files are served at: {base_url}/workspace/{{path}}",
+        "",
+        f"To VIEW a file yourself (e.g. myproject/app.html): {base_url}/workspace/myproject/app.html",
+        "(http_get, browse_web and browser read it from the workspace directly; view_image for a picture).",
+    ]
+    api_reach = [
+        "- Reach this API from bash (curl) or repl. http_get, browse_web and browser are refused",
+        "  everywhere on this address except /workspace/ paths.",
+    ]
     return "\n".join(
         [
             "[SERVER CONTEXT]",
