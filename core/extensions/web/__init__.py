@@ -937,6 +937,19 @@ _OWN_FILE_CAP = 64 * 1024 * 1024
 _VIEW_PREFIX = "/wsview/"
 
 
+# service_workers="block" makes Playwright run a script that reads
+# navigator.serviceWorker. In a sandboxed page (an opaque origin, which own
+# workspace pages are) that read throws. The error comes from the tool's own
+# setup, not the page, and a user's browser never shows it, so it is not
+# reported to the agent.
+_OWN_SW_BLOCK_ERROR = "Failed to read the 'serviceWorker' property from 'Navigator'"
+
+
+def is_own_harness_pageerror(text: str) -> bool:
+    """True for a page error the browser tool's own setup causes."""
+    return _OWN_SW_BLOCK_ERROR in (text or "") and "sandboxed" in (text or "")
+
+
 def _own_file_path(url: str) -> str | None:
     """The workspace-relative path a browser request for an own-server file
     names, or None when the URL is anything else.
@@ -1238,6 +1251,8 @@ async def _browse_and_extract_async(
 
         def _on_pageerror(exc):
             try:
+                if is_own_harness_pageerror(str(exc)):
+                    return
                 if len(page_errors) < 20:
                     page_errors.append(str(exc)[:1000])
             except Exception:

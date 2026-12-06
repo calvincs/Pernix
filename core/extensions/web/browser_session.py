@@ -165,6 +165,10 @@ class _PageSession:
                 pass
 
         def _on_pageerror(exc):
+            from core.extensions.web import is_own_harness_pageerror
+
+            if is_own_harness_pageerror(str(exc)):
+                return
             self.console.append(f"[pageerror] {str(exc)[:300]}")
 
         def _on_failed(request):
