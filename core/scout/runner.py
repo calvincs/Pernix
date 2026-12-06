@@ -2241,6 +2241,72 @@ def _try_parse_json(text: str) -> dict | None:
 _EXTRA_TOOLS_MAX = 5
 
 
+# Keyword skill pointer (P10). When the scout names no skill, the user's
+# brief is matched against the skill index and a clear winner is NAMED in
+# the briefing — never auto-loaded. Scores use SkillIndex.search's weights:
+# name word 3, tag 2, description word 1. A threshold of 5 needs more than
+# one tag hit plus a stray description word (e.g. a name hit and a tag hit,
+# or one tag hit and three description words); the margin of 2 (one tag
+# hit) keeps a close call between two skills silent.
+_KEYWORD_SKILL_MIN_SCORE = 5.0
+_KEYWORD_SKILL_MIN_MARGIN = 2.0
+_KEYWORD_SKILL_QUERY_CHARS = 2000  # a big paste would match every description
+_KEYWORD_SKILL_CANDIDATES = 5
+# Filler words the index tokenizer keeps (it drops only words under 3
+# letters). They match almost any description and would make a long brief
+# score on every skill.
+_KEYWORD_STOPWORDS = frozenset(
+    "the and for with that this from into onto your you are was were will would can could should "
+    "have has had not but all any some each its their there then than them they what when where "
+    "which who why how out our use using used make made want need please also just like about "
+    "over more most very one two get got let lets".split()
+)
+
+
+def _keyword_skill_score(query_tokens: set[str], summary) -> float:
+    from core.skills.registry import _tokenize
+
+    name_tokens = _tokenize(summary.name.replace("-", " "))
+    tag_tokens = {str(t).lower() for t in (summary.tags or [])}
+    desc_tokens = _tokenize(summary.description or "")
+    return (
+        len(query_tokens & name_tokens) * 3.0
+        + len(query_tokens & tag_tokens) * 2.0
+        + len(query_tokens & desc_tokens) * 1.0
+    )
+
+
+def _keyword_skill_pointer(skill_reg, message: str) -> tuple[str, float]:
+    """Top enabled skill for the brief by keyword match, or ("", 0.0).
+
+    Candidates come from the index search (disabled skills excluded); each is
+    re-scored with filler words removed so the threshold means content words.
+    """
+    text = (message or "")[:_KEYWORD_SKILL_QUERY_CHARS]
+    if not text.strip():
+        return "", 0.0
+    from core.skills.registry import _expand_synonyms, _tokenize
+
+    words = _tokenize(text) - _KEYWORD_STOPWORDS
+    if not words:
+        return "", 0.0
+    query_tokens = _expand_synonyms(words)
+    candidates = skill_reg.discover(" ".join(sorted(words)), limit=_KEYWORD_SKILL_CANDIDATES)
+    scored = sorted(
+        ((s.name, _keyword_skill_score(query_tokens, s)) for s in candidates if not skill_reg.is_disabled(s.name)),
+        key=lambda x: -x[1],
+    )
+    if not scored:
+        return "", 0.0
+    top_name, top_score = scored[0]
+    runner_up = scored[1][1] if len(scored) > 1 else 0.0
+    if top_score < _KEYWORD_SKILL_MIN_SCORE or top_score - runner_up < _KEYWORD_SKILL_MIN_MARGIN:
+        return "", top_score
+    if not skill_reg.is_valid(top_name):
+        return "", top_score
+    return top_name, top_score
+
+
 def _validate_report(report: ScoutReport, session_id: str = "", message: str = "") -> ScoutReport:
     """Validate and sanitize scout report.
 
@@ -2338,6 +2404,23 @@ def _validate_report(report: ScoutReport, session_id: str = "", message: str = "
             # agent's system prompt.
             report.injected_skill_name = ""
             report.injected_skill = ""
+
+        # No skill from the scout: name a clear keyword match as a pointer.
+        # Not added to recommended_skills — the first entry there is
+        # auto-loaded, and a keyword hit is a hint, not a plan.
+        report.suggested_skill = ""
+        report.suggested_skill_source = ""
+        if not valid_skills and isinstance(message, str):
+            pointer, score = _keyword_skill_pointer(skill_reg, message)
+            if pointer:
+                report.suggested_skill = pointer
+                report.suggested_skill_source = "keyword"
+                # skill_rationale rides on the scout.done event; the tag
+                # keeps a harness hint apart from a scout pick there.
+                tag = f"[source=keyword] {pointer} matched the brief (score {score:g})"
+                prior = (report.skill_rationale or "").strip()
+                report.skill_rationale = f"{prior} {tag}" if prior else tag
+                logger.info("Scout named no skill; keyword pointer '%s' (score %g)", pointer, score)
     except Exception as e:
         logger.debug("Scout skill validation failed: %s", e)
 
