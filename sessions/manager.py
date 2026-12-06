@@ -3246,6 +3246,9 @@ class SessionManager:
             "skills": scout_report.recommended_skills,
             "skill_rationale": scout_report.skill_rationale,
             "injected_skill_name": scout_report.injected_skill_name,
+            # A keyword-matched pointer when the scout named no skill (not auto-loaded).
+            "suggested_skill": getattr(scout_report, "suggested_skill", "") or "",
+            "suggested_skill_source": getattr(scout_report, "suggested_skill_source", "") or "",
             "from_cache": scout_report.from_cache,
             "from_fallback": scout_report.from_fallback,
             # Why the deterministic report was used — "bypass" (cheap turn,
