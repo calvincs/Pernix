@@ -81,8 +81,50 @@ def lookup(query: str, _context: dict | None = None) -> str:
     return "\n\n".join(sections)
 
 
+_UNWRAP_DEPTH = 3
+
+
+def unwrap_arguments(name: str, arguments) -> dict | None:
+    """The target tool's own arguments from a use_tool `arguments` value.
+
+    Models wrap them more than once: a JSON string, a JSON string inside a
+    JSON string, or the whole use_tool call again
+    ({"arguments": {...}} or {"name": "<same tool>", "arguments": {...}}).
+    The target then saw one unknown parameter and none of its own, and
+    failed on a missing required one. Peels those layers; None when what is
+    left is not an object.
+    """
+    import json as _json
+
+    value = arguments
+    target = (name or "").strip()
+    for _ in range(_UNWRAP_DEPTH + 1):
+        if value is None:
+            return {}
+        if isinstance(value, str):
+            if not value.strip():
+                return {}
+            try:
+                value = _json.loads(value)
+            except ValueError:
+                return None
+            continue
+        if not isinstance(value, dict):
+            return None
+        keys = set(value)
+        wrapped = "arguments" in keys and (
+            keys == {"arguments"}
+            or (keys == {"name", "arguments"} and str(value.get("name") or "").strip() in ("", target))
+        )
+        if not wrapped:
+            return value
+        value = value["arguments"]
+    return value if isinstance(value, dict) else None
+
+
 def use_tool(name: str = "", arguments: dict | None = None, _context: dict | None = None) -> str:
-    """Never runs a tool. The call gate unwraps use_tool before execution.
+    """Never runs a tool. The call gate unwraps use_tool before execution,
+    with unwrap_arguments for the tool's own arguments.
 
     Reaching this body means a path skipped the gate, and running the target
     from here would skip its checks too.

@@ -116,15 +116,24 @@ def load_skill(
 
 def read_skill_resource(
     name: str,
-    resource_path: str,
+    resource_path: str = "",
+    path: str = "",
     _context: dict | None = None,
 ) -> str:
     """Read a specific file from a skill's scripts/, references/, or assets/ directory.
 
     resource_path is relative to the skill directory (e.g. 'scripts/check.sh').
+    `path` is accepted as an alias: agents reach for it first, and each miss
+    cost a round before they fell back to cat on the skill folder.
     """
     from core.skills.registry import get_skill_registry
 
+    resource_path = (resource_path or path or "").strip()
+    if not resource_path:
+        return (
+            "Error: read_skill_resource needs resource_path, the file's path inside the skill "
+            "(e.g. resource_path='references/guide.md')."
+        )
     registry = get_skill_registry()
 
     content = registry.read_resource(name, resource_path)
@@ -219,8 +228,9 @@ def register(reg) -> None:
                     "type": "string",
                     "description": "Path relative to skill dir (e.g. 'scripts/check.sh', 'references/schema.json')",
                 },
+                "path": {"type": "string", "description": "Same as resource_path"},
             },
-            "required": ["name", "resource_path"],
+            "required": ["name"],
         },
         category="core",
         tags=["skill", "resource", "file", "script", "reference"],
