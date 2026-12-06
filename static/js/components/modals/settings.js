@@ -119,6 +119,7 @@ const SECTIONS = [
             { key: 'openai_max_concurrent', label: 'OpenAI Max Concurrent', type: 'number', min: 1, restart: RESTART_ROUTER },
             { key: 'reasoning_effort', label: 'Reasoning Effort — Primary (self-hosted OpenAI-compatible)', type: 'select', options: REASONING_EFFORT_OPTIONS, hint: REASONING_EFFORT_HINT },
             { key: 'reasoning_effort_background', label: 'Reasoning Effort — Background (self-hosted OpenAI-compatible)', type: 'select', options: REASONING_EFFORT_OPTIONS, hint: REASONING_EFFORT_HINT },
+            { key: 'reasoning_effort_tool_rounds', label: 'Reasoning Effort — Later rounds of a turn (self-hosted OpenAI-compatible)', type: 'select', options: REASONING_EFFORT_OPTIONS, hint: 'Round 1 of each turn uses the primary effort; later rounds of the same turn use this one. Empty = same as primary.' },
             { key: 'llm_session_timeout', label: 'Session LLM Timeout (seconds)', type: 'number', min: 0, restart: RESTART_ROUTER },
             {
                 key: 'fallback_burn_alert_share',

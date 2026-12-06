@@ -531,7 +531,7 @@ async def update_settings(body: dict):
             continue
         # Sent verbatim to the model server, which 400s on a value it does not
         # know — so a typo is refused here instead of breaking every request.
-        if key in ("reasoning_effort", "reasoning_effort_background"):
+        if key in ("reasoning_effort", "reasoning_effort_background", "reasoning_effort_tool_rounds"):
             from core.llm.reasoning import REASONING_EFFORTS
 
             value = str(value or "").strip().lower()
