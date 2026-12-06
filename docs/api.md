@@ -873,7 +873,7 @@ POST /api/storage/backups/rotate
 ```json
 { "dir": "primary", "dry_run": true }
 ```
-Applies the retention count (`backup_keep_count`) to every snapshot in one directory, under every naming scheme it was ever written with. `dir` is `primary` (`data/backups`, the one the schedule writes) or `legacy` (`data/.backups`, which deploys still write to and nothing used to rotate) — each keeps its own newest `keep`, not a shared budget. `400` on an unknown `dir`; `404` if `dir: legacy` is asked for on an instance with no legacy directory. Defaults to a dry run.
+Applies the retention count (`backup_keep_count`) to every snapshot in one directory, under every naming scheme it was ever written with. `dir` is `primary` (`data/backups`, the one the schedule writes) or `legacy` (`data/.backups`, where the manual deploy runbook copies pre-deploy snapshots and nothing used to rotate) — each keeps its own newest `keep`, not a shared budget. `400` on an unknown `dir`; `404` if `dir: legacy` is asked for on an instance with no legacy directory. Defaults to a dry run.
 
 ### Prune Archived Sessions
 ```

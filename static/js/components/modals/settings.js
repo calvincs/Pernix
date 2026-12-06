@@ -2966,10 +2966,10 @@ function _buildDatabaseLedger(database, onDone, flash) {
 }
 
 // One ledger shape, two directories. `data/backups` is where the schedule
-// writes; `data/.backups` is where it wrote before the rename, and a
-// boot-time path that was never updated still drops a database copy there on
-// every container start — so it is a live directory with nobody's retention
-// applied to it, and on a long-running box it is the bigger of the two. Same
+// writes; `data/.backups` is where it wrote before the rename, and the manual
+// deploy runbook still copies a database and settings file there before every
+// deploy — so it is a live directory with nobody's retention applied to it,
+// and on a long-running box it can be the bigger of the two. Same
 // block, same dry-run-then-confirm flow, its own `dir` on the rotate call:
 // the keep count means "the newest N in this directory", never a budget
 // pooled across both.

@@ -135,12 +135,12 @@ def backups_dir() -> Path:
 def legacy_backups_dir() -> Path:
     """The directory backups lived in before the rename: ``data/.backups``.
 
-    Nothing here ever writes to it, and yet it is not history. A boot-time
-    path that predates the rename still drops a ``sessions-<stamp>.db`` and a
-    ``settings-<stamp>.json`` into it every time the container starts, so on a
-    box that has been redeployed for a year it holds more than the live
-    directory does — 2.7 GB against 1.3 GB — under a retention count that has
-    never once been applied to it.
+    No Pernix code writes to it, and yet it is not history. The manual
+    deploy runbook copies ``sessions-<stamp>.db`` and ``settings-<stamp>.json``
+    into it before every deploy, and operators drop one-off snapshots, patches
+    and review copies beside them. So it grows with every deploy, under a
+    retention count that nothing applies to it automatically — on the box it
+    reached 2.6 GB, more than the scheduled directory held.
 
     Only meaningful when it exists: an instance that has never run an older
     version has no such directory, and callers report nothing rather than an

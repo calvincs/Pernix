@@ -178,12 +178,12 @@ def _backups_ledger(root: Path | None = None) -> dict:
 def _legacy_backups_ledger() -> dict | None:
     """The same ledger for `data/.backups`, or None when there isn't one.
 
-    Backups used to live in a dotted directory, and the rename left a
-    boot-time path behind that still writes a database copy and a settings
-    copy into the old one on every container start. So it is not a relic to
-    be migrated once and forgotten: it grows on the same schedule the deploys
-    do, under a retention count nothing was applying to it, and on the box it
-    is the larger of the two by more than a gigabyte.
+    Backups used to live in a dotted directory. No Pernix code writes there
+    now, but the manual deploy runbook still copies a database and a settings
+    file into it before every deploy, and operators leave one-off snapshots
+    beside them. So it is not a relic to be migrated once and forgotten: it
+    grows on the same schedule the deploys do, under a retention count
+    nothing applies to it automatically.
 
     None rather than a zeroed block when the directory is absent — most
     instances have never had one, and a ledger row for a path that does not
@@ -257,8 +257,8 @@ async def rotate_backups(body: dict = {}):
     dialog names.
 
     `dir` picks which of the two directories to sweep — "primary" (the one
-    the schedule writes) or "legacy" (`data/.backups`, which deploys still
-    write and nothing has ever rotated). Each keeps its own newest `keep`;
+    the schedule writes) or "legacy" (`data/.backups`, which the deploy runbook still
+    writes to and nothing has ever rotated). Each keeps its own newest `keep`;
     the count is not a budget shared between them. An unknown name is a 400
     rather than a silent fall back to the primary, because the one thing this
     endpoint must never do is delete from a directory the caller did not name.
