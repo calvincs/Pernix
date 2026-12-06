@@ -46,19 +46,25 @@ def test_http_context_is_unchanged(monkeypatch):
 def test_own_https_url_maps_to_the_blocked_text(monkeypatch):
     monkeypatch.setattr(settings, "network_enabled", True)
     monkeypatch.setattr(settings, "port", OWN)
-    msg = web._own_tunnel_error(f"https://localhost:{OWN}/workspace/page.html")
-    assert msg.startswith("Error: Blocked: localhost:8090/workspace/page.html is the harness's own server.")
+    msg = web._own_tunnel_error(f"https://localhost:{OWN}/api/x")
+    assert msg.startswith("Error: Blocked: localhost:8090/api/x is the harness's own server.")
+    # It names the URL form that works (2026-12-06: the browser answers
+    # workspace files from disk, over http or https).
+    assert "localhost:8090/workspace/<file> (http or https)" in msg
     assert "file_read or view_image" in msg
-    # No example URL the browser could not open.
-    assert "for example" not in msg
     assert web._own_tunnel_error("https://example.org/") is None
-    assert web._own_tunnel_error(f"http://localhost:{OWN}/workspace/page.html") is None
+    assert web._own_tunnel_error(f"http://localhost:{OWN}/api/x") is None
+    # A workspace file never reaches the tunnel, so it never gets this error.
+    assert web._own_tunnel_error(f"https://localhost:{OWN}/workspace/page.html") is None
 
 
-def test_http_refusal_keeps_its_example(monkeypatch):
-    monkeypatch.setattr(settings, "network_enabled", False)
+@pytest.mark.parametrize("network", [True, False])
+def test_refusal_names_the_working_url_in_both_modes(monkeypatch, network):
+    monkeypatch.setattr(settings, "network_enabled", network)
     monkeypatch.setattr(settings, "port", OWN)
-    assert "for example localhost:8090/workspace/<file>" in web._own_server_refusal(f"http://localhost:{OWN}/api/x")
+    msg = web._own_server_refusal(f"http://localhost:{OWN}/api/x")
+    assert "http_get, browse_web and browser open localhost:8090/workspace/<file> (http or https)" in msg
+    assert "its API and other pages are not." in msg
 
 
 @pytest.fixture
@@ -81,4 +87,5 @@ def test_refused_tunnel_to_the_own_port_says_blocked_and_what_to_use(proxy, monk
             data += chunk
     status = data.split(b"\r\n", 1)[0]
     assert status.startswith(b"HTTP/1.1 403 Blocked: 127.0.0.1:8090 is the harness's own server")
+    assert b"localhost:8090/workspace/<file> (http or https)" in data
     assert b"file_read or view_image" in data

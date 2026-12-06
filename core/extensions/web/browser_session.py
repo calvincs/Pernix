@@ -364,7 +364,7 @@ async def _listing(ids: list[str]) -> str:
 async def _open(
     owner: str, url: str, width: int, height: int, out_root: Path, allow_loopback: bool, proxy_url: str
 ) -> dict:
-    from core.extensions.web import _browser_proxy, _get_browser_async
+    from core.extensions.web import _browser_proxy, _fulfill_own_file, _get_browser_async, _own_file_path
 
     browser = await _get_browser_async()
     # All traffic goes through the egress proxy (see _browser_proxy); service
@@ -382,8 +382,14 @@ async def _open(
         sess = _PageSession(page_id, owner, context, page, out_root / ".browser" / page_id)
         sess.watch(page)
 
+        # Workspace files on the own server are answered from disk (the
+        # browser cannot reach that server itself; see _own_file_path), from
+        # the same root this page's screenshots go under.
         async def _route(route, request):
-            if _host_blocked(sess, request.url, allow_loopback):
+            rel = _own_file_path(request.url)
+            if rel is not None:
+                await _fulfill_own_file(route, out_root, rel)
+            elif _host_blocked(sess, request.url, allow_loopback):
                 sess.blocked_requests += 1
                 await route.abort("blockedbyclient")
             else:
@@ -424,8 +430,12 @@ async def _open(
 async def _goto(sess: _PageSession, url: str, allow_loopback: bool, opened: bool = False) -> dict:
     timeout_ms = int(settings.browser_timeout) * 1000
     note = f"opened; use id='{sess.id}' with the other actions" if opened else ""
+    from core.extensions.web import _own_file_path
+
     try:
-        await sess.page.goto(url, wait_until="domcontentloaded", timeout=timeout_ms)
+        response = await sess.page.goto(url, wait_until="domcontentloaded", timeout=timeout_ms)
+        if response is not None and response.status >= 400 and _own_file_path(url) is not None:
+            note = (note + "; " if note else "") + f"the workspace file was not served (HTTP {response.status})"
     except Exception as e:
         err = str(e)
         if "timeout" not in err.lower():
@@ -440,7 +450,7 @@ async def _goto(sess: _PageSession, url: str, allow_loopback: bool, opened: bool
         await sess.page.wait_for_load_state("networkidle", timeout=min(timeout_ms, 5000))
     except Exception:
         pass
-    if _host_blocked(sess, sess.page.url, allow_loopback):
+    if _own_file_path(sess.page.url) is None and _host_blocked(sess, sess.page.url, allow_loopback):
         from core.extensions.web import _own_server_refusal, _own_server_target
 
         landed = sess.page.url
@@ -679,7 +689,7 @@ def browser(
     allow_loopback = _loopback_allowed()
     if action in ("open", "goto"):
         try:
-            url = _validate_url(url, allow_loopback=allow_loopback)
+            url = _validate_url(url, allow_loopback=allow_loopback, own_files=True)
         except ValueError as e:
             return f"Error: {e}"
 

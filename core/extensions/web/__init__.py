@@ -531,14 +531,18 @@ def http_get(url: str, _context: dict | None = None):
     """
     allow_loopback = _loopback_allowed()
     try:
-        url = _validate_url(url, allow_loopback=allow_loopback)
+        url = _validate_url(url, allow_loopback=allow_loopback, own_files=True)
     except ValueError as e:
         return _fetch_outcome(f"Error: {e}", "refused", url, source_complete=False)
+    if _own_file_path(url) is not None:
+        # The harness's own workspace file: read from disk, no network hop.
+        return _own_file_fetch(url, _own_files_root(_context))
     import httpx
 
     from core.extensions.web import egress_proxy
 
-    # Every hop but the own /workspace/ one goes through the egress proxy,
+    # Every hop goes through the egress proxy (own workspace files never get
+    # here: they are read from disk above),
     # which resolves the name once and connects to the address it checked.
     # No proxy, no fetch: falling back to a direct connection would bring
     # back the check-then-connect gap the proxy exists to close.
@@ -583,12 +587,11 @@ def http_get(url: str, _context: dict | None = None):
             # the environment (httpx mounts it for all://), so nothing in the
             # environment can route a hop around the proxy. TLS still runs
             # end to end through the CONNECT tunnel: `verify` is unchanged.
-            direct = _own_server_target(url) == "workspace"
             with (
                 httpx.Client(
                     follow_redirects=False,
                     verify=_own_tls_verify(url),
-                    proxy=None if direct else proxy_url,
+                    proxy=proxy_url,
                 ) as client,
                 client.stream("GET", url, timeout=op) as resp,
             ):
@@ -599,7 +602,9 @@ def http_get(url: str, _context: dict | None = None):
                     location = resp.headers.get("location")
                     if not location:
                         break
-                    url = _validate_url(urljoin(url, location), allow_loopback=allow_loopback)
+                    url = _validate_url(urljoin(url, location), allow_loopback=allow_loopback, own_files=True)
+                    if _own_file_path(url) is not None:
+                        return _own_file_fetch(url, _own_files_root(_context))
                     continue
                 resp.raise_for_status()
 
@@ -892,13 +897,10 @@ def _own_server_refusal(url: str) -> str:
 
     parts = urlsplit(url)
     port = getattr(settings, "port", None)
-    # Under https the browser's tunnel to this address is refused (the proxy
-    # cannot see the path inside it), so no workspace URL is offered as an
-    # example the agent could not open.
-    example = "" if getattr(settings, "network_enabled", False) else f" (for example localhost:{port}/workspace/<file>)"
     return (
         f"Blocked: {parts.hostname}:{port}{parts.path or '/'} is the harness's own server. "
-        f"Only /workspace/ paths on its own address are reachable{example}; its API and other pages are not."
+        f"Only /workspace/ paths on its own address are reachable: http_get, browse_web and browser open "
+        f"localhost:{port}/workspace/<file> (http or https); its API and other pages are not."
     )
 
 
@@ -907,17 +909,192 @@ def _own_tunnel_error(url: str) -> str | None:
 
     The egress proxy refuses a CONNECT tunnel to the own port, and Chromium
     reports that as a bare tunnel failure that reads like a network fault.
-    Returns None for any other URL.
+    Workspace files never reach the tunnel (the browser serves them from disk,
+    _own_file_path), so this names the form that works. Returns None for any
+    other URL, a workspace file included.
     """
     try:
-        if urlparse(url).scheme != "https" or not _own_server_target(url):
+        if urlparse(url).scheme != "https" or not _own_server_target(url) or _own_file_path(url) is not None:
             return None
     except ValueError:
         return None
-    return (
-        f"Error: {_own_server_refusal(url)} The browser cannot open this server's own https address; "
-        "use file_read or view_image for workspace files."
-    )
+    return f"Error: {_own_server_refusal(url)} For a file's text, use file_read or view_image."
+
+
+# --- Workspace files in the browser ------------------------------------------
+# The web tools cannot reach their own server's files over the network: in
+# network mode the server speaks only TLS and the egress proxy refuses a tunnel
+# to it (it cannot see the path inside one), and every .html page redirects to
+# a /wsview/<grant>/ link that the proxy refuses as well. So the web tools
+# answer /workspace/<file> and /wsview/<grant>/<file> on the own origin
+# themselves, from disk (the browsers with a context route, http_get before
+# its hop): the request never leaves the process, so no grant and no network
+# path is needed. Resolution and checks
+# are file_read's (the session's workspace root, no escape, protected names),
+# and the headers are the server's, so a page behaves here as it does there.
+
+_OWN_FILE_CAP = 64 * 1024 * 1024
+_VIEW_PREFIX = "/wsview/"
+
+
+def _own_file_path(url: str) -> str | None:
+    """The workspace-relative path a browser request for an own-server file
+    names, or None when the URL is anything else.
+
+    Own server: http or https, a loopback name, the harness's port. Paths:
+    /workspace/<file> and /wsview/<grant>/<file>, judged like any /workspace/
+    path (_is_workspace_path: no dot segments, doubled slashes, backslashes or
+    control characters, after decoding). The grant is not checked: the request
+    is answered from the session's own workspace and never reaches the server.
+    """
+    from urllib.parse import unquote, urlsplit
+
+    try:
+        parts = urlsplit(url)
+        if (parts.scheme or "").lower() not in ("http", "https"):
+            return None
+        port = parts.port or _DEFAULT_PORTS.get(parts.scheme.lower())
+    except ValueError:
+        return None
+    host = (parts.hostname or "").rstrip(".")
+    if not host or not _is_self_loopback(host, port):
+        return None
+    raw = parts.path
+    if raw.startswith("/workspace/"):
+        rest = raw[len("/workspace/") :]
+    elif raw.startswith(_VIEW_PREFIX):
+        grant, sep, rest = raw[len(_VIEW_PREFIX) :].partition("/")
+        if not sep or not grant:
+            return None
+    else:
+        return None
+    if not rest or not _is_workspace_path("/workspace/" + rest):
+        return None
+    return unquote(rest)
+
+
+def _own_files_root(ctx: dict | None = None):
+    """The workspace root own-server file requests resolve against: the
+    session's sandbox override when it has one, else the tool call's
+    workspace (the same root file_read uses). Call on the tool's thread."""
+    from pathlib import Path
+
+    from core.tools import paths
+
+    override = (ctx or {}).get("workspace_override")
+    if override:
+        return Path(override).resolve()
+    return paths.workspace()
+
+
+def _own_file_headers(suffix: str) -> dict:
+    """Content type plus the security headers the server sends with a
+    workspace file (api/routers/workspace.py _serve_sandboxed)."""
+    import mimetypes
+
+    from api.routers.workspace import _CONTENT_TYPES, WORKSPACE_SANDBOX_CSP
+
+    ctype = _CONTENT_TYPES.get(suffix) or mimetypes.guess_type("x" + suffix)[0] or "application/octet-stream"
+    if ctype.startswith("text/") and "charset" not in ctype:
+        ctype += "; charset=utf-8"
+    headers = {
+        "Content-Type": ctype,
+        "Content-Security-Policy": WORKSPACE_SANDBOX_CSP,
+        "Cross-Origin-Embedder-Policy": "credentialless",
+        "X-Content-Type-Options": "nosniff",
+        "Referrer-Policy": "no-referrer",
+        "Cache-Control": "no-store",
+    }
+    if suffix == ".pdf":
+        # As on the server: Chrome's PDF viewer will not run sandboxed.
+        del headers["Content-Security-Policy"]
+    return headers
+
+
+def _own_file_refusal(status: int, text: str) -> dict:
+    return {
+        "status": status,
+        "headers": {
+            "Content-Type": "text/plain; charset=utf-8",
+            "X-Content-Type-Options": "nosniff",
+            "Cache-Control": "no-store",
+        },
+        "body": text.encode(),
+    }
+
+
+def _own_file_response(root, rel: str, cap: int | None = None) -> dict:
+    """status / headers / body for one own-server file request. Blocking."""
+    from core.tools import paths
+
+    cap = _OWN_FILE_CAP if cap is None else cap
+    try:
+        root = root.resolve()
+        target = (root / rel).resolve()
+        if not target.is_relative_to(root):
+            return _own_file_refusal(403, f"Refused: /workspace/{rel} is outside the workspace.")
+        paths.check_protected(target, [root])
+    except ValueError as e:
+        return _own_file_refusal(403, f"Refused: {e}")
+    except OSError:
+        return _own_file_refusal(404, f"Not found: /workspace/{rel}")
+    try:
+        if not target.is_file():
+            return _own_file_refusal(404, f"Not found: /workspace/{rel}")
+        size = target.stat().st_size
+        if size > cap:
+            return _own_file_refusal(
+                413,
+                f"Refused: /workspace/{rel} is {size:,} bytes, over the web tools' {cap:,}-byte cap "
+                "for workspace files. Check it with file_read or bash instead.",
+            )
+        with open(target, "rb") as fh:
+            body = fh.read(cap + 1)
+    except OSError as e:
+        return _own_file_refusal(404, f"Not found: /workspace/{rel} ({e.strerror or e})")
+    if len(body) > cap:  # grew after the stat
+        return _own_file_refusal(413, f"Refused: /workspace/{rel} is over the web tools' {cap:,}-byte cap.")
+    return {"status": 200, "headers": _own_file_headers(target.suffix.lower()), "body": body}
+
+
+def _own_file_fetch(url: str, root):
+    """http_get's answer for an own-server workspace file, from disk.
+
+    Same checks as the browsers (_own_file_response), then the same rules as
+    a network response: non-text types are refused, the body is clipped to
+    the fetch cap with the usual acquisition note.
+    """
+    rel = _own_file_path(url) or ""
+    resp = _own_file_response(root, rel)
+    if resp["status"] != 200:
+        reason = resp["body"].decode("utf-8", "replace")
+        return _fetch_outcome(
+            f"Error fetching {url}: {reason}",
+            "error" if resp["status"] == 404 else "refused",
+            url,
+            source_complete=False,
+        )
+    ctype = resp["headers"]["Content-Type"].split(";")[0].strip().lower()
+    if not (ctype.startswith("text/") or ctype in _TEXTUAL_CONTENT_TYPES or ctype == "image/svg+xml"):
+        return _fetch_outcome(
+            f"Error fetching {url}: content-type {ctype} is not text; use view_image for a picture",
+            "refused",
+            url,
+            source_complete=False,
+        )
+    body = resp["body"]
+    cap = int(settings.max_fetch_size)
+    stop_reason, stop_status = "", ""
+    if len(body) > cap:
+        stop_reason, stop_status = f"the {cap:,}-byte fetch cap", "capped"
+        body = body[: cap + 1]
+    return _finish_fetch(url, body.decode("utf-8", "replace"), cap, stop_reason, stop_status, str(len(resp["body"])))
+
+
+async def _fulfill_own_file(route, root, rel: str) -> None:
+    """Answer a routed own-server file request from disk."""
+    resp = await _asyncio_mod.to_thread(_own_file_response, root, rel)
+    await route.fulfill(status=resp["status"], headers=resp["headers"], body=resp["body"])
 
 
 def _request_refused(url: str, allow_loopback: bool, cache: dict | None = None) -> bool:
@@ -965,8 +1142,12 @@ def _browser_proxy(proxy_url: str) -> dict:
     return {"server": proxy_url}
 
 
-def _validate_url(url: str, *, allow_loopback: bool = False) -> str:
-    """Validate and normalize URL. Raises ValueError for invalid/dangerous URLs."""
+def _validate_url(url: str, *, allow_loopback: bool = False, own_files: bool = False) -> str:
+    """Validate and normalize URL. Raises ValueError for invalid/dangerous URLs.
+
+    own_files: the caller is a browser tool that answers own-server workspace
+    files from disk (_own_file_path), so those URLs pass, /wsview/ ones too.
+    """
     url = url.strip()
     if not url:
         raise ValueError("Empty URL")
@@ -983,6 +1164,8 @@ def _validate_url(url: str, *, allow_loopback: bool = False) -> str:
     if not parsed.netloc:
         raise ValueError("Invalid URL: missing domain")
 
+    if own_files and _own_file_path(url) is not None:
+        return url
     # The harness's own server first: its /workspace/ files are reachable in
     # both modes, everything else on it is refused in both modes (localhost
     # mode allows loopback, but has no token at all in front of the API).
@@ -1003,8 +1186,17 @@ def _validate_url(url: str, *, allow_loopback: bool = False) -> str:
 _MAX_HTML_BYTES = 5_000_000
 
 
-async def _browse_and_extract_async(url: str, allow_loopback: bool, ctx: dict | None, proxy_url: str = "") -> str:
-    """Full nav + content extraction as one coroutine. Runs on the FastAPI loop."""
+async def _browse_and_extract_async(
+    url: str, allow_loopback: bool, ctx: dict | None, proxy_url: str = "", files_root=None
+) -> str:
+    """Full nav + content extraction as one coroutine. Runs on the FastAPI loop.
+
+    files_root: the workspace own-server file requests are answered from
+    (_own_files_root, worked out on the tool's thread, where the session's
+    workspace is known).
+    """
+    if files_root is None:
+        files_root = _own_files_root(ctx)
     if not proxy_url:
         from core.extensions.web import egress_proxy
 
@@ -1058,30 +1250,41 @@ async def _browse_and_extract_async(url: str, allow_loopback: bool, ctx: dict | 
             pass
 
         # SSRF: intercept requests to block navigation to internal hosts.
-        # The harness's own port is reachable only at /workspace/ paths, so a
-        # workspace page's subresources load and a fetch to its API does not.
+        # The harness's own port answers only workspace files, from disk
+        # (_own_file_path), so a workspace page's subresources load and a
+        # fetch to its API does not. On the context, so a popup is covered.
         async def _ssrf_route_handler(route, request):
-            if _request_refused(request.url, allow_loopback):
+            rel = _own_file_path(request.url)
+            if rel is not None:
+                await _fulfill_own_file(route, files_root, rel)
+            elif _request_refused(request.url, allow_loopback):
                 await route.abort("blockedbyclient")
             else:
                 await route.continue_()
 
-        await page.route("**/*", _ssrf_route_handler)
+        await context.route("**/*", _ssrf_route_handler)
 
-        await page.goto(url, wait_until="domcontentloaded", timeout=timeout_ms)
+        response = await page.goto(url, wait_until="domcontentloaded", timeout=timeout_ms)
+        if response is not None and response.status >= 400 and _own_file_path(url) is not None:
+            try:
+                reason = (await response.text()).strip()[:400]
+            except Exception:
+                reason = f"HTTP {response.status}"
+            return f"Error: {reason}"
         try:
             await page.wait_for_load_state("networkidle", timeout=min(timeout_ms, 10_000))
         except Exception:
             pass
 
         final_url = page.url
-        try:
-            if _own_server_target(final_url) == "refused":
-                return f"Error: {_own_server_refusal(final_url)}"
-        except ValueError:
-            return f"Error: Redirect to blocked address: {final_url[:200]}"
-        if _request_refused(final_url, allow_loopback):
-            return f"Error: Redirect to blocked internal address: {urlparse(final_url).hostname}"
+        if _own_file_path(final_url) is None:
+            try:
+                if _own_server_target(final_url) == "refused":
+                    return f"Error: {_own_server_refusal(final_url)}"
+            except ValueError:
+                return f"Error: Redirect to blocked address: {final_url[:200]}"
+            if _request_refused(final_url, allow_loopback):
+                return f"Error: Redirect to blocked internal address: {urlparse(final_url).hostname}"
 
         html = await page.content()
         title = await page.title()
@@ -1218,9 +1421,10 @@ def browse_web(url: str, _context: dict | None = None) -> str:
     allow_loopback = _loopback_allowed()
 
     try:
-        url = _validate_url(url, allow_loopback=allow_loopback)
+        url = _validate_url(url, allow_loopback=allow_loopback, own_files=True)
     except ValueError as e:
         return f"Error: {e}"
+    files_root = _own_files_root(_context)
 
     # Started here, on the tool's worker thread, so the first start never
     # blocks the server's loop. No proxy, no browsing (see http_get).
@@ -1240,7 +1444,7 @@ def browse_web(url: str, _context: dict | None = None) -> str:
     if loop is None:
         return "Error: browse_web requires the event loop context. Internal error."
 
-    coro = _browse_and_extract_async(url, allow_loopback, _context, proxy_url)
+    coro = _browse_and_extract_async(url, allow_loopback, _context, proxy_url, files_root)
     try:
         fut = _asyncio.run_coroutine_threadsafe(coro, loop)
     except RuntimeError as e:
@@ -1348,8 +1552,9 @@ def register(reg) -> None:
                 "'## Console Output' section with any JS errors/warnings the page "
                 "logged (empty if none). Use this for JS-heavy sites, SPAs, or "
                 "pages http_get returns garbled content for. "
-                "You can browse workspace files yourself at the server's own "
-                "base URL + /workspace/<file> (see [SERVER CONTEXT]) to verify "
+                "You can browse workspace files yourself at "
+                "localhost:<port>/workspace/<file> (http or https; port in "
+                "[SERVER CONTEXT]; read from the workspace directly) to verify "
                 "rendering and catch console errors without spinning up your own "
                 "server. That localhost address is for you only: when sharing a "
                 "file with the user, write a relative link like "

@@ -60,6 +60,10 @@ def test_http_get_reads_an_own_page_behind_a_ca_signed_leaf(ca_signed_cert, monk
     try:
         port = server.server_address[1]
         monkeypatch.setattr("config.settings.port", port)
+        # Since 2026-12-06 http_get reads own /workspace/ files from disk, so
+        # point it at the served folder; the pinned-context tests below keep
+        # the certificate rule covered.
+        monkeypatch.setattr("core.extensions.web._own_files_root", lambda ctx=None: root / "workspace")
         text, status = http_get(f"https://localhost:{port}/workspace/article.html")
         assert status["fetch_status"] in ("ok", "capped"), text
         assert "Leaf Title 7713" in text
