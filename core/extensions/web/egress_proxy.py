@@ -334,9 +334,10 @@ async def _handle(cr: asyncio.StreamReader, cw: asyncio.StreamWriter) -> None:
                 # Say what to do instead: the agent reads this, and a bare
                 # tunnel failure reads like a network fault worth retrying.
                 refusal = (
-                    f"Blocked: {host}:{port} is the harness's own server; only plain-http /workspace/ paths "
-                    "are reachable there, and a tunnel to it is refused because the path inside cannot be "
-                    "checked. Use file_read or view_image for workspace files."
+                    f"Blocked: {host}:{port} is the harness's own server; a tunnel to it is refused because "
+                    "the path inside cannot be checked. browse_web and browser open its workspace files at "
+                    f"localhost:{port}/workspace/<file> (http or https) without the network; "
+                    "for a file's text use file_read or view_image."
                 )
             if refusal:
                 _reply(cw, 403, refusal)
