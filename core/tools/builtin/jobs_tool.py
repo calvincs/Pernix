@@ -660,8 +660,9 @@ def job_start(
     return (
         f"Job started: {job_id} (pid {proc.pid}, wall cap {timeout_s}s).\n"
         f"[cwd: {job_cwd}]\n"
-        f"It runs detached — keep working on something else. You get a notice when "
-        f"it ends; job_status('{job_id}', wait_s=...) waits for it, job_tail('{job_id}') "
+        f"It runs detached — keep working on something else. A notice arrives at the start "
+        f"of your next round after it ends (no wake-up once your turn is over); if nothing "
+        f"else is left, job_status('{job_id}', wait_s=...) waits for it, job_tail('{job_id}') "
         f"reads the output. Output streams to {log_path}."
     )
 
@@ -849,7 +850,8 @@ def register(reg) -> None:
             "may take over about a minute: renders, media jobs (ffmpeg, transcription), "
             "builds, downloads, solvers, dataset crunching. The job survives the end of your "
             "turn; output streams to a log file. Returns a job_id — keep working on "
-            "something else: you get a notice when it ends. job_status(job_id, wait_s=N) "
+            "something else: a notice arrives at the start of your next round after it ends "
+            "(there is no wake-up once your turn is over). job_status(job_id, wait_s=N) "
             "waits for it when nothing else is left; job_tail(job_id) reads the output. Wall-clock capped "
             "(default 2h, exit 124 on timeout); same memory cap and same "
             "command policy as bash. Print progress lines in your command so "

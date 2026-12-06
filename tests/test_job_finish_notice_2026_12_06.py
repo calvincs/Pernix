@@ -202,10 +202,10 @@ def test_registration_covers_the_longest_wait_and_keeps_order():
     assert status["timeout"] > settings.jobs_status_max_wait_s
     assert "wait_s" in status["parameters"]["properties"]
     start = calls[0]["description"]
-    assert "over about a minute" in start and "notice when it ends" in start
+    assert "over about a minute" in start and "start of your next round after it ends" in start
 
 
 def test_job_start_result_says_a_notice_comes():
     ctx = _ctx()
     out = jobs_tool.job_start("true", _context=ctx)
-    assert "notice when it ends" in out and "wait_s" in out
+    assert "start of your next round after it ends" in out and "wait_s" in out
