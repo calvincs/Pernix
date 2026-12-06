@@ -317,3 +317,59 @@ def tight_budget():
         )
 
     return _budget
+
+
+# ---------------------------------------------------------------------------
+# Workspace venv: build once per worker, copy per test
+# ---------------------------------------------------------------------------
+# build_shell_env creates <workspace>/.venv when it is missing, and every test
+# that runs bash, a job or the terminal gets a fresh workspace. `python -m
+# venv` (with pip) took ~1.7 s each and was the largest cost of the suite.
+# Tests get a hard-linked copy of one template venv instead. Tests that check
+# the real creation call use the `real_venv_creation` fixture.
+
+_REAL_CREATE_VENV = None
+
+
+@pytest.fixture(scope="session")
+def _template_venv(tmp_path_factory):
+    import subprocess
+    import sys
+
+    path = tmp_path_factory.mktemp("template-venv") / ".venv"
+    subprocess.run([sys.executable, "-m", "venv", str(path)], capture_output=True, timeout=120, check=True)
+    return path
+
+
+@pytest.fixture(autouse=True)
+def fast_workspace_venv(request, monkeypatch, _template_venv):
+    import os
+    import shutil
+
+    from core.tools import paths
+
+    global _REAL_CREATE_VENV
+    if _REAL_CREATE_VENV is None:
+        _REAL_CREATE_VENV = paths._create_venv
+    if "real_venv_creation" in request.fixturenames:
+        return
+
+    def _link_or_copy(src, dst):
+        try:
+            os.link(src, dst)
+        except OSError:
+            shutil.copy2(src, dst)
+
+    def _copy_template(venv_dir):
+        shutil.copytree(_template_venv, venv_dir, symlinks=True, copy_function=_link_or_copy, dirs_exist_ok=True)
+
+    monkeypatch.setattr(paths, "_create_venv", _copy_template)
+
+
+@pytest.fixture
+def real_venv_creation(monkeypatch):
+    """Opt out of the template copy: build_shell_env runs `python -m venv`."""
+    from core.tools import paths
+
+    if _REAL_CREATE_VENV is not None:
+        monkeypatch.setattr(paths, "_create_venv", _REAL_CREATE_VENV)

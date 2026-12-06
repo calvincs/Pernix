@@ -609,6 +609,15 @@ def _share_packages_with(venv_dir: Path) -> None:
         logger.debug("shared packages link failed for %s: %s", venv_dir, e)
 
 
+def _create_venv(venv_dir: Path) -> None:
+    """Create the workspace venv. One function so tests can swap in a copy
+    of a venv built once per run (`python -m venv` costs ~1.7 s each)."""
+    import subprocess
+    import sys
+
+    subprocess.run([sys.executable, "-m", "venv", str(venv_dir)], capture_output=True, timeout=60)
+
+
 def build_shell_env(workspace_root: Path | None = None, run_dir: Path | None = None) -> dict[str, str]:
     """Environment for a shell the agent launches — the bash tool and the
     background-job runner alike.
@@ -621,8 +630,6 @@ def build_shell_env(workspace_root: Path | None = None, run_dir: Path | None = N
     the sandbox PATH/HOME/VIRTUAL_ENV.
     """
     import os
-    import subprocess
-    import sys
 
     ws = workspace() if workspace_root is None else workspace_root
     home = workspace_home() if run_dir is None else run_dir
@@ -630,7 +637,7 @@ def build_shell_env(workspace_root: Path | None = None, run_dir: Path | None = N
     # Ensure workspace venv exists for Python/pip isolation
     venv_dir = ws / ".venv"
     if not (venv_dir / "bin" / "python").exists():
-        subprocess.run([sys.executable, "-m", "venv", str(venv_dir)], capture_output=True, timeout=60)
+        _create_venv(venv_dir)
         _share_packages_with(venv_dir)
 
     # Build environment based on configured mode

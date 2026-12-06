@@ -98,7 +98,7 @@ def test_bash_and_jobs_share_one_env_builder(workspace, monkeypatch):
     assert captured["env"]["VIRTUAL_ENV"] == job_env["VIRTUAL_ENV"]
 
 
-def test_build_shell_env_creates_a_missing_venv(tmp_path, monkeypatch):
+def test_build_shell_env_creates_a_missing_venv(tmp_path, monkeypatch, real_venv_creation):
     """The venv-ensure moved with the env build; a fresh workspace must still
     come up with a usable interpreter directory."""
     ws = tmp_path / "fresh"
