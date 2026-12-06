@@ -27,6 +27,7 @@ from core.context.compaction import (
     reasoning_echo_floor,
     reasoning_echo_window,
     reasoning_source,
+    stub_row,
 )
 from core.context.tokens import get_estimator, model_factor
 from core.llm import reasoning as reasoning_mod
@@ -1285,6 +1286,78 @@ def _stepwise_view_prune(history: list[dict], history_chars: int, pressure_chars
     return result
 
 
+def _prior_turn_prune(history: list[dict], turn_user_msg_id: int | None, kept_ids: set[int], is_injected) -> list[dict]:
+    """Stub the bulk of finished turns, regardless of pressure.
+
+    A follow-up turn used to start with every step of the finished run. The
+    run boundary already drops that run's thinking, so the prompt cache is
+    cold there anyway; its old tool results and call bodies are dead weight.
+
+    Turn boundaries are the user rows that are not injected corrections
+    (same rule as reasoning_echo_floor). Rows before the live turn's root
+    are stubbed the way view pruning stubs them (`stub_row`), except: the
+    newest `view_prune_keep_recent` rows overall (so a goal continuation
+    keeps its recent results; the window moves in blocks, as in
+    _stepwise_view_prune), user rows, pinned rows, kept-id rows, and each
+    finished turn's last assistant row. A pure function of the rows.
+    """
+    if not bool(getattr(settings, "view_prune_prior_turns", True)):
+        return history
+    root_idx = -1
+    if turn_user_msg_id is not None:
+        root_idx = next(
+            (i for i, m in enumerate(history) if m.get("role") == "user" and m.get("id") == turn_user_msg_id), -1
+        )
+    if root_idx < 0:
+        root_idx = max(
+            (i for i, m in enumerate(history) if m.get("role") == "user" and not is_injected(m)),
+            default=-1,
+        )
+    if root_idx <= 0:
+        return history
+
+    keep_recent = max(0, int(getattr(settings, "view_prune_keep_recent", 30)))
+    min_chars = int(getattr(settings, "view_prune_min_chars", 2000))
+    try:
+        step_frac = float(getattr(settings, "view_prune_step", VIEW_PRUNE_STEP))
+    except (TypeError, ValueError):
+        step_frac = VIEW_PRUNE_STEP
+    block = max(1, int(keep_recent * min(step_frac, 0.9))) if step_frac > 0 else 1
+    real = [i for i, m in enumerate(history) if m.get("role") != "system"]
+    q = max(0, ((len(real) - keep_recent) // block) * block)
+    protect_from = real[q] if q < len(real) else len(history)
+    limit = min(root_idx, protect_from)
+    if limit <= 0:
+        return history
+
+    # Each finished turn's last assistant row stays whole: it is the answer
+    # the user saw, or where the run stopped.
+    last_reply: set[int] = set()
+    current = -1
+    for i in range(root_idx):
+        m = history[i]
+        if m.get("role") == "user" and not is_injected(m):
+            if current >= 0:
+                last_reply.add(current)
+            current = -1
+        elif m.get("role") == "assistant":
+            current = i
+    if current >= 0:
+        last_reply.add(current)
+
+    result = list(history)
+    for i in range(limit):
+        m = history[i]
+        if i in last_reply or m.get("role") not in ("tool", "assistant") or _is_pinned(m):
+            continue
+        if m.get("id") in kept_ids:
+            continue
+        stubbed = stub_row(m, min_chars)
+        if stubbed is not None:
+            result[i] = stubbed
+    return result
+
+
 def _view_chars(m: dict) -> int:
     """The chars of a row that view pruning sees: content plus tool calls.
 
@@ -1732,6 +1805,12 @@ def compile_context(
 
     def _echoes(m: dict) -> bool:
         return _echo_eligible(m) and (_echo_window is None or m.get("id") in _echo_window)
+
+    # Finished turns lose their bulk first, pressure or not.
+    history = _prior_turn_prune(history, turn_user_msg_id, kept_ids, _is_injected)
+    _prior_n = sum(1 for m in history if m.get("_view_pruned"))
+    if _prior_n:
+        logger.info("Prior-turn pruning stubbed %d rows of finished turns for %s", _prior_n, session_id)
 
     # Content plus tool-call arguments (a file_write body is as large as any
     # tool result), never echoed thinking: see _view_chars.

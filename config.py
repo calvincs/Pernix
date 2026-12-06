@@ -268,6 +268,10 @@ class Settings:
     view_prune_min_chars: int = 2000
     # Counted over content plus tool-call arguments, never echoed thinking.
     view_prune_pressure: float = 0.4
+    # Stub old tool results and call bodies of finished turns at the start
+    # of a new turn, regardless of pressure (the newest
+    # view_prune_keep_recent rows, user rows and each turn's last reply stay).
+    view_prune_prior_turns: bool = True
     # Inside the echo scope only the newest rows that carry thinking echo it,
     # the cut moving in whole steps of this many rows (so N to 2N - 1 echo,
     # and the prompt changes at the cut once every N rounds). 0 = no limit.
