@@ -892,6 +892,88 @@ def _build_followup_nudge(session_id: str, content: str, attempt: int, cap: int)
     )
 
 
+# ---------------------------------------------------------------------------
+# Finished-job notice: a job_start job that ended since the last round
+# ---------------------------------------------------------------------------
+
+_JOB_NOTICE_TAIL_LINES = 5
+_JOB_NOTICE_LINE_CHARS = 200
+
+
+def _job_elapsed(job: dict) -> str:
+    """Wall time from start to finish, "?" when either end is unknown."""
+    from datetime import datetime
+
+    try:
+        start = job.get("started_at") or job.get("created_at")
+        end = job.get("finished_at")
+        if not start or not end:
+            return "?"
+        s = int((datetime.fromisoformat(str(end)) - datetime.fromisoformat(str(start))).total_seconds())
+    except (TypeError, ValueError):
+        return "?"
+    if s < 0:
+        return "?"
+    return f"{s // 60}m{s % 60:02d}s" if s >= 60 else f"{s}s"
+
+
+def _job_log_tail(log_path: str | None, n: int = _JOB_NOTICE_TAIL_LINES) -> list[str]:
+    """The last `n` non-empty lines of a job's log, each cut to a sane width."""
+    if not log_path:
+        return []
+    try:
+        with open(log_path, "rb") as fh:
+            fh.seek(0, 2)
+            size = fh.tell()
+            fh.seek(max(0, size - 16_000))
+            chunk = fh.read().decode("utf-8", errors="replace")
+    except OSError:
+        return []
+    lines = [ln.rstrip() for ln in chunk.splitlines() if ln.strip()]
+    return [ln if len(ln) <= _JOB_NOTICE_LINE_CHARS else ln[:_JOB_NOTICE_LINE_CHARS] + "…" for ln in lines[-n:]]
+
+
+def _format_job_notice(job: dict) -> str:
+    """One line per finished job: what ended, how, when, and its last output."""
+    jid = job.get("id", "?")
+    name = (job.get("name") or str(job.get("command") or "")[:40] or "").strip()
+    state = str(job.get("state") or "finished")
+    code = job.get("exit_code")
+    if code is not None:
+        how = f"exit {code}" if state in ("done", "failed") else f"{state}, exit {code}"
+    else:
+        how = state
+    tail = _job_log_tail(job.get("log_path"))
+    last = " | ".join(tail) if tail else "(no output)"
+    label = f"job {jid} {name}" if name else f"job {jid}"
+    return f"[{label} finished: {how} after {_job_elapsed(job)}; last lines: {last}; job_tail for more]"
+
+
+def _finished_job_notice(session_id: str) -> str | None:
+    """The notice for this session's jobs that ended since the last check.
+
+    Runs in a thread (DB + log reads). The jobs tool owns the bookkeeping:
+    take_finished_unnotified refreshes the session's running jobs and returns
+    the finished ones not yet reported, marking them, so each job is reported
+    once. A build without that helper reports nothing.
+    """
+    if not getattr(settings, "jobs_enabled", True):
+        return None
+    try:
+        from core.tools.builtin import jobs_tool
+
+        take = jobs_tool.take_finished_unnotified
+    except (ImportError, AttributeError):
+        return None
+    try:
+        jobs = take(session_id) or []
+    except Exception:
+        logger.debug("finished-job check failed for %s", session_id, exc_info=True)
+        return None
+    lines = [_format_job_notice(job) for job in jobs if isinstance(job, dict)]
+    return "\n".join(lines) if lines else None
+
+
 def _record_followup_outcome(session: AgentSession, session_id: str, acted: bool) -> None:
     """One aggregate ledger row: did the nudge produce tool calls?
 
@@ -2051,6 +2133,14 @@ async def run_agent(
                     session, session_id, _last_effective_model, effective_model, _baseline_model
                 )
             _last_effective_model = effective_model
+
+        # A background job (job_start) that ended since the last round gets one
+        # system row, so the agent learns about it without polling. Kept like
+        # any other row: the result is part of the record, not a one-round hint.
+        _job_notice = await asyncio.to_thread(_finished_job_notice, session_id)
+        if _job_notice:
+            await asyncio.to_thread(db.add_message, session_id, "system", _job_notice)
+            logger.info("Session %s: finished-job notice at round %d", session_id, tool_round)
 
         # Build context (resource status is dynamic — includes remaining tool rounds).
         # Both run off-loop: resource status aggregates token_usage, and
