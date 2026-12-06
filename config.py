@@ -361,6 +361,12 @@ class Settings:
     # ARC-3 campaign where blocking bash calls burned 15+ timeouts on solver
     # searches. Jobs share bash's rlimit knobs above.
     jobs_enabled: bool = True
+    # A finished job is announced to its session once, at the next round
+    # start (a `notified` marker in the job folder records it). Off: no notice.
+    jobs_finish_notice: bool = True
+    # Longest job_status(wait_s=...) block; the call returns at job end, on a
+    # user message, or on cancel, whichever comes first.
+    jobs_status_max_wait_s: int = 600
     jobs_max_concurrent: int = 3  # running jobs per session
     jobs_default_timeout_s: int = 7200  # wall-clock cap via coreutils timeout
     jobs_max_timeout_s: int = 21600  # ceiling for caller-supplied caps
