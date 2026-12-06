@@ -371,7 +371,7 @@ def test_strip_private_fields_removes_underscore_keys():
     assert out[1]["content"] == "y"
 
 
-def test_compile_context_pins_active_turn_user_message():
+def test_compile_context_pins_active_turn_user_message(tight_budget):
     """When trim is forced, the active turn's user message must survive."""
     from db import models as db
 
@@ -383,12 +383,11 @@ def test_compile_context_pins_active_turn_user_message():
     active_id = db.add_message(sid, "user", "ACTIVE_TURN_PROMPT https://example.com/needed-url")
     db.add_message(sid, "assistant", "padding " * 200)
 
-    # Force a tight budget so trim must run. 12k is the smallest budget that
-    # still leaves the 4k history floor plus a minimal output reservation once
-    # the ~4.1k system prompt and the 2k safety margin are paid for — below
-    # that compile_context now raises ContextBudgetError rather than
-    # fabricating headroom.
-    payload = compile_context(sid, context_budget=12_000, turn_user_msg_id=active_id)
+    # Force the tightest budget compile_context accepts (history floor plus a
+    # minimal output once the system prompt and safety margin are paid for);
+    # below that it raises ContextBudgetError rather than fabricating headroom.
+    budget = tight_budget(sid, turn_user_msg_id=active_id)
+    payload = compile_context(sid, context_budget=budget, turn_user_msg_id=active_id)
     survived = any(
         "ACTIVE_TURN_PROMPT" in (m.get("content") or "") if isinstance(m.get("content"), str) else False
         for m in payload.messages
@@ -446,7 +445,7 @@ def test_unstamped_injected_message_keeps_legacy_tail_position():
     )
 
 
-def test_compile_context_emits_trim_notice_when_drops_occur():
+def test_compile_context_emits_trim_notice_when_drops_occur(tight_budget):
     from db import models as db
 
     sid = db.create_session(title="NoticeTest")
@@ -458,7 +457,7 @@ def test_compile_context_emits_trim_notice_when_drops_occur():
     db.add_message(sid, "user", "second turn padding " + big)
     db.add_message(sid, "assistant", "second answer padding " + big)
 
-    payload = compile_context(sid, context_budget=12_000)
+    payload = compile_context(sid, context_budget=tight_budget(sid))
     has_notice = any(
         m.get("role") == "system" and "[Context trim notice" in (m.get("content") or "") for m in payload.messages
     )

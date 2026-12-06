@@ -291,3 +291,29 @@ def legacy_reflect(monkeypatch):
     monkeypatch.setattr("config.settings.reflect_notify", True)
     monkeypatch.setattr("config.settings.reflect_json_mode", False)
     monkeypatch.setattr("config.settings.worker_checks_enabled", False)
+
+
+@pytest.fixture
+def tight_budget():
+    """The smallest context budget compile_context accepts for a session.
+
+    Trim tests used a hard-coded 12k budget, which broke whenever the system
+    prompt grew a few tokens (or the checkout path was longer, since the path
+    appears in the prompt). Measure the real system size instead and leave
+    only the history floor, the minimum output and a little slack.
+    """
+    from core.context import compiler
+
+    def _budget(session_id: str, slack: int = 64, **kwargs) -> int:
+        probe = compiler.compile_context(session_id, **kwargs)
+        meta = probe.metadata
+        return (
+            meta.system_tokens
+            + meta.tool_schema_tokens
+            + 2000  # compile_context's safety margin
+            + compiler._HISTORY_BUDGET_FLOOR
+            + compiler._MIN_OUTPUT_TOKENS
+            + slack
+        )
+
+    return _budget

@@ -9,7 +9,7 @@ from config import settings
 from core.context.compiler import compile_context
 
 
-def test_trim_alone_requests_compaction(monkeypatch):
+def test_trim_alone_requests_compaction(monkeypatch, tight_budget):
     from db import models as db
 
     # Threshold near 1.0, so only the trim can make compaction due.
@@ -21,7 +21,7 @@ def test_trim_alone_requests_compaction(monkeypatch):
     db.add_message(sid, "user", "short follow-up question")
     db.add_message(sid, "assistant", "short answer")
 
-    payload = compile_context(sid, context_budget=12_000)
+    payload = compile_context(sid, context_budget=tight_budget(sid))
     assert payload.metadata.messages_trimmed > 0
     assert payload.needs_compaction
 
