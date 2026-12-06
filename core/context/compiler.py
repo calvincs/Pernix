@@ -914,6 +914,40 @@ def _build_goal_block(session_id: str) -> str:
     return "\n".join(lines)
 
 
+# The goal block sits in the turn briefing (or the system head), which must
+# not change during a turn: a goal created or completed mid-turn rewrote it,
+# and the inference server re-read everything after the turn's user message
+# (10k-100k+ tokens). The block is frozen per turn; a mid-turn change is told
+# in the volatile tail instead (2026-12-06).
+_FROZEN_GOAL_BLOCKS: "OrderedDict[tuple[str, int], str]" = OrderedDict()
+_FROZEN_GOAL_CAP = 512
+_FROZEN_GOAL_LOCK = threading.Lock()
+
+
+def _turn_frozen_goal_block(session_id: str, turn_user_msg_id: int | None, live_block: str) -> str:
+    """The goal block as it was on this turn's first compile."""
+    if turn_user_msg_id is None:
+        return live_block
+    key = (session_id, int(turn_user_msg_id))
+    with _FROZEN_GOAL_LOCK:
+        if key in _FROZEN_GOAL_BLOCKS:
+            _FROZEN_GOAL_BLOCKS.move_to_end(key)
+            return _FROZEN_GOAL_BLOCKS[key]
+        _FROZEN_GOAL_BLOCKS[key] = live_block
+        while len(_FROZEN_GOAL_BLOCKS) > _FROZEN_GOAL_CAP:
+            _FROZEN_GOAL_BLOCKS.popitem(last=False)
+    return live_block
+
+
+def _goal_change_note(frozen_block: str, live_block: str) -> str:
+    """Volatile-tail note for a goal that changed after the turn began."""
+    if frozen_block == live_block:
+        return ""
+    if not live_block:
+        return "[GOAL CHANGED THIS TURN] No goal is active now (it was completed or closed this turn)."
+    return "[GOAL CHANGED THIS TURN] The current goal, which replaces any goal shown earlier:\n" + live_block
+
+
 def _build_goal_burn(session_id: str) -> str:
     """Live budget burn — volatile-tail material, changes every round."""
     try:
@@ -1541,7 +1575,9 @@ def compile_context(
     # after the scout section: stable across the rounds of a turn, changing
     # only between turns. Live burn goes in the volatile tail (plan 3b) —
     # burn in the head would invalidate the cached prefix every round.
-    goal_block = _build_goal_block(session_id)
+    live_goal_block = _build_goal_block(session_id)
+    goal_block = _turn_frozen_goal_block(session_id, turn_user_msg_id, live_goal_block)
+    goal_change = _goal_change_note(goal_block, live_goal_block)
 
     # Both blocks change between turns. In the head they make the whole history
     # cold each turn (11.9 s vs 2.9 s at 67k tokens), so run-once mode moves
@@ -1562,7 +1598,9 @@ def compile_context(
     # against the system share of the budget.
     volatile_tail = _build_volatile_tail(
         resource_status,
-        goal_burn=_build_goal_burn(session_id) if goal_block else "",
+        goal_burn="\n".join(
+            part for part in (goal_change, _build_goal_burn(session_id) if live_goal_block else "") if part
+        ),
         workers_block=_build_watched_workers_block(session_id),
         ledger_block=_build_turn_ledger(session_id, turn_user_msg_id),
     )
