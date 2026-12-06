@@ -178,12 +178,19 @@ def test_old_rule_broke_the_prefix_nearly_every_round(echo_on, monkeypatch):
     assert _breaks(compiles, 15) >= 15
 
 
-def test_pressure_test_counts_echoed_thinking(echo_on, monkeypatch):
+def test_pressure_test_leaves_echoed_thinking_out(echo_on, monkeypatch):
+    """Revised 2026-12-06: the stub set follows content and tool calls only.
+
+    Echoed thinking moves with the echo window, so a pressure sum that
+    counted it stubbed and un-stubbed rows as the window stepped. The echo
+    window and its char cap bound the thinking instead.
+    """
     from db import models as db
 
     monkeypatch.setattr(settings, "view_prune_keep_recent", 2, raising=False)
     monkeypatch.setattr(settings, "view_prune_min_chars", 100, raising=False)
     monkeypatch.setattr(settings, "view_prune_pressure", 0.5, raising=False)
+    monkeypatch.setattr(settings, "view_prune_prior_turns", False, raising=False)
     sid = db.create_session()
     root = db.add_message(sid, "user", "go")
     db.add_message(
@@ -200,7 +207,7 @@ def test_pressure_test_counts_echoed_thinking(echo_on, monkeypatch):
     # 20k budget -> 40k pressure chars: content alone (~0.5k) is far below it.
     payload = _compile(sid, root, 20_000)
     tool = next(m for m in payload.messages if m["role"] == "tool")
-    assert tool["content"].startswith("[pruned")
+    assert tool["content"] == "x" * 500
 
     monkeypatch.setattr("core.llm.reasoning.echo_enabled", lambda m: False)
     payload = _compile(sid, root, 20_000)

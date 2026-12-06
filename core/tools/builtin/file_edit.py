@@ -577,6 +577,13 @@ def file_edit(path: str, old_string: str, new_string: str, replace_all: bool = F
     cap = _max_write_size()
     if len(new_string) > cap:
         return f"Error: new_string exceeds size cap ({len(new_string)} > {cap} bytes)"
+    # A pruned tool-call argument copied back would write the stub (see
+    # core.context.compaction.PRUNED_MARKER) into the file.
+    from core.context.compaction import pruned_marker_error
+
+    refused = pruned_marker_error(new_string)
+    if refused:
+        return refused
 
     try:
         resolved = _safe_path(path)
@@ -709,6 +716,12 @@ def multiedit(path: str, edits: list[dict]) -> str:
     """
     if not edits:
         return "Error: No edits provided."
+    from core.context.compaction import pruned_marker_error
+
+    for edit in edits:
+        refused = pruned_marker_error(edit.get("new_string") if isinstance(edit, dict) else None)
+        if refused:
+            return refused
 
     try:
         resolved = _safe_path(path)

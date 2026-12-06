@@ -62,16 +62,169 @@ Output an updated summary in the same JSON + prose format. Merge new information
 # ---------------------------------------------------------------------------
 
 
+# Opening of the marker that replaces the body of a pruned tool-call
+# argument. file_write and file_edit refuse content that contains it, so a
+# model copying an old call back cannot write the stub over a real file.
+PRUNED_MARKER = "\u27e6pernix-pruned"
+_ARG_PREVIEW_CHARS = 200
+
+
+def pruned_marker_error(text) -> str | None:
+    """The refusal for content that carries the pruned-argument marker, else None."""
+    if isinstance(text, str) and PRUNED_MARKER in text:
+        return (
+            "Error: this content contains a pruned-argument marker "
+            f"({PRUNED_MARKER}: ...). That text is a placeholder for an old tool-call "
+            "argument, not file content. Re-read the file (file_read) and write the real content."
+        )
+    return None
+
+
+def _stub_arg_text(text: str) -> str:
+    return (
+        f"{text[:_ARG_PREVIEW_CHARS]} {PRUNED_MARKER}: {len(text)} chars; "
+        "the file on disk / the command's output is the record\u27e7"
+    )
+
+
+def _stub_arg_value(value, min_chars: int):
+    """Stub every string over min_chars inside a tool-call argument value.
+
+    Returns (new_value, changed). Dicts and lists keep their keys and shape.
+    A long string that is itself JSON (a call wrapped in `use_tool` whose
+    `arguments` is a JSON string) is stubbed inside and re-serialized, so it
+    stays valid JSON with the same keys. Already-stubbed text is left alone.
+    """
+    if isinstance(value, dict):
+        changed = False
+        out = {}
+        for k, v in value.items():
+            nv, c = _stub_arg_value(v, min_chars)
+            out[k] = nv
+            changed = changed or c
+        return (out if changed else value), changed
+    if isinstance(value, list):
+        changed = False
+        items = []
+        for v in value:
+            nv, c = _stub_arg_value(v, min_chars)
+            items.append(nv)
+            changed = changed or c
+        return (items if changed else value), changed
+    if not isinstance(value, str) or len(value) <= min_chars or PRUNED_MARKER in value:
+        return value, False
+    head = value.lstrip()[:1]
+    if head in ("{", "["):
+        try:
+            parsed = json.loads(value)
+        except (json.JSONDecodeError, ValueError):
+            parsed = None
+        if isinstance(parsed, (dict, list)):
+            inner, c = _stub_arg_value(parsed, min_chars)
+            if c:
+                return json.dumps(inner, ensure_ascii=False), True
+            # JSON with no single long string: keep it whole rather than
+            # cutting it into invalid JSON.
+            return value, False
+    return _stub_arg_text(value), True
+
+
+def stub_tool_call_arguments(tool_calls, min_chars: int):
+    """Stub long string arguments in a stored `tool_calls` value.
+
+    Returns the new value (same type as given: JSON string or list), or
+    None when nothing was over min_chars. Ids, names and argument keys are
+    unchanged, so tool_call/tool_result pairing holds.
+    """
+    raw = tool_calls
+    if isinstance(raw, str):
+        try:
+            calls = json.loads(raw)
+        except (json.JSONDecodeError, ValueError):
+            return None
+    else:
+        calls = raw
+    if not isinstance(calls, list):
+        return None
+    changed = False
+    out = []
+    for tc in calls:
+        if not isinstance(tc, dict):
+            out.append(tc)
+            continue
+        holder = tc
+        if "arguments" not in tc and isinstance(tc.get("function"), dict):
+            holder = tc["function"]
+        args = holder.get("arguments")
+        new_args = args
+        if isinstance(args, str):
+            try:
+                parsed = json.loads(args)
+            except (json.JSONDecodeError, ValueError):
+                parsed = None
+            if isinstance(parsed, (dict, list)):
+                inner, c = _stub_arg_value(parsed, min_chars)
+                if c:
+                    new_args = json.dumps(inner, ensure_ascii=False)
+        elif isinstance(args, (dict, list)):
+            new_args, _c = _stub_arg_value(args, min_chars)
+        if new_args is args:
+            out.append(tc)
+            continue
+        changed = True
+        if holder is tc:
+            out.append({**tc, "arguments": new_args})
+        else:
+            out.append({**tc, "function": {**holder, "arguments": new_args}})
+    if not changed:
+        return None
+    return json.dumps(out, ensure_ascii=False) if isinstance(raw, str) else out
+
+
+def stub_row(msg: dict, min_chars: int) -> dict | None:
+    """The pruned view of one stored row, or None when it has nothing to stub.
+
+    A tool row whose result is over min_chars becomes a short stub naming
+    its id. An assistant row's tool-call arguments over min_chars (a
+    file_write body, a bash heredoc, any tool) become their opening plus the
+    pruned marker. User and system rows are never stubbed.
+    """
+    role = msg.get("role")
+    if role == "tool":
+        # `or ""` not a get() default: the column is nullable and a NULL
+        # row returns None, which len() then raises on.
+        content = msg.get("content") or ""
+        if len(content) <= min_chars:
+            return None
+        preview = content[:80].replace("\n", " ")
+        # Carry the row id. Without it the stub was the one dropped
+        # thing in the whole context with no way back to the thing it
+        # replaced — the trim notice names ids, the compaction
+        # coverage record names ids, and this said only how many
+        # characters used to be here.
+        mid = msg.get("id")
+        where = f" · msg {mid}, session_read({mid}) for the full result" if mid is not None else ""
+        stub = f"[pruned — {len(content)} chars{where}] {preview}..."
+        return {**msg, "content": stub, "_view_pruned": True}
+    if role == "assistant" and msg.get("tool_calls"):
+        new_tcs = stub_tool_call_arguments(msg["tool_calls"], min_chars)
+        if new_tcs is None:
+            return None
+        return {**msg, "tool_calls": new_tcs, "_view_pruned": True}
+    return None
+
+
 def apply_view_pruning(
     messages: list[dict],
     keep_recent: int | None = None,
     min_chars: int | None = None,
 ) -> list[dict]:
-    """Prune old tool results in a VIEW — original messages unchanged.
+    """Prune old tool results and tool-call arguments in a VIEW — original messages unchanged.
 
-    Returns a new list where old, large tool results are stubbed. Stubbed
-    entries carry a private ``_view_pruned`` marker (stripped before the LLM
-    sees them) so the compiler can count and surface what was dropped.
+    Returns a new list where old, large tool results and long tool-call
+    arguments are stubbed (see `stub_row`). Stubbed entries carry a private
+    ``_view_pruned`` marker (stripped before the LLM sees them) so the
+    compiler can count and surface what was dropped.
     This is a view transform for context assembly, NOT a DB mutation.
     The caller decides WHETHER to prune (budget pressure); this function
     only decides WHAT to prune.
@@ -86,21 +239,10 @@ def apply_view_pruning(
     cutoff = len(messages) - keep_recent
     result = []
     for i, msg in enumerate(messages):
-        if i < cutoff and msg.get("role") == "tool":
-            # `or ""` not a get() default: the column is nullable and a NULL
-            # row returns None, which len() then raises on.
-            content = msg.get("content") or ""
-            if len(content) > min_chars:
-                preview = content[:80].replace("\n", " ")
-                # Carry the row id. Without it the stub was the one dropped
-                # thing in the whole context with no way back to the thing it
-                # replaced — the trim notice names ids, the compaction
-                # coverage record names ids, and this said only how many
-                # characters used to be here.
-                mid = msg.get("id")
-                where = f" · msg {mid}, session_read({mid}) for the full result" if mid is not None else ""
-                stub = f"[pruned — {len(content)} chars{where}] {preview}..."
-                result.append({**msg, "content": stub, "_view_pruned": True})
+        if i < cutoff:
+            stubbed = stub_row(msg, min_chars)
+            if stubbed is not None:
+                result.append(stubbed)
                 continue
         result.append(msg)
     return result

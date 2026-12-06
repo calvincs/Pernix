@@ -266,7 +266,8 @@ class Settings:
     # genuinely large results. The compiler emits context.view_pruned.
     view_prune_keep_recent: int = 30
     view_prune_min_chars: int = 2000
-    view_prune_pressure: float = 0.5
+    # Counted over content plus tool-call arguments, never echoed thinking.
+    view_prune_pressure: float = 0.4
     # Inside the echo scope only the newest rows that carry thinking echo it,
     # the cut moving in whole steps of this many rows (so N to 2N - 1 echo,
     # and the prompt changes at the cut once every N rounds). 0 = no limit.

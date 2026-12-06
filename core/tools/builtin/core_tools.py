@@ -1162,6 +1162,13 @@ def file_write(path: str, content: str, expected_sha256: str | None = None) -> s
     cap = int(getattr(settings, "max_file_write_size", MAX_WRITE_SIZE) or MAX_WRITE_SIZE)
     if len(content) > cap:
         return f"Error: content exceeds size cap ({len(content)} > {cap} bytes)"
+    # An old call's body is shown to the model as its opening plus a pruned
+    # marker. Copied back, it would overwrite the real file with the stub.
+    from core.context.compaction import pruned_marker_error
+
+    refused = pruned_marker_error(content)
+    if refused:
+        return refused
     try:
         resolved = _safe_write_path(path)
         with target_lock(resolved):

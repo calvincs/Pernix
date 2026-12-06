@@ -1278,11 +1278,27 @@ def _stepwise_view_prune(history: list[dict], history_chars: int, pressure_chars
     for i, cand in enumerate(stubbed):
         if removed >= target:
             break
-        if not cand.get("_view_pruned"):
+        if not cand.get("_view_pruned") or cand is history[i]:
             continue
-        removed += len(history[i].get("content") or "") - len(cand.get("content") or "")
+        removed += _view_chars(history[i]) - _view_chars(cand)
         result[i] = cand
     return result
+
+
+def _view_chars(m: dict) -> int:
+    """The chars of a row that view pruning sees: content plus tool calls.
+
+    Echoed reasoning is left out on purpose. Its amount moves with the echo
+    window, and a pressure sum or step target that followed it would stub
+    and un-stub rows as the window steps (a saw-tooth of cache breaks). The
+    echo window and its char cap bound the thinking instead.
+    """
+    content = m.get("content")
+    n = len(content) if isinstance(content, str) else len(str(content or ""))
+    tcs = m.get("tool_calls")
+    if tcs:
+        n += len(tcs) if isinstance(tcs, str) else len(json.dumps(tcs, ensure_ascii=False))
+    return n
 
 
 # --- Prefix diagnostics ----------------------------------------------------
@@ -1717,15 +1733,17 @@ def compile_context(
     def _echoes(m: dict) -> bool:
         return _echo_eligible(m) and (_echo_window is None or m.get("id") in _echo_window)
 
-    _history_chars = sum(len(str(m.get("content") or "")) for m in history)
-    _history_chars += sum(len(str(m.get("reasoning") or "")) for m in history if _echoes(m))
-    _pressure_chars = _budget_tokens * 4 * float(getattr(settings, "view_prune_pressure", 0.5))
+    # Content plus tool-call arguments (a file_write body is as large as any
+    # tool result), never echoed thinking: see _view_chars.
+    _history_chars = sum(_view_chars(m) for m in history)
+    _pressure_chars = _budget_tokens * 4 * float(getattr(settings, "view_prune_pressure", 0.4))
     if _history_chars > _pressure_chars:
         history = _stepwise_view_prune(history, _history_chars, _pressure_chars)
         _pruned_n = sum(1 for m in history if m.get("_view_pruned"))
         if _pruned_n:
             logger.info(
-                "View pruning stubbed %d old tool results for %s (history %d chars > %.0f pressure)",
+                "View pruning stubbed %d old rows (tool results, tool-call arguments) for %s "
+                "(history %d chars > %.0f pressure)",
                 _pruned_n,
                 session_id,
                 _history_chars,
