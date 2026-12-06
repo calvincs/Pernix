@@ -21,6 +21,9 @@ filterwarnings = [
 
 [tool.coverage.run]
 source = ["."]
+# sys.monitoring tracer (Python 3.12+): line coverage only, which is all
+# this suite measures; about 20 s faster than the C settrace core here.
+core = "sysmon"
 omit = [
     "tests/*",
     ".venv/*",
