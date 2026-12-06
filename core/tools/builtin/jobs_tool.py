@@ -59,6 +59,16 @@ _STATUS_TAIL_LINES = 5
 _KILL_GRACE_S = 2.0
 _KILL_HARD_GRACE_S = 1.0
 _CONTAINMENT_FILE = "containment"
+# Written beside exit_code once the agent has been told the job ended — by the
+# round-start notice or by a job_status/job_tail that showed the final state.
+_NOTIFIED_FILE = "notified"
+# Final-state jobs older than this get the marker silently instead of a notice:
+# jobs that ended before the notice existed, or long before the session's
+# next round, are history, not news.
+_NOTICE_MAX_AGE_S = 24 * 3600
+_NOTICE_TAIL_LINES = 3
+# How often job_status(wait_s=...) re-checks the job, the turn and the inbox.
+_WAIT_POLL_S = 2.0
 
 
 def _now_iso() -> str:
@@ -376,6 +386,90 @@ def _refresh(job: dict) -> dict:
     return job
 
 
+def _notified_path(job: dict) -> Path | None:
+    try:
+        return Path(job["log_path"]).parent / _NOTIFIED_FILE
+    except (KeyError, TypeError):
+        return None
+
+
+def _is_notified(job: dict) -> bool:
+    path = _notified_path(job)
+    return path is None or path.exists()
+
+
+def _mark_notified(job: dict) -> None:
+    """Record that the agent has seen this job's final state. Only for final
+    states: a running job has nothing to announce yet."""
+    if job.get("state") == "running":
+        return
+    path = _notified_path(job)
+    if path is None or path.exists():
+        return
+    try:
+        path.write_text(_now_iso())
+    except OSError:
+        pass
+
+
+def _ended_long_ago(job: dict) -> bool:
+    stamp = job.get("finished_at") or job.get("created_at") or ""
+    try:
+        when = datetime.fromisoformat(str(stamp).replace("Z", "+00:00"))
+    except ValueError:
+        return False
+    if when.tzinfo is None:
+        when = when.replace(tzinfo=timezone.utc)
+    return (datetime.now(timezone.utc) - when).total_seconds() > _NOTICE_MAX_AGE_S
+
+
+def take_finished_unnotified(session_id: str) -> list[dict]:
+    """Jobs of this session that ended since the agent last heard about them.
+
+    Refreshes the session's running jobs first, so a job whose exit code just
+    landed counts. Each job returned is marked (a `notified` file beside its
+    exit_code), so it is returned once: the caller turns the list into one
+    notice. Oldest first. Keys: id, name, command, state, exit_code,
+    started_at, finished_at, elapsed, log_path, last_lines. One indexed query
+    when the session has no jobs. Never raises.
+    """
+    if not session_id or not getattr(settings, "jobs_finish_notice", True):
+        return []
+    from db import models as db
+
+    try:
+        jobs = db.list_jobs(session_id=session_id, limit=50)
+    except Exception as e:
+        logger.warning("job notice lookup failed: %s", type(e).__name__)
+        return []
+    out: list[dict] = []
+    for job in reversed(jobs):
+        try:
+            job = _refresh(job)
+            if job["state"] == "running" or _is_notified(job):
+                continue
+            _mark_notified(job)
+            if _ended_long_ago(job):
+                continue
+            out.append(
+                {
+                    "id": job["id"],
+                    "name": job.get("name") or "",
+                    "command": (job.get("command") or "")[:200],
+                    "state": job["state"],
+                    "exit_code": job.get("exit_code"),
+                    "started_at": job.get("created_at"),
+                    "finished_at": job.get("finished_at"),
+                    "elapsed": _elapsed(job),
+                    "log_path": job.get("log_path") or "",
+                    "last_lines": _tail_lines(job.get("log_path") or "", _NOTICE_TAIL_LINES),
+                }
+            )
+        except Exception as e:
+            logger.warning("job notice check failed for %s: %s", job.get("id"), type(e).__name__)
+    return out
+
+
 def reconcile_running_jobs(limit: int = 100) -> int:
     """Bounded read-only process inspection; never sends signals to a PID."""
     from db import models as db
@@ -566,26 +660,86 @@ def job_start(
     return (
         f"Job started: {job_id} (pid {proc.pid}, wall cap {timeout_s}s).\n"
         f"[cwd: {job_cwd}]\n"
-        f"It runs detached — keep working and poll with job_status('{job_id}') "
-        f"or job_tail('{job_id}'). Output streams to {log_path}."
+        f"It runs detached — keep working on something else. You get a notice when "
+        f"it ends; job_status('{job_id}', wait_s=...) waits for it, job_tail('{job_id}') "
+        f"reads the output. Output streams to {log_path}."
     )
 
 
-def job_status(job_id: str = "", _context: dict | None = None) -> str:
-    """Status of one job, or all of this session's recent jobs."""
+def _wait_interrupt(context: dict | None, start_seq: int) -> str:
+    """Why a job_status wait must stop early, or "" to keep waiting."""
+    from core.tools.executor import _session_cancel_requested, dispatch_cancelled
+
+    if dispatch_cancelled(context) or _session_cancel_requested(context):
+        return "the turn was cancelled"
+    session = _session_of(context)
+    if session is not None and getattr(session, "user_steer_seq", 0) != start_seq:
+        return "a user message arrived — read it before going on"
+    return ""
+
+
+def _session_of(context: dict | None):
+    sid = (context or {}).get("session_id", "")
+    if not sid:
+        return None
+    try:
+        from sessions.manager import get_manager
+
+        return get_manager().get(sid)
+    except Exception:
+        return None
+
+
+def _wait_for_job(job: dict, wait_s: int, context: dict | None) -> tuple[dict, str]:
+    """Block until the job leaves 'running', the wait runs out, the turn is
+    cancelled, or a user message arrives. Returns (fresh row, note)."""
     from db import models as db
 
-    stamp = f"[as of {_now_iso()[11:19]}Z]"
+    session = _session_of(context)
+    start_seq = getattr(session, "user_steer_seq", 0) if session is not None else 0
+    started = time.monotonic()
+    deadline = started + wait_s
+    while job["state"] == "running":
+        left = deadline - time.monotonic()
+        if left <= 0:
+            return job, f"(still running after waiting {wait_s}s)"
+        time.sleep(min(_WAIT_POLL_S, left))
+        reason = _wait_interrupt(context, start_seq)
+        job = _refresh(db.get_job(job["id"]) or job)
+        if reason and job["state"] == "running":
+            return job, f"(stopped waiting after {int(time.monotonic() - started)}s: {reason})"
+    return job, ""
+
+
+def job_status(job_id: str = "", wait_s: int = 0, _context: dict | None = None) -> str:
+    """Status of one job, or all of this session's recent jobs. With wait_s,
+    waits up to that many seconds for the job to end."""
+    from db import models as db
+
     if job_id:
         job = db.get_job(job_id)
         if job is None:
             return f"Error: no job '{job_id}'"
-        return f"{stamp}\n{_format_job(_refresh(job), verbose=True)}"
+        job = _refresh(job)
+        try:
+            wait = max(0, min(int(wait_s or 0), int(settings.jobs_status_max_wait_s)))
+        except (TypeError, ValueError):
+            wait = 0
+        note = ""
+        if wait and job["state"] == "running":
+            job, note = _wait_for_job(job, wait, _context)
+        _mark_notified(job)
+        stamp = f"[as of {_now_iso()[11:19]}Z]"
+        return f"{stamp}\n{_format_job(job, verbose=True)}" + (f"\n{note}" if note else "")
+    stamp = f"[as of {_now_iso()[11:19]}Z]"
     session_id = (_context or {}).get("session_id", "") or "unknown"
     jobs = db.list_jobs(session_id=session_id, limit=10)
     if not jobs:
         return f"{stamp}\nNo jobs for this session. Start one with job_start(command)."
-    return stamp + "\n" + "\n".join(_format_job(_refresh(j)) for j in jobs)
+    jobs = [_refresh(j) for j in jobs]
+    for j in jobs:
+        _mark_notified(j)
+    return stamp + "\n" + "\n".join(_format_job(j) for j in jobs)
 
 
 def job_tail(job_id: str, offset: int = 0, _context: dict | None = None) -> str:
@@ -596,6 +750,7 @@ def job_tail(job_id: str, offset: int = 0, _context: dict | None = None) -> str:
     if job is None:
         return f"Error: no job '{job_id}'"
     job = _refresh(job)
+    _mark_notified(job)
     try:
         offset = max(0, int(offset))
     except (TypeError, ValueError):
@@ -632,6 +787,7 @@ def job_kill(job_id: str, _context: dict | None = None) -> str:
         return f"Job {job_id} could not be terminated: its process identity was reused, so nothing was signalled."
 
     signalled, leftovers = _terminate_containment(rec)
+    _mark_notified({**job, "state": "killed"})  # the agent ended it; no notice
 
     if job["state"] != "running":
         # A finished row can still have live descendants: a command that
@@ -688,12 +844,13 @@ def register(reg) -> None:
         name="job_start",
         func=job_start,
         description=(
-            "Start a long-running shell command as a DETACHED background job, "
-            "in the same working directory bash uses. Use this instead of a blocking bash call for "
-            "heavy compute that needs minutes: solvers, brute-force searches, "
-            "builds, dataset crunching. The job survives the end of your turn; "
-            "output streams to a log file. Returns a job_id — keep working and "
-            "poll job_status(job_id) or job_tail(job_id). Wall-clock capped "
+            "Start a shell command as a DETACHED background job, in the same working "
+            "directory bash uses. Use it instead of a blocking bash call for anything that "
+            "may take over about a minute: renders, media jobs (ffmpeg, transcription), "
+            "builds, downloads, solvers, dataset crunching. The job survives the end of your "
+            "turn; output streams to a log file. Returns a job_id — keep working on "
+            "something else: you get a notice when it ends. job_status(job_id, wait_s=N) "
+            "waits for it when nothing else is left; job_tail(job_id) reads the output. Wall-clock capped "
             "(default 2h, exit 124 on timeout); same memory cap and same "
             "command policy as bash. Print progress lines in your command so "
             "polls show advancement."
@@ -722,18 +879,25 @@ def register(reg) -> None:
         description=(
             "Check background jobs: state (running/done/failed/timeout/killed/"
             "lost), elapsed, CPU, memory, exit code, and the last output lines. "
-            "No job_id lists this session's recent jobs. Cheap — poll between "
-            "other work instead of blocking."
+            "No job_id lists this session's recent jobs. With job_id and wait_s, "
+            "waits up to wait_s seconds and returns as soon as the job ends (or a "
+            "user message arrives) — use that instead of sleep in bash."
         ),
         parameters={
             "type": "object",
             "properties": {
                 "job_id": {"type": "string", "description": "Job to inspect; omit to list this session's jobs"},
+                "wait_s": {
+                    "type": "integer",
+                    "description": "Seconds to wait for the job to end, 0-600 (default 0: answer now). Needs job_id.",
+                },
             },
         },
         category="core",
-        tags=["job", "background", "status", "poll", "check", "progress"],
-        timeout=15,
+        tags=["job", "background", "status", "poll", "check", "progress", "wait"],
+        # Covers the longest wait plus the final poll; a wait is cut short by
+        # job end, cancel or a user message, never by dispatch.
+        timeout=int(getattr(settings, "jobs_status_max_wait_s", 600) or 0) + 15,
         parallel_safe=True,
         idempotent=False,  # time-varying answers must never dedup-cache
     )
