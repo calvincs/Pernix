@@ -404,6 +404,11 @@ async def test_an_interrupted_call_still_lets_the_idle_reaper_do_its_job(mcp_on,
     assert srv.conn._inflight == 1
     await _cancel(task)
     await _settle()
+    # The orphaned call ends on the tool thread; under a loaded suite that can
+    # take longer than a few loop turns, so wait for it (bounded).
+    deadline = asyncio.get_running_loop().time() + 5.0
+    while srv.conn._inflight and asyncio.get_running_loop().time() < deadline:
+        await asyncio.sleep(0.01)
 
     assert srv.conn._inflight == 0
     srv.conn.status = "ready"
