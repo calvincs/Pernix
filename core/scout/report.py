@@ -134,6 +134,12 @@ class ScoutReport:
     skill_rationale: str = ""
     injected_skill: str = ""  # L2 body of top-1 skill (auto-injected by scout)
     injected_skill_name: str = ""  # Name of the auto-injected skill
+    # Harness-filled when the scout named no skill: the top keyword match of
+    # the user's brief against the skill index. A pointer only — named in
+    # the briefing, never auto-loaded (the agent decides). Source is
+    # "keyword" when set, so events and audits can tell it from a scout pick.
+    suggested_skill: str = ""
+    suggested_skill_source: str = ""
 
     # Model recommendation (for tasks needing special capabilities)
     recommended_model: str = ""
@@ -246,6 +252,16 @@ class ScoutReport:
                 f"[AVAILABLE SKILLS]\n"
                 f"Additional relevant skills: {skill_list}\n"
                 f"Use load_skill(name) to get full instructions if needed."
+            )
+        if (
+            self.suggested_skill
+            and self.suggested_skill not in self.recommended_skills
+            and self.suggested_skill != self.injected_skill_name
+        ):
+            parts.append(
+                "[POSSIBLY RELEVANT SKILL]\n"
+                f"Possibly relevant skill ({self.suggested_skill_source or 'keyword'} match): "
+                f'{self.suggested_skill} — load it with load_skill("{self.suggested_skill}") if it fits.'
             )
         if self.extra_tools:
             parts.append(
