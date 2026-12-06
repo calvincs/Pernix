@@ -573,7 +573,6 @@ def _build_server_context() -> str:
         f"Workspace files are served at: {base_url}/workspace/{{path}}",
         "",
         f"To VIEW a file yourself (e.g. myproject/app.html): {base_url}/workspace/myproject/app.html",
-        "(http_get, browse_web and browser read it from the workspace directly; view_image for a picture).",
     ]
     api_reach = [
         "- Reach this API from bash (curl) or repl. http_get, browse_web and browser are refused",
