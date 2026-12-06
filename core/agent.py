@@ -1354,14 +1354,17 @@ class _ToolCallGate:
             raw = tc.get("arguments")
             try:
                 outer = json.loads(raw) if isinstance(raw, str) and raw else (raw or {})
-                inner = outer.get("arguments", {})
-                inner = (json.loads(inner) if inner.strip() else {}) if isinstance(inner, str) else inner
             except (AttributeError, json.JSONDecodeError, ValueError):
-                outer, inner = {}, None
+                outer = {}
             name = outer.get("name") if isinstance(outer, dict) else None
+            # Peel every wrapping layer a model adds (JSON string in a string,
+            # or the use_tool call repeated inside its own arguments).
+            from core.tools.builtin.lookup_tools import unwrap_arguments
+
+            inner = unwrap_arguments(name or "", outer.get("arguments") if isinstance(outer, dict) else None)
             if not isinstance(name, str) or not name.strip() or name.strip() == "use_tool":
                 problem = 'use_tool needs name="<tool>" and arguments={...}. Call lookup to find the tool.'
-            elif not isinstance(inner or {}, dict):
+            elif not isinstance(inner, dict):
                 problem = "use_tool arguments must be a JSON object of the tool's parameters."
             else:
                 unwrapped = {**tc, "name": name.strip(), "arguments": json.dumps(inner or {})}
