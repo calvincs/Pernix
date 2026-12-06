@@ -111,6 +111,44 @@ def set_session_effort(value: str | None) -> None:
     _SESSION_EFFORT.set(_valid(value or "", "session reasoning_effort") or None)
 
 
+# Set once the turn is past its first round, when reasoning_effort_tool_rounds
+# is in force. One-way within a turn: the chat template writes the effort at
+# the very start of the prompt, so every change makes the server read the whole
+# conversation again. Round 1 (reading the ask, planning) runs at the normal
+# effort; every later round (read a result, call the next tool) at the lower
+# one, and the turn never steps back up. Reset at the start of every turn.
+_TOOL_ROUNDS: contextvars.ContextVar[bool] = contextvars.ContextVar("pernix_tool_rounds", default=False)
+
+# A one-call override (the retry after a reasoning-cap reply). Ranks above
+# everything but background work, and is undone by resetting its token, so the
+# round's own effort (session, tool-round or Primary) comes back unchanged.
+_CALL_EFFORT: contextvars.ContextVar[str | None] = contextvars.ContextVar("pernix_call_effort", default=None)
+
+
+def reset_tool_rounds() -> None:
+    """Start of a turn: round 1 runs at the normal effort."""
+    _TOOL_ROUNDS.set(False)
+
+
+def enter_tool_rounds() -> None:
+    """The turn is past round 1. Stays set until the next turn starts."""
+    _TOOL_ROUNDS.set(True)
+
+
+def in_tool_rounds() -> bool:
+    return _TOOL_ROUNDS.get()
+
+
+@contextmanager
+def call_effort(value: str):
+    """Run the calls inside the block at `value`, then restore what was there."""
+    token = _CALL_EFFORT.set(_valid(value, "call reasoning_effort") or None)
+    try:
+        yield
+    finally:
+        _CALL_EFFORT.reset(token)
+
+
 def effort_for(model: str) -> str:
     """The reasoning_effort to send for `model`, or "" to omit the field.
 
@@ -131,9 +169,19 @@ def effort_for(model: str) -> str:
     # The session's own choice comes before the Primary setting, and after
     # the background rule: a title or a memory merge made during the turn
     # must stay cheap whatever the user picked for the chat.
+    call_effort_value = _CALL_EFFORT.get()
+    if call_effort_value:
+        return call_effort_value
     session_effort = _SESSION_EFFORT.get()
     if session_effort:
         return session_effort
+    # Past round 1 of a turn, the tool-round setting replaces the Primary one
+    # ("" = off). It ranks below the session's own choice: a user who picked
+    # an effort for this chat gets it on every round.
+    if _TOOL_ROUNDS.get():
+        tool_rounds = _valid(getattr(settings, "reasoning_effort_tool_rounds", ""), "reasoning_effort_tool_rounds")
+        if tool_rounds:
+            return tool_rounds
     return _valid(getattr(settings, "reasoning_effort", ""), "reasoning_effort")
 
 

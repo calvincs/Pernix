@@ -8,6 +8,7 @@ Phase 3: no scout yet — uses fallback (direct) approach.
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import hashlib
 import json
 import logging
@@ -760,9 +761,27 @@ _COURTESY_CLOSER_RE = re.compile(
     r"let me know|feel free|if you (?:need|want|have|would like)|happy to help"
     r"|any (?:other )?questions|say the word|just say|want me to|shall i|should i"
     r"|your call|give me the (?:go|word|green light)|if you(?:'d| would) (?:like|prefer)"
-    r"|tell me (?:if|when|and)",
+    r"|tell me (?:if|when|and)"
+    # A closer that hands the next pick to the user ("just tell me which part
+    # to change") is an offer, not abandoned work.
+    r"|just tell me|tell me (?:which|what)|if (?:anything|something) (?:needs|should)",
     re.IGNORECASE,
 )
+
+
+def _goal_completed(results) -> bool:
+    """True when a goal_complete call this round closed a goal.
+
+    The gate unwraps use_tool before execution, so a call made through
+    use_tool reports the real tool name here too. Only a success counts: the
+    tool answers "Goal #<id> completed." and anything else is a refusal.
+    """
+    for result in results or ():
+        if getattr(result, "tool_name", "") != "goal_complete" or getattr(result, "was_error", False):
+            continue
+        if str(getattr(result, "content", "") or "").lstrip().startswith("Goal #"):
+            return True
+    return False
 
 
 # A reply saying the work was done. Only read on a turn where no tool ran.
@@ -871,6 +890,88 @@ def _build_followup_nudge(session_id: str, content: str, attempt: int, cap: int)
         "if the task genuinely is complete, state that plainly and why no further "
         "action is needed."
     )
+
+
+# ---------------------------------------------------------------------------
+# Finished-job notice: a job_start job that ended since the last round
+# ---------------------------------------------------------------------------
+
+_JOB_NOTICE_TAIL_LINES = 5
+_JOB_NOTICE_LINE_CHARS = 200
+
+
+def _job_elapsed(job: dict) -> str:
+    """Wall time from start to finish, "?" when either end is unknown."""
+    from datetime import datetime
+
+    try:
+        start = job.get("started_at") or job.get("created_at")
+        end = job.get("finished_at")
+        if not start or not end:
+            return "?"
+        s = int((datetime.fromisoformat(str(end)) - datetime.fromisoformat(str(start))).total_seconds())
+    except (TypeError, ValueError):
+        return "?"
+    if s < 0:
+        return "?"
+    return f"{s // 60}m{s % 60:02d}s" if s >= 60 else f"{s}s"
+
+
+def _job_log_tail(log_path: str | None, n: int = _JOB_NOTICE_TAIL_LINES) -> list[str]:
+    """The last `n` non-empty lines of a job's log, each cut to a sane width."""
+    if not log_path:
+        return []
+    try:
+        with open(log_path, "rb") as fh:
+            fh.seek(0, 2)
+            size = fh.tell()
+            fh.seek(max(0, size - 16_000))
+            chunk = fh.read().decode("utf-8", errors="replace")
+    except OSError:
+        return []
+    lines = [ln.rstrip() for ln in chunk.splitlines() if ln.strip()]
+    return [ln if len(ln) <= _JOB_NOTICE_LINE_CHARS else ln[:_JOB_NOTICE_LINE_CHARS] + "…" for ln in lines[-n:]]
+
+
+def _format_job_notice(job: dict) -> str:
+    """One line per finished job: what ended, how, when, and its last output."""
+    jid = job.get("id", "?")
+    name = (job.get("name") or str(job.get("command") or "")[:40] or "").strip()
+    state = str(job.get("state") or "finished")
+    code = job.get("exit_code")
+    if code is not None:
+        how = f"exit {code}" if state in ("done", "failed") else f"{state}, exit {code}"
+    else:
+        how = state
+    tail = _job_log_tail(job.get("log_path"))
+    last = " | ".join(tail) if tail else "(no output)"
+    label = f"job {jid} {name}" if name else f"job {jid}"
+    return f"[{label} finished: {how} after {_job_elapsed(job)}; last lines: {last}; job_tail for more]"
+
+
+def _finished_job_notice(session_id: str) -> str | None:
+    """The notice for this session's jobs that ended since the last check.
+
+    Runs in a thread (DB + log reads). The jobs tool owns the bookkeeping:
+    take_finished_unnotified refreshes the session's running jobs and returns
+    the finished ones not yet reported, marking them, so each job is reported
+    once. A build without that helper reports nothing.
+    """
+    if not getattr(settings, "jobs_enabled", True):
+        return None
+    try:
+        from core.tools.builtin import jobs_tool
+
+        take = jobs_tool.take_finished_unnotified
+    except (ImportError, AttributeError):
+        return None
+    try:
+        jobs = take(session_id) or []
+    except Exception:
+        logger.debug("finished-job check failed for %s", session_id, exc_info=True)
+        return None
+    lines = [_format_job_notice(job) for job in jobs if isinstance(job, dict)]
+    return "\n".join(lines) if lines else None
 
 
 def _record_followup_outcome(session: AgentSession, session_id: str, acted: bool) -> None:
@@ -1713,6 +1814,9 @@ async def run_agent(
     # chat template writes the effort at the start of the prompt, so a change
     # makes the server read the full conversation again; once per turn at most.
     reasoning_mod.set_session_effort(getattr(session, "reasoning_effort", None))
+    # reasoning_effort_tool_rounds steps the effort down once, after round 1,
+    # and never back up within the turn (same reason). Round 1 starts normal.
+    reasoning_mod.reset_tool_rounds()
 
     # The incognito mark, for the whole turn and every task it starts. The
     # sinks that hold long-term data read it and refuse to write.
@@ -1911,6 +2015,10 @@ async def run_agent(
     # (acted / re-idled) hasn't been recorded yet.
     _forced_followups = 0
     _followup_pending = False
+    # Set once a goal_complete call closes a goal this turn. The agent has
+    # said the work is done; a closing offer after that is not abandoned
+    # work, and a forced follow-up would answer it on the user's behalf.
+    _goal_completed_this_turn = False
 
     # One extra pass for a correction that landed after the last compile. The
     # rapid-fire combiner rewrites the running turn's user row in place and
@@ -2025,6 +2133,14 @@ async def run_agent(
                     session, session_id, _last_effective_model, effective_model, _baseline_model
                 )
             _last_effective_model = effective_model
+
+        # A background job (job_start) that ended since the last round gets one
+        # system row, so the agent learns about it without polling. Kept like
+        # any other row: the result is part of the record, not a one-round hint.
+        _job_notice = await asyncio.to_thread(_finished_job_notice, session_id)
+        if _job_notice:
+            await asyncio.to_thread(db.add_message, session_id, "system", _job_notice)
+            logger.info("Session %s: finished-job notice at round %d", session_id, tool_round)
 
         # Build context (resource status is dynamic — includes remaining tool rounds).
         # Both run off-loop: resource status aggregates token_usage, and
@@ -2179,13 +2295,18 @@ async def run_agent(
         # _tried_fallback is declared before the outer loop (per-turn sticky).
         # If we already fell back this turn, skip straight to the fallback model
         # rather than re-attempting the rate-limited primary on every round.
+        # Past round 1 the turn runs at reasoning_effort_tool_rounds (when
+        # set), one-way: the flag is never cleared before the next turn.
+        if _rounds_spent >= 1:
+            reasoning_mod.enter_tool_rounds()
         # The retry after a reasoning-cap reply runs this one call at low
-        # effort, then the session's own effort comes back. Same model.
+        # effort, then the round's own effort comes back (the session's
+        # choice, the tool-round effort or the Primary one). Same model.
         _low_effort_call = _reasoning_low_next
         _reasoning_low_next = False
-        if _low_effort_call:
-            reasoning_mod.set_session_effort("low")
-        try:
+        _call_effort = reasoning_mod.call_effort("low") if _low_effort_call else contextlib.nullcontext()
+        _round_effort = "low" if _low_effort_call else reasoning_mod.effort_for(model)
+        with _call_effort:
             outcome = await _stream_unless_corrected(
                 session,
                 since_seq=_compiled_steer_seq,
@@ -2212,9 +2333,6 @@ async def run_agent(
                     surface_context_overflow=compaction.can_help_with_overflow,
                 ),
             )
-        finally:
-            if _low_effort_call:
-                reasoning_mod.set_session_effort(getattr(session, "reasoning_effort", None))
         if outcome is None:
             # The user sent a correction while the model was still writing an
             # answer to the old ask. The whole reply is dropped, tool calls
@@ -2480,6 +2598,7 @@ async def run_agent(
             _followup_cap = max(0, int(getattr(settings, "forced_followup_max_per_turn", 1) or 0))
             if (
                 getattr(settings, "forced_followup_enabled", False)
+                and not _goal_completed_this_turn
                 and _forced_followups < _followup_cap
                 and tool_round < settings.max_tool_rounds - 2
                 and not session.cancel_requested
@@ -2529,11 +2648,12 @@ async def run_agent(
                     "assistant", collected_content, latency_ms=_round_latency_ms, reasoning=collected_reasoning
                 )
             logger.info(
-                "agent.round session=%s round=%d model=%s latency_ms=%d tool_calls=0 content_chars=%d "
+                "agent.round session=%s round=%d model=%s effort=%s latency_ms=%d tool_calls=0 content_chars=%d "
                 "compiled_tokens=%d prompt_tokens=%d cache_read=%d (final)",
                 session_id,
                 tool_round,
                 _stream_current_model,
+                _round_effort or "default",
                 _round_latency_ms,
                 len(collected_content or ""),
                 _last_context_tokens or 0,
@@ -2662,11 +2782,12 @@ async def run_agent(
         # Now that the parent row exists, answer the calls it will never run.
         await gate.flush_rejections()
         logger.info(
-            "agent.round session=%s round=%d model=%s latency_ms=%d tool_calls=%d content_chars=%d "
+            "agent.round session=%s round=%d model=%s effort=%s latency_ms=%d tool_calls=%d content_chars=%d "
             "compiled_tokens=%d prompt_tokens=%d cache_read=%d",
             session_id,
             tool_round,
             _stream_current_model,
+            _round_effort or "default",
             _round_latency_ms,
             len(validated_tool_calls),
             len(collected_content or ""),
@@ -2704,6 +2825,8 @@ async def run_agent(
             tool_round=tool_round,
             active_tools=active_tools,
         )
+        if not _goal_completed_this_turn and _goal_completed(results):
+            _goal_completed_this_turn = True
 
         session.touch()
 
