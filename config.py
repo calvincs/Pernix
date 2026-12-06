@@ -218,6 +218,12 @@ class Settings:
     # and return nothing; "low" is the value to use for Background.
     reasoning_effort: str = ""  # Primary (llm_model) — agent turns
     reasoning_effort_background: str = ""  # Background (background_model)
+    # Effort for every round of an agent turn after the first ("" = off: all
+    # rounds use reasoning_effort). One-way: round 1 runs at the normal effort,
+    # later rounds at this one, and the turn never switches back, because the
+    # chat template puts the effort at the start of the prompt and each change
+    # makes the server re-read the whole prompt. A per-session effort wins.
+    reasoning_effort_tool_rounds: str = ""
 
     # --- Context ---
     # Context-auto (2026-08): the harness derives per-model limits from live

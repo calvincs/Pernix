@@ -8,6 +8,7 @@ Phase 3: no scout yet — uses fallback (direct) approach.
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import hashlib
 import json
 import logging
@@ -1713,6 +1714,9 @@ async def run_agent(
     # chat template writes the effort at the start of the prompt, so a change
     # makes the server read the full conversation again; once per turn at most.
     reasoning_mod.set_session_effort(getattr(session, "reasoning_effort", None))
+    # reasoning_effort_tool_rounds steps the effort down once, after round 1,
+    # and never back up within the turn (same reason). Round 1 starts normal.
+    reasoning_mod.reset_tool_rounds()
 
     # The incognito mark, for the whole turn and every task it starts. The
     # sinks that hold long-term data read it and refuse to write.
@@ -2179,13 +2183,18 @@ async def run_agent(
         # _tried_fallback is declared before the outer loop (per-turn sticky).
         # If we already fell back this turn, skip straight to the fallback model
         # rather than re-attempting the rate-limited primary on every round.
+        # Past round 1 the turn runs at reasoning_effort_tool_rounds (when
+        # set), one-way: the flag is never cleared before the next turn.
+        if _rounds_spent >= 1:
+            reasoning_mod.enter_tool_rounds()
         # The retry after a reasoning-cap reply runs this one call at low
-        # effort, then the session's own effort comes back. Same model.
+        # effort, then the round's own effort comes back (the session's
+        # choice, the tool-round effort or the Primary one). Same model.
         _low_effort_call = _reasoning_low_next
         _reasoning_low_next = False
-        if _low_effort_call:
-            reasoning_mod.set_session_effort("low")
-        try:
+        _call_effort = reasoning_mod.call_effort("low") if _low_effort_call else contextlib.nullcontext()
+        _round_effort = "low" if _low_effort_call else reasoning_mod.effort_for(model)
+        with _call_effort:
             outcome = await _stream_unless_corrected(
                 session,
                 since_seq=_compiled_steer_seq,
@@ -2212,9 +2221,6 @@ async def run_agent(
                     surface_context_overflow=compaction.can_help_with_overflow,
                 ),
             )
-        finally:
-            if _low_effort_call:
-                reasoning_mod.set_session_effort(getattr(session, "reasoning_effort", None))
         if outcome is None:
             # The user sent a correction while the model was still writing an
             # answer to the old ask. The whole reply is dropped, tool calls
@@ -2529,11 +2535,12 @@ async def run_agent(
                     "assistant", collected_content, latency_ms=_round_latency_ms, reasoning=collected_reasoning
                 )
             logger.info(
-                "agent.round session=%s round=%d model=%s latency_ms=%d tool_calls=0 content_chars=%d "
+                "agent.round session=%s round=%d model=%s effort=%s latency_ms=%d tool_calls=0 content_chars=%d "
                 "compiled_tokens=%d prompt_tokens=%d cache_read=%d (final)",
                 session_id,
                 tool_round,
                 _stream_current_model,
+                _round_effort or "default",
                 _round_latency_ms,
                 len(collected_content or ""),
                 _last_context_tokens or 0,
@@ -2662,11 +2669,12 @@ async def run_agent(
         # Now that the parent row exists, answer the calls it will never run.
         await gate.flush_rejections()
         logger.info(
-            "agent.round session=%s round=%d model=%s latency_ms=%d tool_calls=%d content_chars=%d "
+            "agent.round session=%s round=%d model=%s effort=%s latency_ms=%d tool_calls=%d content_chars=%d "
             "compiled_tokens=%d prompt_tokens=%d cache_read=%d",
             session_id,
             tool_round,
             _stream_current_model,
+            _round_effort or "default",
             _round_latency_ms,
             len(validated_tool_calls),
             len(collected_content or ""),
