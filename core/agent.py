@@ -761,9 +761,27 @@ _COURTESY_CLOSER_RE = re.compile(
     r"let me know|feel free|if you (?:need|want|have|would like)|happy to help"
     r"|any (?:other )?questions|say the word|just say|want me to|shall i|should i"
     r"|your call|give me the (?:go|word|green light)|if you(?:'d| would) (?:like|prefer)"
-    r"|tell me (?:if|when|and)",
+    r"|tell me (?:if|when|and)"
+    # A closer that hands the next pick to the user ("just tell me which part
+    # to change") is an offer, not abandoned work.
+    r"|just tell me|tell me (?:which|what)|if (?:anything|something) (?:needs|should)",
     re.IGNORECASE,
 )
+
+
+def _goal_completed(results) -> bool:
+    """True when a goal_complete call this round closed a goal.
+
+    The gate unwraps use_tool before execution, so a call made through
+    use_tool reports the real tool name here too. Only a success counts: the
+    tool answers "Goal #<id> completed." and anything else is a refusal.
+    """
+    for result in results or ():
+        if getattr(result, "tool_name", "") != "goal_complete" or getattr(result, "was_error", False):
+            continue
+        if str(getattr(result, "content", "") or "").lstrip().startswith("Goal #"):
+            return True
+    return False
 
 
 # A reply saying the work was done. Only read on a turn where no tool ran.
@@ -1915,6 +1933,10 @@ async def run_agent(
     # (acted / re-idled) hasn't been recorded yet.
     _forced_followups = 0
     _followup_pending = False
+    # Set once a goal_complete call closes a goal this turn. The agent has
+    # said the work is done; a closing offer after that is not abandoned
+    # work, and a forced follow-up would answer it on the user's behalf.
+    _goal_completed_this_turn = False
 
     # One extra pass for a correction that landed after the last compile. The
     # rapid-fire combiner rewrites the running turn's user row in place and
@@ -2486,6 +2508,7 @@ async def run_agent(
             _followup_cap = max(0, int(getattr(settings, "forced_followup_max_per_turn", 1) or 0))
             if (
                 getattr(settings, "forced_followup_enabled", False)
+                and not _goal_completed_this_turn
                 and _forced_followups < _followup_cap
                 and tool_round < settings.max_tool_rounds - 2
                 and not session.cancel_requested
@@ -2712,6 +2735,8 @@ async def run_agent(
             tool_round=tool_round,
             active_tools=active_tools,
         )
+        if not _goal_completed_this_turn and _goal_completed(results):
+            _goal_completed_this_turn = True
 
         session.touch()
 
