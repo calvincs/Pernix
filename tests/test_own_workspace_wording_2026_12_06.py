@@ -63,7 +63,7 @@ def test_refusal_names_the_working_url_in_both_modes(monkeypatch, network):
     monkeypatch.setattr(settings, "network_enabled", network)
     monkeypatch.setattr(settings, "port", OWN)
     msg = web._own_server_refusal(f"http://localhost:{OWN}/api/x")
-    assert "browse_web and browser open localhost:8090/workspace/<file> (http or https)" in msg
+    assert "http_get, browse_web and browser open localhost:8090/workspace/<file> (http or https)" in msg
     assert "its API and other pages are not." in msg
 
 

@@ -153,13 +153,17 @@ def test_a_redirect_to_the_own_api_is_refused(mode, monkeypatch):
     assert seen[0]["proxy"] == "http://127.0.0.1:1"  # and the first hop went through the proxy
 
 
-def test_a_workspace_hop_goes_direct_and_everything_else_through_the_proxy(mode, monkeypatch):
+def test_a_workspace_file_is_read_from_disk_and_never_fetched(mode, monkeypatch, tmp_path):
+    """2026-12-06: own /workspace/ files are read from the session's workspace
+    (the server is TLS-only and redirects pages to /wsview/), so no hop at all."""
     monkeypatch.setattr(egress_proxy, "ensure_started", lambda: "http://127.0.0.1:1")
     seen: list = []
+    (tmp_path / "page.html").write_text("<p>page</p>")
+    monkeypatch.setattr(web, "_own_files_root", lambda ctx=None: tmp_path)
     ws = f"http://localhost:{OWN}/workspace/page.html"
     monkeypatch.setattr("httpx.Client", _client_returning([(200, {"content-type": "text/html"})], seen))
-    _text, status = web.http_get(ws)
-    assert status["fetch_status"] == "ok" and seen[0]["proxy"] is None
+    text, status = web.http_get(ws)
+    assert status["fetch_status"] == "ok" and text == "<p>page</p>" and seen == []
 
 
 def test_no_proxy_means_no_fetch(monkeypatch):
@@ -167,7 +171,7 @@ def test_no_proxy_means_no_fetch(monkeypatch):
         raise egress_proxy.EgressProxyError("the egress proxy could not start: test")
 
     monkeypatch.setattr(egress_proxy, "ensure_started", _fail)
-    monkeypatch.setattr(web, "_validate_url", lambda url, allow_loopback=False: url)
+    monkeypatch.setattr(web, "_validate_url", lambda url, allow_loopback=False, **_k: url)
     monkeypatch.setattr("httpx.Client", lambda *a, **k: pytest.fail("connected without the proxy"))
     text, status = web.http_get("https://example.com/")
     assert status["fetch_status"] == "error" and "could not start" in text

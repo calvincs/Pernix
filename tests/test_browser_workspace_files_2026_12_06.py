@@ -163,7 +163,7 @@ def test_traversal_symlinks_protected_names_and_missing_files_are_refused(root, 
 def test_an_oversize_file_is_refused_with_a_reason(root):
     resp = web._own_file_response(root, "site/index.html", cap=16)
     assert resp["status"] == 413
-    assert b"over the browser's 16-byte cap" in resp["body"]
+    assert b"over the web tools' 16-byte cap" in resp["body"]
     assert web._OWN_FILE_CAP == 64 * 1024 * 1024
 
 
@@ -280,3 +280,59 @@ def test_the_browser_tool_opens_a_workspace_page(root, own, real_browser, monkey
         "The API request was refused.",
     ]
     assert "own server" in api["text"], api
+
+
+# --- http_get ----------------------------------------------------------------
+
+
+@pytest.fixture
+def no_network(monkeypatch):
+    """http_get must answer own files without the proxy or httpx."""
+    from core.extensions.web import egress_proxy
+
+    def boom(*a, **k):
+        raise AssertionError("own workspace file went to the network")
+
+    monkeypatch.setattr(egress_proxy, "ensure_started", boom)
+    import httpx
+
+    monkeypatch.setattr(httpx, "Client", boom)
+
+
+@pytest.mark.parametrize("network", [True, False])
+@pytest.mark.parametrize(
+    "path", ["/workspace/site/index.html", "/wsview/any-grant/site/index.html", "/workspace/site/style.css"]
+)
+@pytest.mark.parametrize("scheme", ["http", "https"])
+def test_http_get_reads_own_workspace_files_from_disk(root, own, no_network, monkeypatch, network, path, scheme):
+    monkeypatch.setattr(web.settings, "network_enabled", network, raising=False)
+    monkeypatch.setattr(web, "_own_files_root", lambda ctx=None: root)
+    text, meta = web.http_get(f"{scheme}://localhost:{own}{path}")
+    assert meta["fetch_status"] == "ok", text
+    assert meta["source_complete"] is True
+    assert text == (root / "site" / path.rsplit("/", 1)[1]).read_text()
+
+
+def test_http_get_refuses_the_own_api_traversal_oversize_and_binary(root, own, no_network, monkeypatch):
+    monkeypatch.setattr(web, "_own_files_root", lambda ctx=None: root)
+    for path in ("/api/health", "/workspace/../api/health", "/workspace/%2e%2e/api/health", "/wsview/g/../../api/x"):
+        text, meta = web.http_get(f"http://localhost:{own}{path}")
+        assert meta["fetch_status"] == "refused" and "own server" in text, (path, text)
+    text, meta = web.http_get(f"http://localhost:{own}/workspace/.env")
+    assert meta["fetch_status"] == "refused" and "Protected" in text
+    text, meta = web.http_get(f"http://localhost:{own}/workspace/site/gone.html")
+    assert meta["fetch_status"] == "error" and "Not found: /workspace/site/gone.html" in text
+    text, meta = web.http_get(f"http://localhost:{own}/workspace/site/pic.png")
+    assert meta["fetch_status"] == "refused" and "not text" in text
+    monkeypatch.setattr(web, "_OWN_FILE_CAP", 16)
+    text, meta = web.http_get(f"http://localhost:{own}/workspace/site/index.html")
+    assert meta["fetch_status"] == "refused" and "16-byte cap" in text
+
+
+def test_http_get_clips_a_large_own_file_to_the_fetch_cap(root, own, no_network, monkeypatch):
+    monkeypatch.setattr(web, "_own_files_root", lambda ctx=None: root)
+    monkeypatch.setattr(web.settings, "max_fetch_size", 10, raising=False)
+    monkeypatch.setattr(web, "write_artifact", lambda *a, **k: "artifact.txt")
+    text, meta = web.http_get(f"http://localhost:{own}/workspace/site/index.html")
+    assert meta["fetch_status"] == "capped" and meta["source_complete"] is False
+    assert text.startswith("<!doctype ")

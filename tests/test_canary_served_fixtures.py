@@ -271,6 +271,8 @@ def test_http_get_reads_a_served_file_over_own_tls(own_cert, monkeypatch, tmp_pa
     thread.start()
     try:
         monkeypatch.setattr("config.settings.port", port)
+        # Since 2026-12-06 http_get reads own /workspace/ files from disk.
+        monkeypatch.setattr("core.extensions.web._own_files_root", lambda ctx=None: root / "workspace")
         text, status = http_get(f"https://localhost:{port}/workspace/article.html")
         assert status["fetch_status"] in ("ok", "capped"), text
         assert "Seeded Title 4821" in text

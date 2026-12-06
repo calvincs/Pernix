@@ -531,14 +531,18 @@ def http_get(url: str, _context: dict | None = None):
     """
     allow_loopback = _loopback_allowed()
     try:
-        url = _validate_url(url, allow_loopback=allow_loopback)
+        url = _validate_url(url, allow_loopback=allow_loopback, own_files=True)
     except ValueError as e:
         return _fetch_outcome(f"Error: {e}", "refused", url, source_complete=False)
+    if _own_file_path(url) is not None:
+        # The harness's own workspace file: read from disk, no network hop.
+        return _own_file_fetch(url, _own_files_root(_context))
     import httpx
 
     from core.extensions.web import egress_proxy
 
-    # Every hop but the own /workspace/ one goes through the egress proxy,
+    # Every hop goes through the egress proxy (own workspace files never get
+    # here: they are read from disk above),
     # which resolves the name once and connects to the address it checked.
     # No proxy, no fetch: falling back to a direct connection would bring
     # back the check-then-connect gap the proxy exists to close.
@@ -583,12 +587,11 @@ def http_get(url: str, _context: dict | None = None):
             # the environment (httpx mounts it for all://), so nothing in the
             # environment can route a hop around the proxy. TLS still runs
             # end to end through the CONNECT tunnel: `verify` is unchanged.
-            direct = _own_server_target(url) == "workspace"
             with (
                 httpx.Client(
                     follow_redirects=False,
                     verify=_own_tls_verify(url),
-                    proxy=None if direct else proxy_url,
+                    proxy=proxy_url,
                 ) as client,
                 client.stream("GET", url, timeout=op) as resp,
             ):
@@ -599,7 +602,9 @@ def http_get(url: str, _context: dict | None = None):
                     location = resp.headers.get("location")
                     if not location:
                         break
-                    url = _validate_url(urljoin(url, location), allow_loopback=allow_loopback)
+                    url = _validate_url(urljoin(url, location), allow_loopback=allow_loopback, own_files=True)
+                    if _own_file_path(url) is not None:
+                        return _own_file_fetch(url, _own_files_root(_context))
                     continue
                 resp.raise_for_status()
 
@@ -894,7 +899,7 @@ def _own_server_refusal(url: str) -> str:
     port = getattr(settings, "port", None)
     return (
         f"Blocked: {parts.hostname}:{port}{parts.path or '/'} is the harness's own server. "
-        f"Only /workspace/ paths on its own address are reachable: browse_web and browser open "
+        f"Only /workspace/ paths on its own address are reachable: http_get, browse_web and browser open "
         f"localhost:{port}/workspace/<file> (http or https); its API and other pages are not."
     )
 
@@ -917,13 +922,14 @@ def _own_tunnel_error(url: str) -> str | None:
 
 
 # --- Workspace files in the browser ------------------------------------------
-# The browser cannot reach its own server's files over the network: in network
-# mode the server speaks only TLS and the egress proxy refuses a tunnel to it
-# (it cannot see the path inside one), and every .html page redirects to a
-# /wsview/<grant>/ link that the proxy refuses as well. So the browser tools
+# The web tools cannot reach their own server's files over the network: in
+# network mode the server speaks only TLS and the egress proxy refuses a tunnel
+# to it (it cannot see the path inside one), and every .html page redirects to
+# a /wsview/<grant>/ link that the proxy refuses as well. So the web tools
 # answer /workspace/<file> and /wsview/<grant>/<file> on the own origin
-# themselves, from disk, with a context route: the request never leaves the
-# browser, so no grant and no network path is needed. Resolution and checks
+# themselves, from disk (the browsers with a context route, http_get before
+# its hop): the request never leaves the process, so no grant and no network
+# path is needed. Resolution and checks
 # are file_read's (the session's workspace root, no escape, protected names),
 # and the headers are the server's, so a page behaves here as it does there.
 
@@ -1039,7 +1045,7 @@ def _own_file_response(root, rel: str, cap: int | None = None) -> dict:
         if size > cap:
             return _own_file_refusal(
                 413,
-                f"Refused: /workspace/{rel} is {size:,} bytes, over the browser's {cap:,}-byte cap "
+                f"Refused: /workspace/{rel} is {size:,} bytes, over the web tools' {cap:,}-byte cap "
                 "for workspace files. Check it with file_read or bash instead.",
             )
         with open(target, "rb") as fh:
@@ -1047,8 +1053,42 @@ def _own_file_response(root, rel: str, cap: int | None = None) -> dict:
     except OSError as e:
         return _own_file_refusal(404, f"Not found: /workspace/{rel} ({e.strerror or e})")
     if len(body) > cap:  # grew after the stat
-        return _own_file_refusal(413, f"Refused: /workspace/{rel} is over the browser's {cap:,}-byte cap.")
+        return _own_file_refusal(413, f"Refused: /workspace/{rel} is over the web tools' {cap:,}-byte cap.")
     return {"status": 200, "headers": _own_file_headers(target.suffix.lower()), "body": body}
+
+
+def _own_file_fetch(url: str, root):
+    """http_get's answer for an own-server workspace file, from disk.
+
+    Same checks as the browsers (_own_file_response), then the same rules as
+    a network response: non-text types are refused, the body is clipped to
+    the fetch cap with the usual acquisition note.
+    """
+    rel = _own_file_path(url) or ""
+    resp = _own_file_response(root, rel)
+    if resp["status"] != 200:
+        reason = resp["body"].decode("utf-8", "replace")
+        return _fetch_outcome(
+            f"Error fetching {url}: {reason}",
+            "error" if resp["status"] == 404 else "refused",
+            url,
+            source_complete=False,
+        )
+    ctype = resp["headers"]["Content-Type"].split(";")[0].strip().lower()
+    if not (ctype.startswith("text/") or ctype in _TEXTUAL_CONTENT_TYPES or ctype == "image/svg+xml"):
+        return _fetch_outcome(
+            f"Error fetching {url}: content-type {ctype} is not text; use view_image for a picture",
+            "refused",
+            url,
+            source_complete=False,
+        )
+    body = resp["body"]
+    cap = int(settings.max_fetch_size)
+    stop_reason, stop_status = "", ""
+    if len(body) > cap:
+        stop_reason, stop_status = f"the {cap:,}-byte fetch cap", "capped"
+        body = body[: cap + 1]
+    return _finish_fetch(url, body.decode("utf-8", "replace"), cap, stop_reason, stop_status, str(len(resp["body"])))
 
 
 async def _fulfill_own_file(route, root, rel: str) -> None:
