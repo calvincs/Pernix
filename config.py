@@ -691,6 +691,24 @@ class Settings:
     # top-level entries once nothing in them has changed for this many days.
     # 0 disables the sweep.
     workspace_tmp_retention_days: int = 3
+    # --- Workspace hygiene (maintenance.py 24h tier, core/retention.py) ---
+    # Only reproducible things are swept; work products never are. 0 turns
+    # each rule off.
+    # Other top-level scratch folders tools leave behind (comma-separated
+    # names), aged out like tmp/ but on their own, longer window.
+    workspace_scratch_dirs: str = "obscura-tmp"
+    workspace_scratch_retention_days: int = 14
+    # Virtualenvs nested inside workspace projects (e.g. summaries/<id>/.venv-diar),
+    # never the workspace's own top-level .venv.
+    workspace_stale_venv_days: int = 7
+    # pip and uv download caches under <workspace>/.cache are emptied once
+    # either grows past this many MB.
+    workspace_cache_max_mb: int = 4096
+    # A bell notice (at most daily) once the workspace passes this size.
+    workspace_alert_gb: int = 75
+    # data/kernels/<session_id>/ snapshots untouched this long are deleted;
+    # that session's next kernel starts empty.
+    kernel_snapshot_retention_days: int = 30
 
     # --- Space suggestions ---
     # Pernix scans the last N days of ordinary chats at idle and offers to
@@ -713,6 +731,11 @@ class Settings:
     # values are clamped to 0..90 at use time because a typo here fills the
     # disk on a machine nobody is watching.
     backup_keep_count: int = 7
+    # Apply backup_keep_count to data/.backups too, in the daily tier. The
+    # deploy runbook copies sessions-<stamp>.db + settings-<stamp>.json there
+    # before every deploy and nothing else ever rotated them. Only snapshots
+    # rotation recognizes are touched; hand-named folders and files are not.
+    legacy_backups_auto_rotate: bool = True
 
     # --- Browser (Playwright) ---
     browser_enabled: bool = True  # browse_web tool only registered when True

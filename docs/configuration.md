@@ -507,6 +507,12 @@ never swept; leaving the knobs set is what makes it happen on its own.
 | Setting | Default | Description |
 |---|---|---|
 | `workspace_tmp_retention_days` | `3` | Days a top-level entry of the agent's scratch folder `data/workspace/tmp/` (its `TMPDIR` for bash, jobs, terminals and gates) may go untouched before the snooze sweep deletes it. Judged by the newest mtime inside the entry; symlinks are unlinked, never followed. `0` never sweeps. Range 0–365. |
+| `workspace_scratch_dirs` | `obscura-tmp` | Other top-level scratch folders in the workspace (comma-separated names, no paths), aged out like `tmp/` by the daily maintenance tier. |
+| `workspace_scratch_retention_days` | `14` | Days an entry in those folders may go untouched before it is deleted. `0` off. Range 0–365. |
+| `workspace_stale_venv_days` | `7` | Virtualenvs nested in workspace projects (a `.venv*` folder with a `pyvenv.cfg`, two or three levels down, such as `summaries/<id>/.venv-diar`) unchanged this long are deleted daily. The workspace's own top-level `.venv` is never touched. `0` off. |
+| `workspace_cache_max_mb` | `4096` | The pip and uv download caches under `workspace/.cache` are emptied when either grows past this. `0` off. |
+| `workspace_alert_gb` | `75` | A bell notice (at most once a day) when `data/workspace` passes this size. The daily tier measures it; Settings → Storage → Workspace shows the last measurement and what the sweeps removed. `0` off. |
+| `kernel_snapshot_retention_days` | `30` | `data/kernels/<session_id>/` snapshots untouched this long are deleted daily; that session's next kernel starts empty. `0` off. Range 0–3650. |
 
 **Compact database** rebuilds the file so the reclaimable space goes back to
 the disk (`PRAGMA optimize`, then `VACUUM`, then a WAL checkpoint so the main
@@ -595,6 +601,7 @@ These settings are advanced and rarely need adjusting. Listed here for completen
 | `max_edit_read_size` | `5242880` | Max file size for `file_edit`'s whole-file fuzzy-match path (5 MB). `0` disables. |
 | `audio_model_overrides` | *(empty list)* | Force `supports_audio = true` for models where auto-detection misses audio capability. |
 | `backup_keep_count` | `7` | Timestamped snapshots kept in `data/backups` by the 24h backup tier. Rotation is per-artifact (DB snapshots and memory corpora rotate independently), so a restore always has a matching pair, and it counts every database snapshot in the directory whatever naming scheme wrote it — see [Storage](#storage). Clamped to 0–90 at use time; `0` disables scheduled backups (and rotation then removes nothing, rather than reading the zero as "delete what I have"). Edit it under Settings → Storage → Backup schedule. |
+| `legacy_backups_auto_rotate` | `true` | Apply `backup_keep_count` to `data/.backups` in the daily tier as well. The deploy runbook copies a database and settings file there before every deploy. Only snapshots rotation recognizes are removed; hand-named folders and files are kept. |
 | `tool_executor_workers` | `32` | Threads in the tool-call pool. Tools run on their own pool so they can never occupy asyncio's default executor, which every API route needs for its DB reads. Occupants are blocked on IO, so raising it costs memory and PIDs rather than throughput. |
 | `background_executor_workers` | `8` | Threads for long-running idle-time background work (dream deep probes, synthesis, backups, memory dedup). Small on purpose: occupants are heavyweight and idle-time-only. |
 

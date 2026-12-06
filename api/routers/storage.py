@@ -197,6 +197,31 @@ def _legacy_backups_ledger() -> dict | None:
     return _backups_ledger(root)
 
 
+def _workspace_ledger() -> dict:
+    """The workspace size the daily hygiene duty last measured, and what its
+    sweeps removed. Read from stored state: walking a tree of tens of GB on
+    every page load is the cost this avoids, so the number can be a day old
+    and says when it was taken. `bytes` is None until the first measurement."""
+    import json
+
+    from core.retention import WORKSPACE_SIZE_STATE_KEY
+    from db import models as db
+
+    stored: dict = {}
+    try:
+        raw = db.get_snooze_state(WORKSPACE_SIZE_STATE_KEY)
+        stored = json.loads(raw) if raw else {}
+    except Exception:
+        stored = {}
+    return {
+        "path": str(settings.workspace_dir),
+        "bytes": stored.get("bytes"),
+        "measured_at": stored.get("measured_at"),
+        "alert_gb": int(getattr(settings, "workspace_alert_gb", 0) or 0),
+        "last_sweep": stored.get("last_sweep") or {},
+    }
+
+
 # The idle-archive sweep's counter does not end in `_pruned`, and it must not:
 # archiving deletes nothing. It belongs in this block anyway, because it is the
 # sweep that moves the `archived` number the sessions ledger reports — reading
@@ -232,17 +257,24 @@ def _sweep_counters() -> dict | None:
 @router.get("/api/storage")
 async def get_storage():
     """One ledger: sessions, the database file, the snapshots, the sweeps."""
-    sessions, database, backups, legacy, sweeps = await asyncio.gather(
+    sessions, database, backups, legacy, sweeps, workspace = await asyncio.gather(
         asyncio.to_thread(_session_ledger),
         asyncio.to_thread(_database_ledger),
         asyncio.to_thread(_backups_ledger),
         asyncio.to_thread(_legacy_backups_ledger),
         asyncio.to_thread(_sweep_counters),
+        asyncio.to_thread(_workspace_ledger),
     )
     # `legacy_backups` is always present and usually null: a key that appears
     # only on the boxes with the problem is a key no client remembers to look
     # for. Same shape as `backups` when it is there, so one renderer does both.
-    payload = {"sessions": sessions, "database": database, "backups": backups, "legacy_backups": legacy}
+    payload = {
+        "sessions": sessions,
+        "database": database,
+        "backups": backups,
+        "legacy_backups": legacy,
+        "workspace": workspace,
+    }
     if sweeps is not None:
         payload["sweeps"] = sweeps
     return payload

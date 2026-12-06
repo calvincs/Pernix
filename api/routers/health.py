@@ -266,6 +266,12 @@ _SETTING_BOUNDS = {
     "session_delete_archived_days": (0, 3650),
     # Scratch-folder sweep. 0 = never sweep.
     "workspace_tmp_retention_days": (0, 365),
+    # Workspace hygiene. 0 = rule off.
+    "workspace_scratch_retention_days": (0, 365),
+    "workspace_stale_venv_days": (0, 365),
+    "workspace_cache_max_mb": (0, 1_048_576),
+    "workspace_alert_gb": (0, 100_000),
+    "kernel_snapshot_retention_days": (0, 3650),
     # Space suggestions. The window has to be long enough for a habit to
     # show up across days and short enough that the prompt stays readable;
     # min_sessions/min_days are what "a habit" means, so they get real

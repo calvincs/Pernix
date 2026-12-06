@@ -31,7 +31,14 @@ SNOOZE_TIMEOUT_GRACE = 15  # seconds
 # because completion is tracked per duty: a health check that overruns must
 # not take the vacuum and the four prunes down with it, and must not mark
 # them done either.
-DAILY_DUTIES = ("memory_health", "incremental_vacuum", "prune_cron", "prune_hygiene")
+DAILY_DUTIES = (
+    "memory_health",
+    "incremental_vacuum",
+    "prune_cron",
+    "prune_hygiene",
+    "workspace_hygiene",
+    "rotate_legacy_backups",
+)
 
 # Per-duty step budget. Generous — these are hour-scale-rare jobs on a thread
 # of their own — but finite, so one wedged duty cannot hold the tier's
@@ -456,6 +463,28 @@ class MaintenanceRunner:
             # cleanup lives here too.
             retention.prune_notifications()
         return f"{token_usage} token-usage, {messages} session-message, {questions} question rows pruned"
+
+    def _duty_workspace_hygiene(self) -> str:
+        from core.retention import workspace_hygiene
+
+        # Filesystem only, no database gate: none of these paths is the DB.
+        r = workspace_hygiene()
+        return (
+            f"{r['kernels']} kernel snapshots, {r['scratch']} scratch entries, {r['venvs']} venvs, "
+            f"{r['cache_bytes'] // (1024 * 1024)} MB cache removed; workspace {r['workspace_bytes'] / 1024**3:.1f} GB"
+        )
+
+    def _duty_rotate_legacy_backups(self) -> str:
+        from scripts import backup
+
+        root = backup.legacy_backups_dir()
+        if not getattr(settings, "legacy_backups_auto_rotate", True) or not root.is_dir():
+            return "skipped"
+        keep = backup.resolve_keep()
+        if keep <= 0:
+            return "skipped (backup_keep_count is 0)"
+        result = backup.rotate(keep, False, root)
+        return f"{len(result.get('removed') or [])} legacy snapshots removed, {result.get('kept')} kept"
 
     # ------------------------------------------------------------------
     # Backups

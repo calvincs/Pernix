@@ -672,3 +672,232 @@ def prune_workspace_tmp(retention_days: int | None = None, root: Path | None = N
             root,
         )
     return removed
+
+
+# ---------------------------------------------------------------------------
+# Workspace hygiene (maintenance's daily tier)
+# ---------------------------------------------------------------------------
+#
+# The workspace is the agent's whole disk, and on a long-running box it is
+# most of data/: build trees, nested venvs, download caches and session
+# kernel snapshots that nothing aged out. These sweeps cover the parts that
+# are reproducible by definition. Work products (summaries, spaces, repos)
+# are never touched: the size alert is how an owner learns about those.
+
+
+def _tree_bytes(path: Path) -> int:
+    """Apparent size of a tree, lstat-only, never following a link."""
+    total = 0
+    stack = [str(path)]
+    while stack:
+        current = stack.pop()
+        try:
+            with os.scandir(current) as it:
+                for child in it:
+                    try:
+                        st = child.stat(follow_symlinks=False)
+                    except OSError:
+                        continue
+                    total += st.st_blocks * 512 if hasattr(st, "st_blocks") else st.st_size
+                    if child.is_dir(follow_symlinks=False):
+                        stack.append(child.path)
+        except OSError:
+            continue
+    return total
+
+
+def _remove_if_inside(entry: Path, root: Path) -> bool:
+    """Delete `entry` only if it really sits inside `root`. A symlink is
+    unlinked as a link. Races and permission errors return False."""
+    try:
+        if entry.is_symlink():
+            if entry.parent.resolve().is_relative_to(root):
+                entry.unlink()
+                return True
+            return False
+        real = entry.resolve()
+        if real == root or not real.is_relative_to(root):
+            return False
+        if real.is_dir():
+            shutil.rmtree(real)
+        else:
+            real.unlink()
+        return True
+    except FileNotFoundError:
+        return False
+    except OSError as e:
+        logger.debug("Workspace hygiene skipped %s: %s", entry, e)
+        return False
+
+
+def prune_kernel_snapshots(retention_days: int | None = None, root: Path | None = None) -> int:
+    """Delete data/kernels/<session_id>/ dirs nothing has touched for N days.
+
+    A live kernel rewrites its snapshot, so a directory this stale belongs
+    to a session that has not run code in a month; the cost of deleting it
+    is that the session's next kernel starts empty. 0 disables."""
+    days = int((retention_days if retention_days is not None else settings.kernel_snapshot_retention_days) or 0)
+    if days <= 0:
+        return 0
+    if root is None:
+        from core.kernel import KERNEL_STATE_ROOT
+
+        root = KERNEL_STATE_ROOT
+    root = Path(root)
+    if root.is_symlink() or not root.is_dir():
+        return 0
+    root = root.resolve()
+    cutoff = time.time() - days * 86400
+    removed = 0
+    for entry in sorted(root.iterdir()):
+        try:
+            if _newest_mtime(entry, cutoff) > cutoff:
+                continue
+        except OSError:
+            continue
+        if _remove_if_inside(entry, root):
+            removed += 1
+    if removed:
+        logger.info("Kernel snapshot sweep: removed %d older than %dd", removed, days)
+    return removed
+
+
+def _scratch_dir_names() -> list[str]:
+    raw = str(getattr(settings, "workspace_scratch_dirs", "") or "")
+    names = []
+    for part in raw.split(","):
+        name = part.strip().strip("/")
+        # Top-level names only: a path here could point anywhere.
+        if name and "/" not in name and name not in (".", "..") and not name.startswith(".venv"):
+            names.append(name)
+    return names
+
+
+def prune_workspace_scratch_dirs(retention_days: int | None = None, workspace: Path | None = None) -> int:
+    """The same age-out as the tmp sweep, for the other scratch folders tools
+    leave in the workspace (named in workspace_scratch_dirs). 0 disables."""
+    days = int((retention_days if retention_days is not None else settings.workspace_scratch_retention_days) or 0)
+    if days <= 0:
+        return 0
+    workspace = Path(workspace if workspace is not None else settings.workspace_dir)
+    return sum(prune_workspace_tmp(days, root=workspace / name) for name in _scratch_dir_names())
+
+
+_VENV_SEARCH_DEPTH = 3
+
+
+def prune_stale_venvs(retention_days: int | None = None, workspace: Path | None = None) -> int:
+    """Delete virtualenvs nested inside workspace projects (``.venv*`` dirs at
+    depth 2..3, e.g. summaries/<id>/.venv-diar) unchanged for N days.
+
+    A venv is reproducible from its requirements, and a one-off job's venv
+    is routinely gigabytes. The workspace's own ``.venv`` at the top level is
+    the agent's interpreter and is never a candidate. 0 disables."""
+    days = int((retention_days if retention_days is not None else settings.workspace_stale_venv_days) or 0)
+    if days <= 0:
+        return 0
+    workspace = Path(workspace if workspace is not None else settings.workspace_dir)
+    if workspace.is_symlink() or not workspace.is_dir():
+        return 0
+    workspace = workspace.resolve()
+    cutoff = time.time() - days * 86400
+    removed = 0
+    level = [workspace]
+    for depth in range(1, _VENV_SEARCH_DEPTH + 1):
+        nxt = []
+        for parent in level:
+            try:
+                children = list(os.scandir(parent))
+            except OSError:
+                continue
+            for child in children:
+                if not child.is_dir(follow_symlinks=False):
+                    continue
+                path = Path(child.path)
+                is_venv = child.name.startswith(".venv") and (path / "pyvenv.cfg").exists()
+                if is_venv and depth >= 2:
+                    try:
+                        if _newest_mtime(path, cutoff) <= cutoff and _remove_if_inside(path, workspace):
+                            removed += 1
+                    except OSError:
+                        pass
+                elif not is_venv and not child.name.startswith("."):
+                    nxt.append(path)
+        level = nxt
+    if removed:
+        logger.info("Stale venv sweep: removed %d nested venv(s) older than %dd", removed, days)
+    return removed
+
+
+# Download caches that refill on demand. Paths are relative to the workspace.
+_CAPPED_CACHES = (".cache/pip", ".cache/uv")
+
+
+def cap_workspace_caches(max_mb: int | None = None, workspace: Path | None = None) -> int:
+    """Empty any download cache that has grown past max_mb. Returns bytes
+    freed. A cache is all-or-nothing on purpose: pip and uv rebuild a
+    missing cache cleanly, and a half-pruned one is theirs to get wrong.
+    0 disables."""
+    limit = int((max_mb if max_mb is not None else settings.workspace_cache_max_mb) or 0)
+    if limit <= 0:
+        return 0
+    workspace = Path(workspace if workspace is not None else settings.workspace_dir)
+    if not workspace.is_dir():
+        return 0
+    workspace = workspace.resolve()
+    freed = 0
+    for rel in _CAPPED_CACHES:
+        cache = workspace / rel
+        if cache.is_symlink() or not cache.is_dir():
+            continue
+        size = _tree_bytes(cache)
+        if size > limit * 1024 * 1024 and _remove_if_inside(cache, workspace):
+            freed += size
+            logger.info("Cache cap: emptied %s (%d MB > %d MB)", cache, size // (1024 * 1024), limit)
+    return freed
+
+
+def measure_workspace(workspace: Path | None = None) -> int:
+    """Total bytes on disk under the workspace (what `du` reports)."""
+    workspace = Path(workspace if workspace is not None else settings.workspace_dir)
+    return _tree_bytes(workspace) if workspace.is_dir() else 0
+
+
+WORKSPACE_SIZE_STATE_KEY = "workspace_size"
+
+
+def workspace_hygiene() -> dict:
+    """All of the above, then measure the workspace and raise a notice when it
+    passes workspace_alert_gb. The measurement is stored for the Storage tab,
+    which must not walk a 40 GB tree on every page load."""
+    import json
+
+    result = {
+        "kernels": prune_kernel_snapshots(),
+        "scratch": prune_workspace_scratch_dirs(),
+        "venvs": prune_stale_venvs(),
+        "cache_bytes": cap_workspace_caches(),
+    }
+    size = measure_workspace()
+    result["workspace_bytes"] = size
+    try:
+        db.set_snooze_state(
+            WORKSPACE_SIZE_STATE_KEY,
+            json.dumps({"bytes": size, "measured_at": time.time(), "last_sweep": dict(result)}),
+        )
+    except Exception as e:
+        logger.debug("Could not store workspace size: %s", e)
+    alert_gb = int(getattr(settings, "workspace_alert_gb", 0) or 0)
+    if alert_gb > 0 and size > alert_gb * 1024**3:
+        from core.notices import notify
+
+        notify(
+            "system.workspace_large",
+            f"Workspace is {size / 1024**3:.0f} GB",
+            f"data/workspace has passed the {alert_gb} GB alert level. "
+            "Settings → Storage shows what the automatic sweeps already removed; "
+            "the rest is work products to review by hand.",
+            dedup_key=f"workspace_large:{datetime.now(timezone.utc).strftime('%Y-%m-%d')}",
+        )
+        result["alert"] = True
+    return result

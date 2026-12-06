@@ -3099,6 +3099,40 @@ const SWEEP_LABELS = {
     archived_sessions_pruned: 'Archived chats deleted',
 };
 
+// The workspace is measured once a day by the maintenance tier, not here:
+// walking tens of GB on every visit to this tab would be the slowest thing
+// on it. So the size says when it was taken.
+function _buildWorkspaceLedger(ws) {
+    const rows = [];
+    if (ws.bytes == null) {
+        rows.push(_ledgerRow('Size', 'not measured yet (daily)'));
+    } else {
+        const over = ws.alert_gb > 0 && ws.bytes > ws.alert_gb * 1024 ** 3;
+        rows.push(_ledgerRow('Size', formatBytes(ws.bytes) + (over ? ' — over the alert level' : '')));
+        if (ws.measured_at) rows.push(_ledgerRow('Measured', new Date(ws.measured_at * 1000).toLocaleString()));
+    }
+    rows.push(_ledgerRow('Alert level', ws.alert_gb > 0 ? `${ws.alert_gb} GB` : 'off'));
+    const s = ws.last_sweep || {};
+    const removed = [
+        s.kernels ? `${s.kernels} kernel snapshots` : '',
+        s.scratch ? `${s.scratch} scratch entries` : '',
+        s.venvs ? `${s.venvs} nested venvs` : '',
+        s.cache_bytes ? `${formatBytes(s.cache_bytes)} of download cache` : '',
+    ].filter(Boolean);
+    rows.push(_ledgerRow('Last sweep removed', removed.length ? removed.join(', ') : 'nothing'));
+    return el('div', { class: 'settings-section' }, [
+        el('h3', {}, [
+            text('Workspace'),
+            buildHelpIcon(
+                'The agent\'s working folder. Each day Pernix removes the reproducible parts: old kernel '
+                + 'snapshots, stale scratch folders, venvs nested in projects, and oversized pip/uv caches. '
+                + 'Work products are never removed; a notice fires when the folder passes the alert level.'
+            ),
+        ]),
+        ...rows,
+    ]);
+}
+
 function _buildSweepsLedger(sweeps) {
     const rows = Object.entries(sweeps)
         .filter(([key, value]) => value && (SWEEP_LABELS[key] || key.endsWith('_pruned')))
@@ -3380,6 +3414,7 @@ function buildStorageTab(settingSections = []) {
         if (data.legacy_backups) {
             host.appendChild(_buildBackupsLedger(data.legacy_backups, render, flash?.legacyBackups, 'legacy'));
         }
+        if (data.workspace) host.appendChild(_buildWorkspaceLedger(data.workspace));
         for (const section of otherSections) host.appendChild(section);
         const sweeps = data.sweeps ? _buildSweepsLedger(data.sweeps) : null;
         if (sweeps) host.appendChild(sweeps);
