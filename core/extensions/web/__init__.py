@@ -112,7 +112,7 @@ async def _get_browser_async():
             from playwright.async_api import async_playwright
         except ImportError:
             raise RuntimeError(
-                "Playwright is not installed. Install with: " "pip install playwright && playwright install chromium"
+                "Playwright is not installed. Install with: pip install playwright && playwright install chromium"
             )
 
         try:
@@ -142,7 +142,7 @@ async def _get_browser_async():
             _browser_loop = None
             err = str(e).lower()
             if "executable doesn't exist" in err or "browser" in err:
-                raise RuntimeError(f"Chromium not installed. Run: playwright install chromium\n" f"Original error: {e}")
+                raise RuntimeError(f"Chromium not installed. Run: playwright install chromium\nOriginal error: {e}")
             raise
 
 
@@ -987,17 +987,82 @@ def _own_file_path(url: str) -> str | None:
 
 
 def _own_files_root(ctx: dict | None = None):
-    """The workspace root own-server file requests resolve against: the
-    session's sandbox override when it has one, else the tool call's
-    workspace (the same root file_read uses). Call on the tool's thread."""
-    from pathlib import Path
+    """What own-server file requests from this tool call are answered from:
+    the files the server itself serves (_OwnFiles). Call on the tool's
+    thread."""
+    return _OwnFiles((ctx or {}).get("session_id", "") or "")
 
-    from core.tools import paths
 
-    override = (ctx or {}).get("workspace_override")
-    if override:
-        return Path(override).resolve()
-    return paths.workspace()
+class _OwnFiles:
+    """Own-server file requests, answered from the same files the server
+    serves for the same URL (api/routers/workspace.py).
+
+    The server serves /workspace/<file> from the shared workspace, or from an
+    incognito session's own folder when the URL names that session
+    (?session_id=); /wsview/<grant>/<file> from the folder the signed grant
+    names. A sandbox a session works in (workspace_override) is never served,
+    so it is never the root here: resolving against it answered 404 for a
+    page the server serves (2026-12-07). The calling session reaches its own
+    incognito folder and no other session's.
+    """
+
+    def __init__(self, session_id: str = ""):
+        self.session_id = session_id or ""
+
+    def _served_root(self, sid: str):
+        from pathlib import Path
+
+        if sid:
+            from core import incognito
+
+            private = incognito.session_workspace(sid)
+            if private is not None:
+                if incognito.root_of(sid) != incognito.root_of(self.session_id or None):
+                    return None
+                return private.resolve()
+        return Path(settings.workspace_dir).resolve()
+
+    def response(self, url: str, cap: int | None = None) -> dict:
+        """status / headers / body for one own-server URL. Blocking."""
+        from urllib.parse import parse_qs, urlsplit
+
+        rel = _own_file_path(url)
+        if rel is None:
+            return _own_file_refusal(404, f"Not found: {url}")
+        parts = urlsplit(url)
+        if parts.path.startswith(_VIEW_PREFIX):
+            from fastapi import HTTPException
+
+            from api.routers.workspace import _check_view_grant
+
+            grant = parts.path[len(_VIEW_PREFIX) :].partition("/")[0]
+            try:
+                sid, folder = _check_view_grant(grant)
+            except HTTPException as e:
+                return _own_file_refusal(e.status_code, f"Refused: {e.detail}")
+            root = self._served_root(sid)
+            if root is None:
+                return _own_file_refusal(404, f"Not found: /workspace/{rel}")
+            try:
+                scope = (root / folder).resolve()
+                target = (root / rel).resolve()
+            except OSError:
+                return _own_file_refusal(404, f"Not found: /workspace/{rel}")
+            if not scope.is_relative_to(root) or not target.is_relative_to(scope):
+                return _own_file_refusal(403, f"Refused: /workspace/{rel} is outside this page's folder.")
+        else:
+            sid = (parse_qs(parts.query).get("session_id") or [""])[0]
+            root = self._served_root(sid)
+            if root is None:
+                return _own_file_refusal(404, f"Not found: /workspace/{rel}")
+        return _own_file_response(root, rel, cap)
+
+
+def _own_url_response(files, url: str) -> dict:
+    """files: an _OwnFiles, or a fixed root Path (tests)."""
+    if isinstance(files, _OwnFiles):
+        return files.response(url)
+    return _own_file_response(files, _own_file_path(url) or "")
 
 
 def _own_file_headers(suffix: str) -> dict:
@@ -1077,8 +1142,7 @@ def _own_file_fetch(url: str, root):
     a network response: non-text types are refused, the body is clipped to
     the fetch cap with the usual acquisition note.
     """
-    rel = _own_file_path(url) or ""
-    resp = _own_file_response(root, rel)
+    resp = _own_url_response(root, url)
     if resp["status"] != 200:
         reason = resp["body"].decode("utf-8", "replace")
         return _fetch_outcome(
@@ -1104,9 +1168,9 @@ def _own_file_fetch(url: str, root):
     return _finish_fetch(url, body.decode("utf-8", "replace"), cap, stop_reason, stop_status, str(len(resp["body"])))
 
 
-async def _fulfill_own_file(route, root, rel: str) -> None:
+async def _fulfill_own_file(route, root, url: str) -> None:
     """Answer a routed own-server file request from disk."""
-    resp = await _asyncio_mod.to_thread(_own_file_response, root, rel)
+    resp = await _asyncio_mod.to_thread(_own_url_response, root, url)
     await route.fulfill(status=resp["status"], headers=resp["headers"], body=resp["body"])
 
 
@@ -1269,9 +1333,8 @@ async def _browse_and_extract_async(
         # (_own_file_path), so a workspace page's subresources load and a
         # fetch to its API does not. On the context, so a popup is covered.
         async def _ssrf_route_handler(route, request):
-            rel = _own_file_path(request.url)
-            if rel is not None:
-                await _fulfill_own_file(route, files_root, rel)
+            if _own_file_path(request.url) is not None:
+                await _fulfill_own_file(route, files_root, request.url)
             elif _request_refused(request.url, allow_loopback):
                 await route.abort("blockedbyclient")
             else:

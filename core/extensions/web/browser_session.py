@@ -368,7 +368,13 @@ async def _listing(ids: list[str]) -> str:
 async def _open(
     owner: str, url: str, width: int, height: int, out_root: Path, allow_loopback: bool, proxy_url: str
 ) -> dict:
-    from core.extensions.web import _browser_proxy, _fulfill_own_file, _get_browser_async, _own_file_path
+    from core.extensions.web import (
+        _browser_proxy,
+        _fulfill_own_file,
+        _get_browser_async,
+        _own_file_path,
+        _OwnFiles,
+    )
 
     browser = await _get_browser_async()
     # All traffic goes through the egress proxy (see _browser_proxy); service
@@ -388,11 +394,13 @@ async def _open(
 
         # Workspace files on the own server are answered from disk (the
         # browser cannot reach that server itself; see _own_file_path), from
-        # the same root this page's screenshots go under.
+        # the files the server serves for that URL (_OwnFiles), never from
+        # the session's sandbox.
+        files = _OwnFiles(owner)
+
         async def _route(route, request):
-            rel = _own_file_path(request.url)
-            if rel is not None:
-                await _fulfill_own_file(route, out_root, rel)
+            if _own_file_path(request.url) is not None:
+                await _fulfill_own_file(route, files, request.url)
             elif _host_blocked(sess, request.url, allow_loopback):
                 sess.blocked_requests += 1
                 await route.abort("blockedbyclient")

@@ -167,7 +167,7 @@ def test_an_oversize_file_is_refused_with_a_reason(root):
     assert web._OWN_FILE_CAP == 64 * 1024 * 1024
 
 
-def test_the_route_fulfils_from_disk():
+def test_the_route_fulfils_from_disk(own):
     class Route:
         def __init__(self):
             self.kw = None
@@ -177,7 +177,7 @@ def test_the_route_fulfils_from_disk():
 
     async def go(root):
         r = Route()
-        await web._fulfill_own_file(r, root, "site/style.css")
+        await web._fulfill_own_file(r, root, f"http://localhost:{own}/workspace/site/style.css")
         return r.kw
 
     import tempfile
@@ -251,6 +251,7 @@ def test_browse_web_opens_a_workspace_page_with_its_subresources(root, own, real
 @needs_chromium
 def test_the_browser_tool_opens_a_workspace_page(root, own, real_browser, monkeypatch):
     monkeypatch.setattr(web.settings, "network_enabled", True, raising=False)
+    monkeypatch.setattr(web.settings, "workspace_dir", str(root), raising=False)
 
     async def go():
         try:
@@ -336,3 +337,62 @@ def test_http_get_clips_a_large_own_file_to_the_fetch_cap(root, own, no_network,
     text, meta = web.http_get(f"http://localhost:{own}/workspace/site/index.html")
     assert meta["fetch_status"] == "capped" and meta["source_complete"] is False
     assert text.startswith("<!doctype ")
+
+
+# --- own URLs resolve to what the server serves (2026-12-07) -----------------
+# http_get of a served page answered 404: the tool resolved own URLs against
+# the session's sandbox (workspace_override), which the server never serves.
+
+
+@pytest.fixture
+def served(root, tmp_path, monkeypatch):
+    monkeypatch.setattr(web.settings, "workspace_dir", str(root), raising=False)
+    sandbox = tmp_path / "sandbox"
+    sandbox.mkdir()
+    (sandbox / "only-in-sandbox.txt").write_text("sandbox")
+    return {"session_id": "s-main", "workspace_override": str(sandbox)}
+
+
+def test_a_served_file_is_fetched_even_from_a_sandboxed_session(root, own, no_network, served):
+    text, meta = web.http_get(f"https://localhost:{own}/workspace/site/style.css", _context=served)
+    assert meta["fetch_status"] == "ok", text
+    assert text == (root / "site" / "style.css").read_text()
+    grant = ws_router.make_view_grant("site")
+    text, meta = web.http_get(f"https://localhost:{own}/wsview/{grant}/site/index.html", _context=served)
+    assert meta["fetch_status"] == "ok", text
+
+
+def test_files_the_server_does_not_serve_are_refused(root, tmp_path, own, no_network, served):
+    # In the sandbox but not the served workspace: the server answers 404.
+    text, meta = web.http_get(f"http://localhost:{own}/workspace/only-in-sandbox.txt", _context=served)
+    assert meta["fetch_status"] == "error" and "Not found" in text
+    # A symlink out of the workspace and an encoded traversal.
+    (tmp_path / "secret.txt").write_text("TOPSECRET")
+    os.symlink(tmp_path / "secret.txt", root / "site" / "escape.txt")
+    text, meta = web.http_get(f"http://localhost:{own}/workspace/site/escape.txt", _context=served)
+    assert meta["fetch_status"] == "refused" and "TOPSECRET" not in text
+    text, meta = web.http_get(f"http://localhost:{own}/workspace/site/%2e%2e/%2e%2e/secret.txt", _context=served)
+    assert meta["fetch_status"] == "refused" and "TOPSECRET" not in text
+    # A grant reaches only its own folder, and a forged grant nothing.
+    (root / "other").mkdir()
+    (root / "other" / "x.txt").write_text("x")
+    grant = ws_router.make_view_grant("site")
+    text, meta = web.http_get(f"http://localhost:{own}/wsview/{grant}/other/x.txt", _context=served)
+    assert meta["fetch_status"] == "refused"
+    text, meta = web.http_get(f"http://localhost:{own}/wsview/1.-.-.forged/site/style.css", _context=served)
+    assert meta["fetch_status"] != "ok"
+
+
+def test_only_the_calling_session_reaches_its_incognito_folder(tmp_path, monkeypatch):
+    from core import incognito
+
+    private = tmp_path / "private"
+    private.mkdir()
+    (private / "p.txt").write_text("mine")
+    monkeypatch.setattr(web.settings, "workspace_dir", str(tmp_path / "shared"), raising=False)
+    monkeypatch.setattr(incognito, "session_workspace", lambda sid: private if sid == "s-inc" else None)
+    monkeypatch.setattr(incognito, "root_of", lambda sid: "inc-root" if sid == "s-inc" else None)
+    port = web.settings.port
+    url = f"http://localhost:{port}/workspace/p.txt?session_id=s-inc"
+    assert web._OwnFiles("s-inc").response(url)["status"] == 200
+    assert web._OwnFiles("s-other").response(url)["status"] == 404
