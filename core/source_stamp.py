@@ -3,7 +3,8 @@
 A document or a memory entry describes the state of things when it was
 written. Read back later, its present tense ("X is not yet exercised") is
 easy to repeat as if it were current. When a tool result is a read of a
-document (file_read of docs/*.md, or any file with a dated status header) or
+document (file_read of docs/*.md, a shell cat/head/tail/sed -n/less/bat of a
+*.md file, or any such read with a dated status header) or
 a memory recall, one line is appended to it saying when the source was
 written and to probe live state before stating it as current.
 
@@ -26,6 +27,13 @@ _HEADER_RE = re.compile(
     re.IGNORECASE | re.MULTILINE,
 )
 _HEADER_LINES = 30
+# A shell read of one document: cat/head/tail/less/bat/sed -n with a file
+# operand. Only a simple command qualifies (no pipes, chains or
+# substitutions), so a test run or a build never gets the note.
+_SHELL_READ_RE = re.compile(
+    r"^\s*(?:cat|head|tail|less|bat|sed\s+-n)\b(?P<rest>[^|;&<>`$()]*)$"
+)
+_MD_OPERAND_RE = re.compile(r"(?:^|\s)['\"]?([^\s'\"]+\.md)['\"]?(?=\s|$)", re.IGNORECASE)
 _DATE_RE = re.compile(r"\b(20\d{2}-\d{2}-\d{2})\b")
 _EPOCH_RE = re.compile(r"@(1\d{9})\b")
 
@@ -65,6 +73,19 @@ def stamp(tool_name: str, args: dict | None, content: str, now: float | None = N
         if m:
             return _line("document", _when(_parse(m.group(1)), today))
         if _DOC_PATH_RE.search(path):
+            dates = [d for d in (_parse(x) for x in _DATE_RE.findall(head)) if d and d <= today]
+            return _line("document", _when(max(dates) if dates else None, today))
+        return ""
+    if tool_name == "bash":
+        command = str((args or {}).get("command") or "")
+        m = _SHELL_READ_RE.match(command.strip())
+        if not m:
+            return ""
+        head = "\n".join(content.splitlines()[:_HEADER_LINES])
+        h = _HEADER_RE.search(head)
+        if h:
+            return _line("document", _when(_parse(h.group(1)), today))
+        if _MD_OPERAND_RE.search(m.group("rest")):
             dates = [d for d in (_parse(x) for x in _DATE_RE.findall(head)) if d and d <= today]
             return _line("document", _when(max(dates) if dates else None, today))
         return ""

@@ -42,3 +42,21 @@ def test_routine_reads_are_not_stamped():
     assert stamp("file_read", {"path": "src/app.py"}, "import os\nprint(1)\n", _NOW) == ""
     assert stamp("bash", {"command": "ls"}, "Status: 2026-01-01", _NOW) == ""
     assert stamp("file_read", {"path": "docs/a.md"}, "", _NOW) == ""
+
+
+def test_shell_head_of_a_markdown_doc_is_stamped():
+    out = "[cwd: /app/data/workspace]\n# Dream plan\n\nUpdated 2026-10-01: phase 3 pending.\n"
+    note = stamp("bash", {"command": "head -40 /app/docs/dev/dream-plan.md"}, out, now=_NOW)
+    assert "2026-10-01 (67 days ago)" in note
+    undated = stamp("bash", {"command": "sed -n 1,20p notes/plan.md"}, "# Plan\nsome text\n", now=_NOW)
+    assert undated.startswith("Note: this document was written at an earlier date")
+
+
+def test_other_shell_output_is_never_stamped():
+    dated = "Status: 2026-11-30 all green\n"
+    assert stamp("bash", {"command": "pytest -q"}, dated, now=_NOW) == ""
+    assert stamp("bash", {"command": "cat a.md | wc -l"}, "12\n", now=_NOW) == ""
+    assert stamp("bash", {"command": "cat log.txt"}, "hello\n", now=_NOW) == ""
+    assert stamp("bash", {"command": "ls docs"}, "a.md\n", now=_NOW) == ""
+    # a non-markdown file with a dated status header is a document
+    assert "2026-11-30" in stamp("bash", {"command": "cat STATUS.txt"}, dated, now=_NOW)

@@ -3569,7 +3569,8 @@ async def _record_round_results(
             if _hint:
                 stored_content = stored_content + "\n\n" + _hint
 
-        # Source stamp (core/source_stamp.py): a read of a dated document or
+        # Source stamp (core/source_stamp.py): a read (file_read or a shell
+        # cat/head/tail/sed -n) of a dated document or
         # a memory recall gets one line saying it describes the past. Same
         # append-only channel as the lesson hint.
         if not result.was_error:
