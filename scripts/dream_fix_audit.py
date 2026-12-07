@@ -28,6 +28,17 @@ after re-adjudication — corroboration, not the classifier.
 
 Dry run is read-only. --apply deletes exactly the REMOVE bucket via
 store.delete_entry (entry-level, FTS-index-aware) and requires --yes.
+
+Dream-overhaul cleanup (owner-run, once, after the overhaul deploys):
+    python scripts/dream_fix_audit.py --overhaul                # dry run: the plan
+    python scripts/dream_fix_audit.py --overhaul --apply --yes  # do it
+
+It (1) archives every pending/validated open_question row (the kind is
+retired), (2) deletes the dream_fix notes written by the four hypotheses in
+BAD_ORIGINS (known-wrong corrections), and (3) re-queues every other
+promoted hypothesis that wrote a dream_fix note (status back to pending) so
+the structured judge re-decides it; a re-validated one archives its loser.
+The notes from (3) are left in place.
 """
 
 from __future__ import annotations
@@ -50,6 +61,10 @@ MARKET_QUANTITY_RE = re.compile(
 # level (7,259.22), a percentage move, or an all-time-high claim.
 SNAPSHOT_EVIDENCE_RE = re.compile(r"(?i)(\$\s?\d|\b\d{1,2},\d{3}(\.\d+)?\b|\b\d+(\.\d+)?%|\ball-time high|record high)")
 ORIGIN_REF_RE = re.compile(r"dream:([0-9a-f]{6,12})")
+
+# Hypotheses whose dream_fix notes were reviewed and found wrong (circular
+# restatements and conditional-vs-fact misreads). Their notes are deleted.
+BAD_ORIGINS = ("c5ae20b5ce3f", "1f4446429bf2", "22e85eac0e4a", "c9cd1357193a")
 
 
 def classify(content: str) -> str:
@@ -103,6 +118,40 @@ def collect(store, db) -> list[dict]:
     return notes
 
 
+def plan_overhaul(store, db) -> dict:
+    """What --overhaul would do. Read-only."""
+    open_q = [
+        r["id"]
+        for status in ("pending", "validated")
+        for r in db.list_dream_hypotheses(status=status, kind="open_question", limit=100000)
+    ]
+    notes = collect(store, db)
+    delete = [n for n in notes if n["origin_id"] and any(b.startswith(n["origin_id"]) for b in BAD_ORIGINS)]
+    promoted = {r["id"]: r for r in db.list_dream_hypotheses(status="promoted", limit=100000)}
+    requeue: list[str] = []
+    for n in notes:
+        if n in delete or not n["origin_id"]:
+            continue
+        for hid in promoted:
+            if hid.startswith(n["origin_id"]) and hid not in requeue:
+                requeue.append(hid)
+    return {"archive_open_questions": open_q, "delete_notes": delete, "requeue": requeue}
+
+
+def apply_overhaul(plan: dict, store, db) -> dict:
+    """Carry out a plan from plan_overhaul. Returns counts."""
+    archived = sum(bool(db.update_dream_hypothesis(hid, status="archived")) for hid in plan["archive_open_questions"])
+    deleted = 0
+    for n in plan["delete_notes"]:
+        result = store.delete_entry(n["file"], n["epoch"])
+        deleted += not (isinstance(result, str) and result.startswith("Error"))
+    requeued = sum(
+        bool(db.update_dream_hypothesis(hid, status="pending", validation_json=json.dumps({"requeued": "overhaul"})))
+        for hid in plan["requeue"]
+    )
+    return {"archived": archived, "deleted": deleted, "requeued": requeued}
+
+
 def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--json", action="store_true", help="machine-readable output")
@@ -117,6 +166,7 @@ def main() -> int:
         "For the cases regex cannot see: same-date disagreements and "
         "internally-impossible series, which the time-series rule keeps.",
     )
+    ap.add_argument("--overhaul", action="store_true", help="dream-overhaul cleanup (dry run unless --apply --yes)")
     args = ap.parse_args()
 
     from core.memory.store import get_memory_store
@@ -126,6 +176,25 @@ def main() -> int:
     if store is None:
         print("no memory store configured", file=sys.stderr)
         return 1
+
+    if args.overhaul:
+        plan = plan_overhaul(store, db)
+        if args.json:
+            print(json.dumps(plan, indent=1, default=str))
+        else:
+            print(f"archive open_question rows: {len(plan['archive_open_questions'])}")
+            print(f"delete dream_fix notes ({len(plan['delete_notes'])}):")
+            for n in plan["delete_notes"]:
+                print(f"  {n['file']} @ {n['epoch']}  (origin {n['origin_id']})")
+            print(f"re-queue for the structured judge: {len(plan['requeue'])} hypotheses")
+        if not args.apply:
+            print("\ndry run — nothing changed (add --apply --yes)")
+            return 0
+        if not args.yes:
+            print("\n--apply requires --yes", file=sys.stderr)
+            return 2
+        print(json.dumps(apply_overhaul(plan, store, db)))
+        return 0
 
     notes = collect(store, db)
     for n in notes:

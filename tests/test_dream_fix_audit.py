@@ -94,3 +94,42 @@ def test_exact_dupes_collect_keeps_oldest(monkeypatch):
     assert len(groups) == 1
     assert groups[0]["keep_epoch"] == 100
     assert groups[0]["delete_epochs"] == [101]
+
+
+def test_overhaul_cleanup_plan_and_apply(tmp_path):
+    """Dry run changes nothing; apply archives open questions, deletes the
+    notes of the known-bad origins, and re-queues the other promoted ones."""
+    from core.memory.store import MemoryStore
+    from db import models as db
+    from db.database import connect_sessions
+    from scripts.dream_fix_audit import BAD_ORIGINS, apply_overhaul, plan_overhaul
+
+    store = MemoryStore(str(tmp_path / "memories"))
+    oq = db.add_dream_hypothesis("open_question", "an old open question row", "[]")
+    good = db.add_dream_hypothesis("contradiction", "a promoted finding to re-judge", "[]")
+    db.update_dream_hypothesis(good, status="promoted", promoted_ref="correction:demo.a")
+    bad = db.add_dream_hypothesis("contradiction", "a promoted finding known to be wrong", "[]")
+    db.update_dream_hypothesis(bad, status="promoted", promoted_ref="correction:demo.a")
+    with connect_sessions() as conn:
+        conn.execute("UPDATE dream_hypotheses SET id = ? WHERE id = ?", (BAD_ORIGINS[0] + "0000", bad))
+    store.add_entry(
+        f"CONTRADICTION RESOLVED (dream:{good[:12]}): demo note one", file_name="demo.a", source="dream_fix"
+    )
+    store.add_entry(
+        f"CONTRADICTION RESOLVED (dream:{BAD_ORIGINS[0]}): demo note two",
+        file_name="demo.a",
+        source="dream_fix",
+        skip_dedup=True,
+    )
+
+    plan = plan_overhaul(store, db)
+    assert plan["archive_open_questions"] == [oq]
+    assert [n["origin_id"] for n in plan["delete_notes"]] == [BAD_ORIGINS[0]]
+    assert plan["requeue"] == [good]
+    assert db.count_dream_hypotheses(status="pending", kind="open_question") == 1  # dry run is read-only
+
+    assert apply_overhaul(plan, store, db) == {"archived": 1, "deleted": 1, "requeued": 1}
+    assert "demo note two" not in store.read_file("demo.a")
+    assert "demo note one" in store.read_file("demo.a")
+    rows = {r["id"]: r["status"] for r in db.list_dream_hypotheses(limit=10)}
+    assert rows[oq] == "archived" and rows[good] == "pending"
