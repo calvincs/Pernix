@@ -1,36 +1,19 @@
-# Dream integration plan — introspection over memory and Candor as a toggleable add-on
+# Dream integration plan — idle-time introspection over memory and post-mortems
 
-Status: Phases 0–2 IMPLEMENTED and LIVE on the box (2026-07-31) — `core/dream/`,
-migration v19, snooze Activity 14, §13 defects #1–#5 fixed. Burn-in verified over
-six triggered rounds: generation, evidence-judge refutation, Candor-backed
-hypotheses, and a full generate→validate arc across natural heartbeat cycles.
-Post-plan additions shaken out by the live rounds: snooze cycles now run to
-ladder completion and yield to user activity (per-cycle cancel event aborts
-in-flight awaits; `snooze_max_cycle_seconds` demoted to a 900s hang backstop —
-the old 60s wall clock starved the ladder tail behind one slow 117B call);
-the admin trigger (`POST /api/admin/snooze-cycle`, localhost) bypasses the
-cooldown heuristic but never the real gates, and reports `idle_blockers`;
-a day-keyed `session_type="snooze"` Dream journal session narrates the full
-thread of thought in the session list (role="notice" lines — excluded from
-messages_fts and structurally invisible to distillation). 2026-07-31 second
-wave: §13 leftovers #6–#8 cleared, claim-origin provenance (§14 Q3) shipped
-(@origin roundtrip + distill web-tool detection + dream discounting), and
-**Phase 4a (RLM deep probes) is IMPLEMENTED** (`core/dream/probe.py`,
-`dream_rlm_probe` off by default) — 9b (in-session hooks) remains future.
-Phase 3 (promotion) DEFERRED by Calvin 2026-07-31: revisit after the first
-weekly dream report (~2026-08-07), whose quality gates the start. Watch items:
-contradiction-judge polarity (fixed once — watch verdict notes), replay
-validation not yet exercised live (needs a qualifying failed single-turn
-session), journal session retention (1/day, unpruned). Deviations from the
-original proposal:
-(a) bridge gained async `predict` + `health_snapshot` only — `conjectures()`/
-`events_tail` deferred until used (ledger events carry payload hashes, not
-semantics; the intel brief is the semantic Candor source for evidence packs);
-(b) the evidence pack samples ONE memory file per step, so v1 contradiction
-discovery is intra-file; (c) scout replay uses a fresh-session `SessionBrief`
-carrying the original session id (exclusion still works, and the historical
-brief is unrecoverable anyway — this also keeps the counterfactual clean of
-the failure transcript); (d) the report's first enable only starts the clock.
+Status (current truth; the body below is the ORIGINAL 2026-07 proposal, kept for
+history — where it disagrees with this header, this header wins):
+
+- LIVE as `core/dream/`, snooze Activity 14, gated on `dream_enabled`.
+- Candor is retired (2026-10): no Candor evidence, no `tool_pattern` generation
+  (the kind survives only for historical rows via `RETIRED_KINDS`).
+- The adaptive layer is retired (3.2): validated findings mint no routing hints
+  or policies. `lesson_ineffective` findings are report-only.
+- Corrections auto-apply: a validated contradiction / memory_stale finding is
+  applied at promotion (no veto window), narrated in the dream journal, with at
+  most one `dream.corrections_applied` notice per day.
+- Deep probes (`core/dream/probe.py`) and the weekly report exist but are
+  candidates for removal; see the overhaul notes when they land.
+
 Every constraint cited below was verified against the working tree (file:line), not
 recalled from docs. Companion precedent: `docs/dev/candor-integration-plan.md`.
 
