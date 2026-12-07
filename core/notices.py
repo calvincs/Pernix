@@ -106,6 +106,9 @@ CATEGORIES: dict[str, Category] = {
     "review.pending": Category("bell", coalesce=True),
     # --- dream ---------------------------------------------------------------
     "dream.corrections_applied": Category("log", dedup_daily=True),
+    # Credential-shaped text found where dream may not rewrite it (workspace
+    # files, the sessions database): paths only, never the value.
+    "dream.secrets_found": Category("bell", dedup_daily=True),
     "dream.queue_stalled": Category("log"),
     "dream.promotion_stalled": Category("log"),
     # --- spaces ---------------------------------------------------------------

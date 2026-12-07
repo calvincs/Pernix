@@ -62,8 +62,13 @@ def sanitize_entry_content(content: str) -> str:
     horizontal rule inside an entry body splits it into an epoch-less
     fragment that silently drops on the next reindex. Rendered as
     ``- - -`` (still a markdown rule) so the visual intent survives.
+
+    Also the secret chokepoint: every write path calls this, so credential-
+    shaped values (core.memory.secrets) are masked before they reach disk.
     """
-    return re.sub(r"(?m)^---$", "- - -", content)
+    from core.memory.secrets import mask_secrets
+
+    return mask_secrets(re.sub(r"(?m)^---$", "- - -", content))
 
 
 def format_entry(

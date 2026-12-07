@@ -172,6 +172,12 @@ async def run_step(is_cancelled) -> dict:
                 send_daily_notice(yesterday, _day_metrics(yesterday))
             except Exception as e:
                 logger.warning("dream: daily notice failed: %s", e)
+            from core.dream.secret_sweep import run_daily as secret_sweep
+
+            try:
+                await asyncio.to_thread(secret_sweep, store)
+            except Exception as e:
+                logger.warning("dream: secret sweep failed: %s", e)
             _check_queue_health(pending)
             _check_promotion_health()
             db.set_snooze_state("dream_journal_prune", today)
