@@ -8,7 +8,7 @@ import pytest
 
 import config
 from core.dream import run_step
-from core.dream.hypothesize import generate, is_banned_claim, is_duplicate, parse_hypotheses
+from core.dream.hypothesize import evidence_key, generate, is_banned_claim, parse_hypotheses
 from core.dream.observe import build_pack, content_hash
 from core.dream.validate import parse_judge, validate_one
 from core.llm.types import ChatResponse, TokenUsage
@@ -103,10 +103,12 @@ def test_banned_claim_filter():
     assert not is_banned_claim("Two entries disagree about which port the server uses.")
 
 
-def test_is_duplicate_matches_near_identical():
-    existing = ["browse_web fails frequently on sites requiring JavaScript rendering."]
-    assert is_duplicate("browse_web fails frequently on sites requiring JavaScript rendering!", existing)
-    assert not is_duplicate("The memory store contains two conflicting port numbers.", existing)
+def test_evidence_key_is_order_free_and_memory_only():
+    a = {"type": "memory", "file": "f", "epoch": 1, "hash": "h1"}
+    b = {"type": "memory", "file": "f", "epoch": 2, "hash": "h2"}
+    pm = {"type": "pm", "id": "p"}
+    assert evidence_key([a, b, pm]) == evidence_key([b, a]) == "f@1#h1|f@2#h2"
+    assert evidence_key([pm]) is None
 
 
 def test_content_hash_normalizes_whitespace():
@@ -863,3 +865,63 @@ def test_probe_and_report_modules_are_gone():
     assert importlib.util.find_spec("core.dream.report") is None
     assert not hasattr(config.settings, "dream_rlm_probe")
     assert not hasattr(config.settings, "dream_report_interval_days")
+
+
+def _ledger_pack(store):
+    from core.dream.observe import EvidenceItem, EvidencePack
+
+    case = _CASES["ledger_cases"]
+    items = []
+    for i, text in enumerate(case["entries"], 1):
+        store.add_entry(text, file_name=case["file"], epoch=100 * i, skip_dedup=True)
+        items.append(
+            EvidenceItem(
+                ref_id=f"M{i}",
+                kind="memory",
+                render=f"[M{i}] {text}",
+                ref={"file": case["file"], "epoch": 100 * i, "hash": content_hash(text)},
+            )
+        )
+    return EvidencePack(items=items)
+
+
+async def test_evidence_ledger_keeps_distinct_sets_and_drops_repeats(store, dream_on, monkeypatch):
+    """Two contradictions in one file are both kept (the old kind+file dedup
+    collapsed them); the same evidence set again is dropped at generation,
+    so it never reaches the judge."""
+    case = _CASES["ledger_cases"]
+    pack = _ledger_pack(store)
+
+    async def fake_build_pack(_store):
+        return pack
+
+    monkeypatch.setattr("core.dream.observe.build_pack", fake_build_pack)
+    fake = FakeLLMClient(
+        responses=[_resp(json.dumps([case["first"], case["second"]])), _resp(json.dumps([case["repeat"]]))]
+    )
+    monkeypatch.setattr("core.llm.client.get_llm_client", lambda: fake)
+
+    assert await generate(store, _never_cancelled) == 2
+    assert await generate(store, _never_cancelled) == 0
+    rows = db.list_dream_hypotheses()
+    assert len(rows) == 2 and all(r["evidence_key"] for r in rows)
+
+    # A refuted row still blocks its evidence set.
+    for r in rows:
+        db.update_dream_hypothesis(r["id"], status="refuted")
+    fake2 = FakeLLMClient(responses=[_resp(json.dumps([case["repeat"]]))])
+    monkeypatch.setattr("core.llm.client.get_llm_client", lambda: fake2)
+    assert await generate(store, _never_cancelled) == 0
+    calls_before = fake2.call_count
+    outcome, _ = await validate_one(store, db.list_dream_hypotheses(status="pending"), _never_cancelled)
+    assert outcome is None and fake2.call_count == calls_before  # nothing reached the judge
+
+
+def test_evidence_keys_backfill_for_old_rows():
+    from core.dream.hypothesize import evidence_key_from_json
+
+    ev = [{"type": "memory", "file": "f", "epoch": 1, "hash": "h"}]
+    hid = db.add_dream_hypothesis("contradiction", "an old row without a key", json.dumps(ev))
+    assert db.backfill_dream_evidence_keys(evidence_key_from_json) == 1
+    assert db.dream_evidence_key_exists("f@1#h")
+    assert db.list_dream_hypotheses()[0]["id"] == hid

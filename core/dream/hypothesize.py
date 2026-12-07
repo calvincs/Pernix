@@ -5,8 +5,10 @@ offered by the pack. Defensive parse per snooze convention (fence strip,
 empty on failure). Two hard filters before anything is stored:
   - the fc329cb class ("X is missing/unconfigured") is rejected outright —
     it is exactly the conclusion class that validated poorly in production;
-  - near-duplicates of ANY existing hypothesis (including refuted ones) are
-    dropped, so the dreamer cannot resurrect an idea validation killed.
+  - a candidate whose evidence key (the sorted set of cited memory refs,
+    file + epoch + content hash) is already recorded under ANY status,
+    refuted included, is dropped without an LLM call: the same evidence is
+    never judged twice, and a refuted idea stays dead until an entry changes.
 A kind-specific gate on top: a contradiction must cite at least two memory
 refs (M#), checked in parse_hypotheses. Retired kinds (RETIRED_KINDS) are
 dropped at parse; they stay in db.DREAM_HYPOTHESIS_KINDS for historical rows.
@@ -17,7 +19,6 @@ from __future__ import annotations
 import json
 import logging
 import re
-from difflib import SequenceMatcher
 
 from config import settings
 from db import models as db
@@ -26,8 +27,6 @@ logger = logging.getLogger("pernix.dream.hypothesize")
 
 _STATEMENT_MIN = 20
 _STATEMENT_MAX = 600
-_DEDUP_THRESHOLD = 0.8
-_EXISTING_SCAN_LIMIT = 500
 
 # fc329cb: never conclude absence from absence of configuration. Two forms:
 # an explicit negation near a config-state word, or a config-ish noun said to
@@ -114,6 +113,8 @@ def parse_hypotheses(raw: str) -> list[dict]:
         evidence_ids = [str(e).strip() for e in evidence if str(e).strip()]
         if not evidence_ids:
             continue
+        if kind == "memory_stale" and not any(e.startswith("M") for e in evidence_ids):
+            continue  # nothing in memory to call stale
         if kind == "contradiction" and len({e for e in evidence_ids if e.startswith("M")}) < 2:
             # A contradiction is between two memory entries. One citing a
             # single entry (or only post-mortems) cannot be judged as one,
@@ -131,11 +132,24 @@ def is_banned_claim(statement: str) -> bool:
     return bool(_BANNED_CLAIM_RE.search(statement))
 
 
-def is_duplicate(statement: str, existing_statements: list[str]) -> bool:
-    for prior in existing_statements:
-        if SequenceMatcher(None, statement, prior).ratio() >= _DEDUP_THRESHOLD:
-            return True
-    return False
+def evidence_key(evidence: list[dict]) -> str | None:
+    """Sorted set of cited memory refs as one string, or None without any."""
+    refs = sorted(
+        {
+            f"{e.get('file')}@{e.get('epoch')}#{e.get('hash')}"
+            for e in evidence
+            if isinstance(e, dict) and e.get("type") == "memory" and e.get("file")
+        }
+    )
+    return "|".join(refs) or None
+
+
+def evidence_key_from_json(evidence_json: str | None) -> str | None:
+    try:
+        ev = json.loads(evidence_json or "[]")
+    except (TypeError, ValueError):
+        return None
+    return evidence_key(ev if isinstance(ev, list) else [])
 
 
 async def generate(store, is_cancelled) -> int:
@@ -202,8 +216,9 @@ async def generate(store, is_cancelled) -> int:
 
     candidates = parse_hypotheses(raw)[:max_n]
     refs = pack.refs_by_id()
-    existing_rows = db.list_dream_hypotheses(limit=_EXISTING_SCAN_LIMIT)
-    existing = [r["statement"] for r in existing_rows]
+    if not db.get_snooze_state("dream_evidence_keys_backfilled"):
+        db.backfill_dream_evidence_keys(evidence_key_from_json)
+        db.set_snooze_state("dream_evidence_keys_backfilled", "1")
 
     saved = 0
     for h in candidates:
@@ -216,16 +231,18 @@ async def generate(store, is_cancelled) -> int:
         if not cited:
             logger.debug("dream: dropped hypothesis with unknown refs: %s", h["evidence"])
             continue
-        if is_duplicate(h["statement"], existing):
-            continue
         evidence = [{**item.ref, "type": item.kind, "quote": item.render[:400]} for item in cited]
+        key = evidence_key(evidence)
+        if key and db.dream_evidence_key_exists(key):
+            logger.debug("dream: evidence set already judged: %s", key)
+            continue
         db.add_dream_hypothesis(
             kind=h["kind"],
             statement=h["statement"],
             evidence_json=json.dumps(evidence),
             confidence=h["confidence"],
+            evidence_key=key,
         )
-        existing.append(h["statement"])
         saved += 1
 
     # LLM call completed — advance cursors.

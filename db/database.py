@@ -1385,6 +1385,18 @@ MIGRATIONS: list[tuple[int, str, list[str]]] = [
             "ALTER TABLE sessions ADD COLUMN purging_at TEXT",
         ],
     ),
+    (
+        49,
+        "dream evidence-key ledger",
+        [
+            # Sorted set of the memory refs (file, epoch, content hash) a
+            # hypothesis cites. Generation drops a candidate whose key is
+            # already recorded under ANY status, so the same evidence is never
+            # judged twice. NULL on older rows until dream backfills them.
+            "ALTER TABLE dream_hypotheses ADD COLUMN evidence_key TEXT",
+            "CREATE INDEX IF NOT EXISTS idx_dream_hyp_evidence_key ON dream_hypotheses(evidence_key)",
+        ],
+    ),
 ]
 
 

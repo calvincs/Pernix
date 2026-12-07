@@ -3662,8 +3662,7 @@ def recover_abandoned_continuations() -> list[dict]:
             for row in rows:
                 if int(row["attempts"] or 0) >= CONTINUATION_RECOVERY_LIMIT:
                     conn.execute(
-                        "UPDATE goal_continuations SET status = 'abandoned', outcome = ?, settled_at = ? "
-                        "WHERE id = ?",
+                        "UPDATE goal_continuations SET status = 'abandoned', outcome = ?, settled_at = ? WHERE id = ?",
                         (
                             f"abandoned after {row['attempts']} recovery attempts — "
                             "the process died on this continuation every time",
@@ -5436,6 +5435,7 @@ def add_dream_hypothesis(
     evidence_json: str,
     origin: str = "dream_cycle",
     confidence: float = 0.0,
+    evidence_key: str | None = None,
 ) -> str:
     """Insert a dream hypothesis (status=pending). Returns id."""
     hid = _new_id()
@@ -5444,11 +5444,34 @@ def add_dream_hypothesis(
         conn.execute(
             """INSERT INTO dream_hypotheses
                (id, kind, statement, evidence_json, status, confidence, origin,
-                created_at, updated_at)
-               VALUES (?, ?, ?, ?, 'pending', ?, ?, ?, ?)""",
-            (hid, kind, statement, evidence_json, float(confidence), origin, now, now),
+                created_at, updated_at, evidence_key)
+               VALUES (?, ?, ?, ?, 'pending', ?, ?, ?, ?, ?)""",
+            (hid, kind, statement, evidence_json, float(confidence), origin, now, now, evidence_key),
         )
     return hid
+
+
+def dream_evidence_key_exists(evidence_key: str) -> bool:
+    """True when any hypothesis (any status, refuted included) already cites
+    exactly this evidence set."""
+    with connect_sessions() as conn:
+        row = conn.execute("SELECT 1 FROM dream_hypotheses WHERE evidence_key = ? LIMIT 1", (evidence_key,)).fetchone()
+        return row is not None
+
+
+def backfill_dream_evidence_keys(key_fn, limit: int = 5000) -> int:
+    """Compute evidence_key for rows written before the ledger existed.
+    `key_fn(evidence_json) -> str | None`. Returns rows updated."""
+    with connect_sessions() as conn:
+        rows = conn.execute(
+            "SELECT id, evidence_json FROM dream_hypotheses WHERE evidence_key IS NULL LIMIT ?", (limit,)
+        ).fetchall()
+        n = 0
+        for r in rows:
+            key = key_fn(r["evidence_json"]) or ""
+            conn.execute("UPDATE dream_hypotheses SET evidence_key = ? WHERE id = ?", (key, r["id"]))
+            n += 1
+        return n
 
 
 def list_dream_hypotheses(
