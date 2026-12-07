@@ -972,3 +972,8 @@ async def test_unchanged_corpus_after_backfill_makes_no_llm_call(store, dream_on
     calls = fake.call_count
     assert await generate(store, _never_cancelled) == 0
     assert fake.call_count == calls
+
+
+@pytest.mark.parametrize("case", _CASES["parse_cases"], ids=lambda c: c["name"])
+def test_parse_cases(case):
+    assert bool(parse_hypotheses(json.dumps([case["item"]]))) == case["kept"]

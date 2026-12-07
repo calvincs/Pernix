@@ -1215,6 +1215,7 @@ Output valid JSON only. No markdown fences. /no_think"""
             logger.debug("Snooze: stale-memory FTS failed for '%s': %s", changed_skill.name, e)
             return
 
+        from core.dream.hypothesize import evidence_key
         from core.dream.observe import content_hash
 
         today = datetime.now(timezone.utc).date().isoformat()
@@ -1259,6 +1260,7 @@ Output valid JSON only. No markdown fences. /no_think"""
                 evidence_json=_json.dumps([mem_ref, change_ref]),
                 origin="skill_change_sweep",
                 confidence=0.6,
+                evidence_key=evidence_key([mem_ref]),
             )
             queued += 1
 
