@@ -131,7 +131,9 @@ def test_legacy_rotation_duty_respects_switch(tmp_path, monkeypatch):
     legacy.mkdir()
     monkeypatch.setattr(backup, "legacy_backups_dir", lambda: legacy)
     calls = []
-    monkeypatch.setattr(backup, "rotate", lambda keep, dry, root: calls.append((keep, dry, root)) or {"removed": [], "kept": 0})
+    monkeypatch.setattr(
+        backup, "rotate", lambda keep, dry, root: calls.append((keep, dry, root)) or {"removed": [], "kept": 0}
+    )
     monkeypatch.setattr(backup.settings, "legacy_backups_auto_rotate", False)
     assert MaintenanceRunner()._duty_rotate_legacy_backups() == "skipped"
     monkeypatch.setattr(backup.settings, "legacy_backups_auto_rotate", True)
