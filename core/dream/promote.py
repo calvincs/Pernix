@@ -1,22 +1,21 @@
 """Pernix — Dream promotion: what a validated hypothesis turns into.
 
-Mapping by kind:
-  contradiction /
-  memory_stale        → memory corrections apply immediately on promotion:
-                        apply_memory_correction appends an additive
-                        corrective note beside the disputed entries —
-                        nothing is deleted, the dream journal narrates it,
-                        and the operator gets at most one notification per
-                        day.
-  anything else       → retired kinds (tool_pattern, lesson_ineffective,
-                        open_question): no longer generated or validated. A
-                        historical validated row leaves the queue as
-                        "reported:report-only" and nothing is written.
+contradiction / memory_stale → the judge's LOSER entry is archived
+    (core.memory.ingest.apply_memory_correction): restorable, never rewritten
+    or deleted, and only while its content still hashes to what the judge
+    saw. No note is written when the winner is a memory entry; a short note
+    naming the archived entry is written when the winner is a post-mortem.
+    Losers in user.* files are never archived — the finding is reported in
+    the daily notice instead.
+anything else → retired kinds (tool_pattern, lesson_ineffective,
+    open_question): a historical validated row leaves the queue as
+    "reported:report-only" and nothing is written.
 
 Every promotion stamps status='promoted' + promoted_ref so a hypothesis is
-promoted exactly once, and terminal report-only rows leave the queue rather
-than sitting `validated` and tripping dream.promotion_stalled. Refuted and
-expired rows never promote.
+promoted exactly once. What was archived is recorded in a day-keyed ledger
+(snooze_state dream_applied:<date>); the daily notice (send_daily_notice,
+called from the dream daily slot) lists every archived file@epoch with the
+restore command.
 """
 
 from __future__ import annotations
@@ -31,191 +30,128 @@ from db import models as db
 logger = logging.getLogger("pernix.dream")
 
 _PROMOTE_LIMIT_PER_STEP = 10
-# promoted_ref for a validated hypothesis that had nothing to propose. It is
-# a terminal marker, so the row leaves the promotion queue instead of being
-# retried forever, and it is distinguishable from a real proposal in the
-# record.
-_NO_EFFECTOR_REF = "reported:no-effector"
-# promoted_ref for a hypothesis whose evidence already produced a promotion.
-# Terminal for the same reason as _NO_EFFECTOR_REF: it must leave the queue.
-_DUPLICATE_EVIDENCE_REF = "reported:duplicate-evidence"
-# promoted_ref for a historical validated row of a retired kind; the marker
-# only takes it out of the queue.
-_REPORT_ONLY_REF = "reported:report-only"
-# Terminal markers do not count toward the step's promotion yield.
-_TERMINAL_NON_PROPOSAL = (_NO_EFFECTOR_REF, _DUPLICATE_EVIDENCE_REF, _REPORT_ONLY_REF)
+# promoted_ref markers for rows that leave the queue without archiving.
+_NO_EFFECTOR_REF = "reported:no-effector"  # no loser named (pre-structured-judge rows)
+_MOVED_REF = "reported:evidence-moved"  # loser rewritten, moved or already archived
+_USER_FILE_REF = "reported:user-file"  # loser lives in a user.* file: notify only
+_REPORT_ONLY_REF = "reported:report-only"  # historical row of a retired kind
+_APPLIED_KEY = "dream_applied:"
+RESTORE_HINT = "python scripts/memory_restore.py <file>@<epoch>"
 
 
 async def promote_validated(limit: int = _PROMOTE_LIMIT_PER_STEP) -> int:
-    """Promote up to `limit` validated hypotheses. Returns promoted count."""
+    """Promote up to `limit` validated hypotheses. Returns the archive count."""
+    import asyncio
+
     rows = db.list_dream_hypotheses(status="validated", limit=50, oldest_first=True)
-    promoted = 0
-    deferred = 0
+    archived = 0
     applied: list[dict] = []
     for row in rows:
-        if promoted >= limit:
+        if archived >= limit:
             break
-        kind = row.get("kind")
         try:
-            if kind in ("contradiction", "memory_stale"):
-                ref = _promote_memory_review(row, applied)
+            if row.get("kind") in ("contradiction", "memory_stale"):
+                ref = await asyncio.to_thread(_promote_memory_correction, row, applied)
             else:
                 ref = _REPORT_ONLY_REF
-            if ref:
-                db.update_dream_hypothesis(row["id"], status="promoted", promoted_ref=ref)
-                # A row that reached a terminal non-proposal outcome has left
-                # the queue but produced nothing to review; don't count it as
-                # a promotion or it inflates the step's reported yield.
-                if ref not in _TERMINAL_NON_PROPOSAL:
-                    promoted += 1
-            else:
-                deferred += 1
+            db.update_dream_hypothesis(row["id"], status="promoted", promoted_ref=ref)
+            if ref.startswith("archived:"):
+                archived += 1
         except Exception as e:
             logger.warning("dream promote failed for %s: %s", row["id"][:8], e)
-    if deferred:
-        # One line per pass instead of one per parked row per pass — the
-        # per-row detail is in the promoter's log lines.
-        logger.info("dream: %d validated hypotheses left for the next pass", deferred)
     if applied:
-        _announce_applied_corrections(applied)
-    return promoted
+        _record_applied(applied)
+    return archived
 
 
-def _announce_applied_corrections(applied: list[dict]) -> None:
-    """Every applied correction goes to the dream journal; the operator gets
-    one notification per day (the first pass that applies anything), because
-    an auto-applied correction is observable, not actionable — the undo is
-    deleting the tagged entry, which nobody does per notice."""
-    lines = [
-        f"{a['id'][:8]} {a['kind']} → {', '.join(a['written']) or 'no file accepted it'}: {a['statement'][:140]}"
-        for a in applied
-    ]
+def _today() -> str:
+    return time.strftime("%Y-%m-%d", time.gmtime())
+
+
+def _record_applied(applied: list[dict]) -> None:
+    """Journal each outcome and add it to today's ledger for the daily notice."""
     try:
         from core.dream.journal import append_sync
 
-        for line in lines:
-            append_sync(f"memory correction applied on validation: {line}")
+        for a in applied:
+            append_sync(f"memory correction: {a['action']} {a['target']} ({a['id'][:8]} {a['kind']})")
     except Exception as e:  # the journal is narration, never a reason to fail
         logger.debug("dream journal append failed: %s", e)
-    marker = f"dream_corrections_notice:{time.strftime('%Y-%m-%d', time.gmtime())}"
+    key = _APPLIED_KEY + _today()
     try:
-        if db.get_snooze_state(marker):
-            return
-        notices.notify(
-            "dream.corrections_applied",
-            f"Dream: {len(applied)} memory correction(s) applied",
-            (
-                "Validated dream findings now write their corrective entry when they are promoted — no "
-                "veto window, because a correction is additive (the disputed entries stay; recall surfaces "
-                "the correction beside them). Undo one by deleting the entry tagged dream:<id> in that "
-                "memory file. Further corrections today go to the Dream journal only.\n"
-                + "\n".join(f"• {line}" for line in lines[:12])
-                + (f"\n(+{len(lines) - 12} more in the journal)" if len(lines) > 12 else "")
-            ),
-            link={"kind": "tab", "tab": "dream"},
-        )
-        db.set_snooze_state(marker, "1")
-    except Exception as e:
-        logger.warning("dream: corrections notification failed: %s", e)
-
-
-def _memory_files_from_evidence(row: dict) -> list[str]:
-    """Memory file names cited by the hypothesis's pinned evidence."""
-    files: list[str] = []
-    try:
-        for item in json.loads(row.get("evidence_json") or "[]"):
-            if isinstance(item, dict) and item.get("type") in ("memory", "memory_entry"):
-                f = item.get("file") or item.get("id") or ""
-                if f and f not in files:
-                    files.append(str(f))
+        ledger = json.loads(db.get_snooze_state(key) or "[]")
     except (TypeError, ValueError):
-        pass
-    return files[:3]
+        ledger = []
+    ledger.extend(applied)
+    db.set_snooze_state(key, json.dumps(ledger[-500:]))
 
 
-_CORRECTION_DEDUP_WINDOW_S = 7 * 86400
+def send_daily_notice(day: str, metrics: dict | None = None) -> bool:
+    """One dream.corrections_applied notice for `day`'s ledger (normally
+    yesterday's, sent from the daily slot). Lists every archived file@epoch
+    and how to restore it, plus user.* findings that were not archived.
+    Returns True when a notice was sent."""
+    try:
+        ledger = json.loads(db.get_snooze_state(_APPLIED_KEY + day) or "[]")
+    except (TypeError, ValueError):
+        ledger = []
+    archived = [a for a in ledger if a.get("action") == "archived"]
+    user = [a for a in ledger if a.get("action") == "not archived (user file)"]
+    if not archived and not user:
+        return False
+    lines = []
+    if archived:
+        lines.append(f"Archived {len(archived)} memory entr{'y' if len(archived) == 1 else 'ies'} (losing side):")
+        lines += [f"• {a['target']} — {a['statement'][:140]}" for a in archived[:30]]
+        if len(archived) > 30:
+            lines.append(f"(+{len(archived) - 30} more in the Dream journal)")
+        lines.append(f"Restore one with: {RESTORE_HINT}")
+    if user:
+        lines.append(f"Not archived — in user files, review by hand ({len(user)}):")
+        lines += [f"• {a['target']} — {a['statement'][:140]}" for a in user[:15]]
+    if metrics:
+        lines.append(
+            "Dream {day}: {validated} validated, {refuted} refuted, {archived} archived.".format(day=day, **metrics)
+        )
+    notices.notify(
+        "dream.corrections_applied",
+        f"Dream: {len(archived)} memory entr{'y' if len(archived) == 1 else 'ies'} archived ({day})",
+        "\n".join(lines),
+        link={"kind": "tab", "tab": "dream"},
+        dedup_key=f"dream.corrections:{day}",
+    )
+    return True
 
 
-def _correction_already_pending(kind: str | None, files: list[str]) -> bool:
-    """True when the same files already got the same kind of correction in
-    the last week.
-
-    Dream re-derives a contradiction every time it re-samples the file that
-    holds it, so one genuinely-conflicted memory file produced four separate
-    findings. They are the same finding, and the first one already wrote the
-    note. The record of what was written is the promoted hypothesis itself:
-    same kind, same cited files, promoted (not merely reported) recently.
-    """
-    from datetime import datetime
-
-    target = set(files)
-    cutoff = time.time() - _CORRECTION_DEDUP_WINDOW_S
-    for prior in db.list_dream_hypotheses(status="promoted", kind=kind, limit=500):
-        if str(prior.get("promoted_ref") or "").startswith("reported:"):
-            continue
-        try:
-            stamp = datetime.fromisoformat(str(prior.get("updated_at") or "")).timestamp()
-        except ValueError:
-            continue
-        if stamp < cutoff:
-            continue
-        if set(_memory_files_from_evidence(prior)) == target:
-            return True
-    return False
-
-
-def _promote_memory_review(row: dict, applied: list[dict] | None = None) -> str | None:
-    """contradiction/memory_stale → a memory correction, APPLIED ON PROMOTION.
-
-    The effector (audit P5) writes a corrective entry into each cited file —
-    additive and non-destructive: the disputed entries stay, recall surfaces
-    the correction beside them. `applied` collects what landed for the
-    pass's journal/notification.
-
-    With no cited files there is no effector, so nothing is written: the
-    finding still reaches the operator through the dream report, and the
-    row leaves the queue as reported:no-effector.
-    """
+def _promote_memory_correction(row: dict, applied: list[dict]) -> str:
+    """contradiction/memory_stale → archive the judge's loser entry."""
     from core.memory.ingest import apply_memory_correction
 
-    files = _memory_files_from_evidence(row)
-    if files and _correction_already_pending(row.get("kind"), files):
-        logger.info(
-            "dream: %s correction for %s already applied this week — not re-applied",
-            row.get("kind"),
-            ", ".join(files),
-        )
-        return _DUPLICATE_EVIDENCE_REF
-    if not files:
-        logger.info(
-            "dream: %s hypothesis %s validated with no citable memory file — reported, nothing to apply",
-            row.get("kind"),
-            row["id"][:8],
-        )
-        # Terminal, not skipped. Returning None would leave the row
-        # `validated` forever at the head of this oldest-first queue, to be
-        # re-examined on every pass and eventually to fill the window — the
-        # same starvation shape that killed the validator.
+    try:
+        v = json.loads(row.get("validation_json") or "{}")
+    except (TypeError, ValueError):
+        v = {}
+    loser, winner = v.get("loser"), v.get("winner")
+    if not isinstance(loser, dict) or not loser.get("file"):
+        logger.info("dream: %s validated without a named loser — reported, nothing archived", row["id"][:8])
         return _NO_EFFECTOR_REF
     statement = (row.get("statement") or "").strip()
-    written = apply_memory_correction(
-        files,
-        statement[:1200],
+    result = apply_memory_correction(
+        loser,
+        winner if isinstance(winner, dict) else None,
+        statement,
         source_ref=f"dream:{row['id'][:12]}",
         kind=str(row.get("kind") or "contradiction"),
         approved_by="dream",
     )
-    if not written:
-        logger.warning("dream: correction for %s was accepted by no cited file", row["id"][:8])
-        return _NO_EFFECTOR_REF
-    if applied is not None:
-        applied.append(
-            {
-                "id": row["id"],
-                "kind": row.get("kind"),
-                "files": files,
-                "written": written,
-                "statement": statement,
-            }
-        )
-    return f"correction:{','.join(written)}"
+    target = f"{loser.get('file')}@{loser.get('epoch')}"
+    base = {"id": row["id"], "kind": row.get("kind"), "target": target, "statement": statement}
+    if result["status"] == "archived":
+        applied.append({**base, "action": "archived", "note_file": result.get("note_file")})
+        return f"archived:{target}"
+    if result["status"] == "user_file":
+        applied.append({**base, "action": "not archived (user file)"})
+        return _USER_FILE_REF
+    if result["status"] == "moved":
+        return _MOVED_REF
+    return _NO_EFFECTOR_REF

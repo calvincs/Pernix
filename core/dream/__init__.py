@@ -7,8 +7,9 @@ via snooze_state[dream_last_action] so neither starves.
 
 Write-permission rule (enforced by construction): this package writes only
 the dream_* tables, snooze_state dream_* keys, workspace/dreams/ files, and
-memory entries with source="dream". It never mutates entries it did not
-author.
+memory entries with source="dream"/"dream_fix". Entries it did not author it
+MAY ARCHIVE (the losing side of a validated contradiction, hash-checked,
+restorable) — never rewrite or delete — and never in user.* files.
 """
 
 from __future__ import annotations
@@ -93,8 +94,8 @@ async def run_step(is_cancelled) -> dict:
     if did:
         db.set_snooze_state("dream_last_action", did)
 
-    # Promotion: validated contradiction/memory_stale findings write their
-    # memory correction; tool_pattern/lesson_ineffective are report-only.
+    # Promotion: validated contradiction/memory_stale findings archive the
+    # losing entry; retired kinds leave the queue report-only.
     # Bounded per step, stamped status='promoted' so each promotes once.
     if not is_cancelled():
         from core.dream.promote import promote_validated
@@ -145,6 +146,15 @@ async def run_step(is_cancelled) -> dict:
                         logger.info("dream: archived %d stale %s rows (>%dd)", n, kind, ttl_days)
                 except Exception as e:
                     logger.warning("dream: %s archival failed: %s", kind, e)
+            from datetime import timedelta
+
+            from core.dream.promote import send_daily_notice
+
+            yesterday = (datetime.now(timezone.utc) - timedelta(days=1)).strftime("%Y-%m-%d")
+            try:
+                send_daily_notice(yesterday)
+            except Exception as e:
+                logger.warning("dream: daily notice failed: %s", e)
             _check_queue_health(pending)
             _check_promotion_health()
             db.set_snooze_state("dream_journal_prune", today)

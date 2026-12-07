@@ -157,7 +157,7 @@ def _build_section_list(sections: list[dict]) -> str:
     lines = []
     for s in sections:
         preview = _clean_section_content(s["content"])[:200]
-        lines.append(f"[{s['index']}] \"{s['heading']}\": {preview}")
+        lines.append(f'[{s["index"]}] "{s["heading"]}": {preview}')
     return "\n".join(lines)
 
 
@@ -412,47 +412,78 @@ def correction_preamble(kind: str, approved_by: str = "dream", source_ref: str =
     return f"{label} ({provenance}{ref})"
 
 
+def is_user_file(file_name: str) -> bool:
+    """user.* files hold what the person told the agent about themselves.
+    Dream never archives in them; it only reports the finding."""
+    return str(file_name or "").startswith("user.")
+
+
 def apply_memory_correction(
-    files: list[str],
+    loser: dict,
+    winner: dict | None,
     statement: str,
     source_ref: str = "",
     kind: str = "contradiction",
     approved_by: str = "dream",
-) -> list[str]:
-    """Write a corrective entry into each cited memory file (audit P5).
+) -> dict:
+    """Archive the losing entry of a validated contradiction / stale finding.
 
-    The mechanical effector for validated dream contradiction/stale findings:
-    additive and non-destructive — the disputed entries stay, and recall now
-    surfaces the correction next to them, which is what changes behavior.
-    Returns the file names that received a corrective entry.
+    `loser` is a memory ref {"file", "epoch", "hash"}; `winner` is the ref the
+    judge preferred ({"memory": True, "file", ...} or a post-mortem ref). The
+    loser is archived (restorable, never rewritten or deleted) only when its
+    live content still hashes to what the judge saw. No note is written when
+    the winner is itself a memory entry: recall now simply stops returning the
+    loser. When the winner is not a memory entry (memory_stale against a
+    post-mortem) a short note names the archived entry so the reason survives.
+    Entries in user.* files are never archived.
+
+    Returns {"status": "archived" | "user_file" | "moved" | "error",
+    "file", "epoch", "note_file"}.
     """
+    from core.dream.observe import content_hash
+    from core.memory.format import parse_entries_from_markdown
     from core.memory.store import get_memory_store
+    from core.memory.sweeps import archive_entries
 
-    statement = (statement or "").strip()
-    if not statement:
-        return []
-    preamble = correction_preamble(kind, approved_by, source_ref)
+    file_name = str((loser or {}).get("file") or "")
+    epoch = (loser or {}).get("epoch")
+    out = {"status": "error", "file": file_name, "epoch": epoch, "note_file": None}
+    if not file_name or epoch is None:
+        return out
+    if is_user_file(file_name):
+        out["status"] = "user_file"
+        return out
     store = get_memory_store()
-    written: list[str] = []
-    for fname in files:
-        if not fname:
-            continue
+    if store is None:
+        return out
+    md = store.read_file(file_name) or ""
+    live = next((e for e in parse_entries_from_markdown(file_name, md) if e.epoch == epoch), None)
+    if live is None or content_hash(live.content) != loser.get("hash"):
+        out["status"] = "moved"
+        return out
+    try:
+        archive_entries(store, file_name, {int(epoch)})
+    except Exception as e:
+        logger.warning("memory correction archive failed for %s@%s: %s", file_name, epoch, e)
+        return out
+    out["status"] = "archived"
+    if winner and not winner.get("memory"):
+        preamble = correction_preamble(kind, approved_by, source_ref)
+        excerpt = " ".join(live.content.split())[:200]
         try:
             result = store.add_entry(
                 content=(
-                    f"{preamble}: {statement[:1200]} "
-                    f"— treat this note as overriding any conflicting older entries in this file."
+                    f'{preamble}: archived {file_name}@{epoch} ("{excerpt}") as outdated by newer '
+                    f"operational evidence. {(statement or '').strip()[:600]}"
                 ),
-                file_name=fname,
+                file_name=file_name,
                 entry_type="note",
                 tags=f"correction,{kind}",
-                weight="high",
                 source="dream_fix",
+                skip_dedup=True,
             )
-            if isinstance(result, str) and result.startswith("Error"):
-                logger.warning("memory correction rejected for %s: %s", fname, result)
-                continue
-            written.append(fname)
+            if not (isinstance(result, str) and result.startswith("Error")):
+                out["note_file"] = file_name
         except Exception as e:
-            logger.warning("memory correction write failed for %s: %s", fname, e)
-    return written
+            logger.warning("memory correction note failed for %s: %s", file_name, e)
+    return out

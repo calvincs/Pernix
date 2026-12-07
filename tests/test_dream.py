@@ -393,96 +393,105 @@ def test_generation_drops_tool_pattern_at_the_parse_boundary():
 # ---------------------------------------------------------------------------
 
 
-def _fake_corrections(monkeypatch) -> list:
-    calls: list = []
+def _validated_with_loser(store, kind="contradiction", file_name="demo.ports", winner_memory=True):
+    store.add_entry("The demo API listens on port 7001 for all requests.", file_name=file_name, epoch=1000)
+    store.add_entry(
+        "After the config change the demo API listens on port 7002.", file_name=file_name, epoch=2000, skip_dedup=True
+    )
+    loser = _mem_evidence(store, file_name, 1000)
+    winner = _mem_evidence(store, file_name, 2000)
+    hid = db.add_dream_hypothesis(kind, "Two entries disagree about the demo API port.", json.dumps([loser, winner]))
+    win_ref = {"file": file_name, "epoch": 2000, "hash": winner["hash"], "memory": True}
+    if not winner_memory:
+        win_ref = {"type": "pm", "id": "pm1", "session_id": "s1", "memory": False}
+    v = {"loser": {k: loser[k] for k in ("file", "epoch", "hash")}, "winner": win_ref}
+    db.update_dream_hypothesis(hid, status="validated", validation_json=json.dumps(v))
+    return hid
 
-    def _fake(files, statement, source_ref="", kind="", approved_by="dream"):
-        calls.append((tuple(files), kind, approved_by, source_ref))
-        return list(files)
 
-    monkeypatch.setattr("core.memory.ingest.apply_memory_correction", _fake)
+@pytest.fixture
+def live_store(store, monkeypatch):
+    monkeypatch.setattr("core.memory.store.get_memory_store", lambda: store)
     monkeypatch.setattr("core.dream.journal.append_sync", lambda text: None)
-    return calls
+    return store
 
 
-async def test_memory_correction_effector_writes_on_promotion(monkeypatch):
-    """A validated contradiction with cited memory files writes its corrective
-    entry when it is promoted — directly, with no proposal row in between."""
-    from core.dream.promote import promote_validated
+async def test_promotion_archives_the_loser(live_store):
+    """The loser leaves recall but stays in the file, archived and restorable;
+    no note is written when the winner is a memory entry."""
+    from core.dream.promote import promote_validated, send_daily_notice
+    from core.memory.sweeps import unarchive_entries
 
-    calls = _fake_corrections(monkeypatch)
-    evidence = json.dumps([{"type": "memory", "file": "test.corrections", "epoch": 1}])
-    hid = db.add_dream_hypothesis("contradiction", "Entry A contradicts entry B about worker limits", evidence)
-    db.update_dream_hypothesis(hid, status="validated")
-
+    store = live_store
+    hid = _validated_with_loser(store)
     assert await promote_validated(limit=5) == 1
-    assert calls == [(("test.corrections",), "contradiction", "dream", f"dream:{hid[:12]}")]
     row = {r["id"]: r for r in db.list_dream_hypotheses(status="promoted", limit=10)}[hid]
-    assert row["promoted_ref"] == "correction:test.corrections"
-    # The day's one log-tier notice names what was written.
+    assert row["promoted_ref"] == "archived:demo.ports@1000"
+
+    hits = [r.entry.epoch for r in store.search("demo API listens on port", mode="bm25", _track_hits=False)]
+    assert 1000 not in hits and 2000 in hits
+    raw = store.read_file("demo.ports")
+    assert "port 7001" in raw and "<!-- @epoch: 1000 -->\n<!-- @archived: true -->" in raw
+    assert raw.count("<!-- @epoch:") == 2, "no corrective note when the winner is a memory entry"
+
+    assert send_daily_notice(datetime.now(timezone.utc).strftime("%Y-%m-%d"))
     notes = [n for n in db.list_notifications("log", None, None, 50) if n["category"] == "dream.corrections_applied"]
-    assert len(notes) == 1 and "test.corrections" in notes[0]["body"]
+    assert len(notes) == 1 and "demo.ports@1000" in notes[0]["body"] and "memory_restore.py" in notes[0]["body"]
+
+    assert unarchive_entries(store, "demo.ports", {1000}) == [1000]
+    hits = [r.entry.epoch for r in store.search("demo API listens on port", mode="bm25", _track_hits=False)]
+    assert 1000 in hits
 
 
-async def test_effectorless_finding_is_reported_not_queued(monkeypatch):
-    """No cited memory file means nothing to write: the row leaves the queue
-    as reported:no-effector and does not count as a promotion."""
+async def test_promotion_writes_a_note_when_the_winner_is_a_post_mortem(live_store):
     from core.dream.promote import promote_validated
 
-    calls = _fake_corrections(monkeypatch)
+    store = live_store
+    _validated_with_loser(store, kind="memory_stale", winner_memory=False)
+    assert await promote_validated(limit=5) == 1
+    raw = store.read_file("demo.ports")
+    assert "archived demo.ports@1000" in raw
+
+
+async def test_promotion_never_archives_in_user_files(live_store):
+    from core.dream.promote import promote_validated, send_daily_notice
+
+    store = live_store
+    hid = _validated_with_loser(store, file_name="user.demo")
+    assert await promote_validated(limit=5) == 0
+    row = {r["id"]: r for r in db.list_dream_hypotheses(status="promoted", limit=10)}[hid]
+    assert row["promoted_ref"] == "reported:user-file"
+    assert "<!-- @archived: true -->" not in store.read_file("user.demo")
+    assert send_daily_notice(datetime.now(timezone.utc).strftime("%Y-%m-%d"))
+    notes = [n for n in db.list_notifications("log", None, None, 50) if n["category"] == "dream.corrections_applied"]
+    assert "user.demo@1000" in notes[0]["body"]
+
+
+async def test_promotion_skips_a_rewritten_loser(live_store):
+    from core.dream.promote import promote_validated
+
+    store = live_store
+    hid = _validated_with_loser(store)
+    store.update_entry("demo.ports", 1000, "The demo API listens on port 7003 since the latest change.")
+    assert await promote_validated(limit=5) == 0
+    row = {r["id"]: r for r in db.list_dream_hypotheses(status="promoted", limit=10)}[hid]
+    assert row["promoted_ref"] == "reported:evidence-moved"
+    assert "<!-- @archived: true -->" not in store.read_file("demo.ports")
+
+
+async def test_validated_row_without_loser_is_reported(live_store):
+    from core.dream.promote import promote_validated
+
     hid = db.add_dream_hypothesis("memory_stale", "entry about API v1 is outdated", "[]")
     db.update_dream_hypothesis(hid, status="validated")
-
     assert await promote_validated(limit=10) == 0
-    assert calls == []
     row = db.list_dream_hypotheses(limit=5)[0]
     assert row["status"] == "promoted" and row["promoted_ref"] == "reported:no-effector"
 
 
-async def test_same_file_correction_is_not_proposed_twice(monkeypatch):
-    """One conflicted memory file produced four separate findings live. The
-    first writes the note; the rest within a week are duplicate-evidence."""
+async def test_retired_kind_findings_are_report_only(live_store, monkeypatch):
     from core.dream.promote import promote_validated
 
-    calls = _fake_corrections(monkeypatch)
-    ev = json.dumps([{"type": "memory", "file": "pernix.versions", "epoch": 1, "hash": "a"}])
-    a = db.add_dream_hypothesis("contradiction", "two entries disagree about the version", ev)
-    b = db.add_dream_hypothesis("contradiction", "the recorded version numbers are inconsistent", ev)
-    for hid in (a, b):
-        db.update_dream_hypothesis(hid, status="validated")
-
-    assert await promote_validated(limit=10) == 1
-    assert len(calls) == 1
-    rows = {r["id"]: r for r in db.list_dream_hypotheses(status="promoted", limit=10)}
-    assert rows[a]["promoted_ref"] == "correction:pernix.versions"
-    assert rows[b]["promoted_ref"] == "reported:duplicate-evidence"
-
-
-async def test_a_correction_older_than_a_week_does_not_block_a_new_one(monkeypatch):
-    from core.dream.promote import promote_validated
-    from db.database import connect_sessions
-
-    calls = _fake_corrections(monkeypatch)
-    ev = json.dumps([{"type": "memory", "file": "pernix.versions", "epoch": 1, "hash": "a"}])
-    old = db.add_dream_hypothesis("contradiction", "an old finding about the version", ev)
-    db.update_dream_hypothesis(old, status="promoted", promoted_ref="correction:pernix.versions")
-    stale = (datetime.now(timezone.utc) - timedelta(days=8)).isoformat()
-    with connect_sessions() as conn:
-        conn.execute("UPDATE dream_hypotheses SET updated_at = ? WHERE id = ?", (stale, old))
-    new = db.add_dream_hypothesis("contradiction", "a fresh finding about the version", ev)
-    db.update_dream_hypothesis(new, status="validated")
-
-    assert await promote_validated(limit=10) == 1
-    assert len(calls) == 1
-
-
-async def test_tool_and_lesson_findings_are_report_only(monkeypatch):
-    """tool_pattern and lesson_ineffective have no effector since 3.2: they
-    leave the queue terminally (so they never trip promotion_stalled), make
-    no LLM call and write nothing."""
-    from core.dream.promote import promote_validated
-
-    calls = _fake_corrections(monkeypatch)
     fake = FakeLLMClient()
     monkeypatch.setattr("core.llm.client.get_llm_client", lambda: fake)
     ev = json.dumps([{"type": "memory", "file": "pernix.config", "epoch": 1}])
@@ -491,11 +500,11 @@ async def test_tool_and_lesson_findings_are_report_only(monkeypatch):
     for hid in (h_tool, h_lesson):
         db.update_dream_hypothesis(hid, status="validated")
 
-    assert await promote_validated(limit=10) == 0  # terminal outcomes are not yield
+    assert await promote_validated(limit=10) == 0
     rows = {r["id"]: r for r in db.list_dream_hypotheses(status="promoted", limit=10)}
     assert rows[h_tool]["promoted_ref"] == "reported:report-only"
     assert rows[h_lesson]["promoted_ref"] == "reported:report-only"
-    assert calls == [] and fake.call_count == 0
+    assert fake.call_count == 0
     assert db.list_dream_hypotheses(status="validated", limit=10) == []
 
 

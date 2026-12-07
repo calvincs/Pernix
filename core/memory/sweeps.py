@@ -56,6 +56,30 @@ def archive_entries(store, file_name: str, epochs: set[int]) -> None:
     _remove_from_index(store, file_name, epochs)
 
 
+def unarchive_entries(store, file_name: str, epochs: set[int]) -> list[int]:
+    """Undo archive_entries for these epochs: drop the per-entry archived tag
+    and rebuild the file's index rows. Returns the epochs restored.
+
+    The restore path for entries dream archived as the losing side of a
+    validated contradiction (scripts/memory_restore.py). Embeddings for the
+    restored entries are rebuilt by the regular embedding sweep.
+    """
+    restored: list[int] = []
+
+    def _untag(content: str) -> str:
+        for epoch in epochs:
+            pattern = f"<!-- @epoch: {epoch} -->"
+            new = re.sub(re.escape(pattern) + r"(?:\n<!-- @archived: true -->)+", lambda _m: pattern, content)
+            if new != content:
+                restored.append(epoch)
+                content = new
+        return content
+
+    if store.rewrite_file(file_name, _untag):
+        store._reindex_commit(file_name, store.read_file(file_name) or "")
+    return restored
+
+
 def _archive_entries_in_file(store, file_name: str, epochs: set[int]) -> None:
     """Add <!-- @archived: true --> tag to entries in markdown file.
 

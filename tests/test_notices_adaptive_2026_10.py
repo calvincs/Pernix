@@ -132,16 +132,18 @@ async def test_fallback_read_failure_does_not_resolve(monkeypatch):
 # --- dream -----------------------------------------------------------------------
 
 
-def test_dream_corrections_are_log_tier_and_keep_their_daily_marker():
-    from core.dream.promote import _announce_applied_corrections
+def test_dream_corrections_notice_is_log_tier_and_once_per_day():
+    from core.dream.promote import _record_applied, send_daily_notice
 
-    applied = [{"id": "abcdef123456", "kind": "contradiction", "written": ["dream"], "statement": "M1 is stale"}]
-    _announce_applied_corrections(applied)
-    _announce_applied_corrections(applied)
+    applied = [
+        {"id": "abcdef123456", "kind": "contradiction", "action": "archived", "target": "demo.x@1", "statement": "s"}
+    ]
+    _record_applied(applied)
+    assert send_daily_notice(_today())
+    send_daily_notice(_today())
     rows = _rows("dream.corrections_applied")
     assert len(rows) == 1 and rows[0]["tier"] == "log"
     assert rows[0]["link"] == {"kind": "tab", "tab": "dream"}
-    assert db.get_snooze_state(f"dream_corrections_notice:{_today()}")
 
 
 def test_dream_stall_checks_are_log_tier():
