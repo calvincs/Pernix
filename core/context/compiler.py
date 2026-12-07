@@ -1078,9 +1078,9 @@ def _format_turn_ledger(snap: dict, anchor: str, sess: dict) -> str:
     for r in snap.get("finished_rlm", []):
         lines.append(f"- Finished: RLM run {r['run_id']} ({r.get('status', '?')})")
 
-    # The previous turn's grade — labeled as the grader's opinion, because
-    # reflect's non-pass rate has a measured over-strict component and the
-    # ledger must not teach the agent its grader's biases as its own.
+    # The previous turn's outcome. Since the 2026-12 reflect overhaul it is
+    # derived from deterministic checks only (core/turn_close.py); older
+    # rows may still carry an LLM grade's strategy.
     lv = snap.get("last_verdict")
     if lv and lv.get("verdict") and lv["verdict"] != "pass":
         lesson = ""
@@ -1099,10 +1099,9 @@ def _format_turn_ledger(snap: dict, anchor: str, sess: dict) -> str:
         # half; a pass never has one.
         strategy = " ".join(strategy.split())[:400] if lv["verdict"] in ("retry", "escalate") else ""
         lines.append(
-            f"- Reflect graded your previous turn: {lv['verdict']} (cause={lv.get('failure_cause', '?')})"
+            f"- Your previous turn failed a check: {lv['verdict']} (cause={lv.get('failure_cause', '?')})"
             + (f' — "{lesson}"' if lesson else "")
             + (f' — suggested next: "{strategy}"' if strategy else "")
-            + " [grader's opinion, not ground truth]"
         )
 
     for q in snap.get("open_questions", []):

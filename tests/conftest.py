@@ -283,17 +283,6 @@ def mock_scout(monkeypatch):
 
 
 @pytest.fixture
-def legacy_reflect(monkeypatch):
-    """Pin reflect's pre-2026-11-05 grade-and-retry mode: an LLM verdict can
-    re-run the turn, bells fire, plain-text decoding. Tests of that machinery
-    (still reachable via reflect_llm_retry=True) use this."""
-    monkeypatch.setattr("config.settings.reflect_llm_retry", True)
-    monkeypatch.setattr("config.settings.reflect_notify", True)
-    monkeypatch.setattr("config.settings.reflect_json_mode", False)
-    monkeypatch.setattr("config.settings.worker_checks_enabled", False)
-
-
-@pytest.fixture
 def tight_budget():
     """The smallest context budget compile_context accepts for a session.
 

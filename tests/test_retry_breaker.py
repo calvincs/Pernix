@@ -63,44 +63,6 @@ def test_breaker_requires_same_cause():
 # ---------------------------------------------------------------------------
 
 
-def test_retry_without_tools_parsed_on_retry():
-    from core.reflect import _result_from_data
-
-    r = _result_from_data(
-        {
-            "verdict": "retry",
-            "reasoning": "delegated instead of working inline",
-            "retry_without_tools": ["spawn_worker", "await_workers"],
-        },
-        "m",
-        1,
-    )
-    assert r.retry_without_tools == ["spawn_worker", "await_workers"]
-
-
-def test_retry_without_tools_ignored_on_pass_and_capped():
-    from core.reflect import _result_from_data
-
-    r = _result_from_data(
-        {"verdict": "pass", "reasoning": "fine", "retry_without_tools": ["spawn_worker"]},
-        "m",
-        1,
-    )
-    assert r.retry_without_tools == []
-
-    r2 = _result_from_data(
-        {
-            "verdict": "retry",
-            "reasoning": "x",
-            "retry_without_tools": [f"tool_{i}" for i in range(9)] + [42, ""],
-        },
-        "m",
-        1,
-    )
-    assert len(r2.retry_without_tools) == 5
-    assert all(isinstance(t, str) for t in r2.retry_without_tools)
-
-
 # ---------------------------------------------------------------------------
 # Schema filter — excluded tool is removed from the agent's tool surface
 # ---------------------------------------------------------------------------

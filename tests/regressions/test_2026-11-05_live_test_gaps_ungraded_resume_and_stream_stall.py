@@ -185,8 +185,6 @@ async def test_a_needed_queued_resume_still_runs(mgr, monkeypatch):
 
 
 def _resume_turn_session(mgr, monkeypatch):
-    monkeypatch.setattr("config.settings.reflect_deferred_normal", True)
-    monkeypatch.setattr("config.settings.reflect_min_messages", 1)
     sid = mgr.create_session(title="P")
     s = mgr.get(sid)
     real = db.add_message(sid, "user", "tabulate the asyncio tasks")

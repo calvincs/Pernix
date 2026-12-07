@@ -149,7 +149,7 @@ def agent_state(_context: dict | None = None) -> str:
                 ).fetchall()
                 if pms:
                     verdicts = ", ".join(f"{p['verdict']}({p['failure_cause']}) {p['created_at'][:16]}" for p in pms)
-                    lines.append(f"THIS SESSION'S RECENT VERDICTS (grader's opinion): {verdicts}")
+                    lines.append(f"THIS SESSION'S RECENT VERDICTS (deterministic checks): {verdicts}")
             except Exception:
                 pass
         try:

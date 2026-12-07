@@ -57,7 +57,7 @@ def test_the_ledger_carries_the_strategy_not_just_the_failure(monkeypatch):
     assert "retry (cause=agent)" in block
     assert "side condition was never checked" in block
     assert "expand the two candidate branches" in block
-    assert "grader's opinion" in block
+    assert "failed a check" in block
 
 
 def test_the_ledger_leaves_a_strategy_free_grade_alone(monkeypatch):
@@ -78,7 +78,7 @@ def test_the_scout_sees_a_fresh_retry_grade():
 
     block = _prior_turn_verdict_block(sid)
 
-    assert block.startswith("[PRIOR TURN GRADED RETRY — grader's opinion, not ground truth]")
+    assert block.startswith("[PRIOR TURN FAILED A DETERMINISTIC CHECK (RETRY)]")
     assert "what_failed: the side condition" in block
     assert "strategy: expand the two candidate branches" in block
     assert len(block) <= 600
@@ -87,7 +87,7 @@ def test_the_scout_sees_a_fresh_retry_grade():
 def test_the_scout_sees_an_escalate_grade_too():
     sid, _ = _graded_turn(verdict="escalate")
 
-    assert _prior_turn_verdict_block(sid).startswith("[PRIOR TURN GRADED ESCALATE")
+    assert _prior_turn_verdict_block(sid).startswith("[PRIOR TURN FAILED A DETERMINISTIC CHECK (ESCALATE)")
 
 
 def test_a_pass_never_produces_a_block():
@@ -132,5 +132,5 @@ async def test_run_scout_hands_the_block_to_the_llm(monkeypatch):
 
     await runner.run_scout(sid, "please carry on with the integral and finish the verification step")
 
-    assert seen["prior"].startswith("[PRIOR TURN GRADED RETRY")
-    assert "PRIOR TURN GRADED" not in seen["message"]
+    assert seen["prior"].startswith("[PRIOR TURN FAILED A DETERMINISTIC CHECK (RETRY)")
+    assert "PRIOR TURN FAILED" not in seen["message"]

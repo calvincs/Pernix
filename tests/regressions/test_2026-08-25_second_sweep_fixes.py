@@ -58,20 +58,6 @@ def test_collapse_leaves_quiet_output_alone():
     assert _collapse_repeated_lines(text) == text
 
 
-def test_reflect_missing_verdict_coerces_to_retry():
-    from core.reflect import _result_from_data
-
-    r = _result_from_data({"reasoning": "looks fine"}, "m", 100)
-    assert r.verdict == "retry"
-
-    r2 = _result_from_data({}, "m", 100)
-    assert r2.verdict == "retry"
-    assert "no verdict" in r2.reasoning
-
-    r3 = _result_from_data({"verdict": "pass", "reasoning": "did the thing"}, "m", 100)
-    assert r3.verdict == "pass"
-
-
 def test_questions_survive_answering_as_audit_rows():
     from datetime import datetime, timezone
 

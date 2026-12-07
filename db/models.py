@@ -4792,45 +4792,6 @@ def list_unsynthesized_post_mortems(limit: int = 500) -> list[dict]:
     return [dict(r) for r in rows]
 
 
-def search_post_mortems_for_scout(
-    failure_cause: str | None = None,
-    subject: str | None = None,
-    limit: int = 5,
-) -> list[dict]:
-    """Scout-facing search over post-mortems for on-demand failure lookup.
-
-    Filters:
-      - failure_cause: exact match on the indexed column
-      - subject: substring match against payload_json (tool/skill name etc.)
-
-    Both filters optional. Returns newest first, capped at 10.
-    """
-    limit = max(1, min(int(limit), 10))
-    clauses = []
-    params: list = []
-    if failure_cause:
-        clauses.append("failure_cause = ?")
-        params.append(failure_cause)
-    if subject:
-        clauses.append("payload_json LIKE ?")
-        # Wrap in quotes so we match subject appearances as JSON string values
-        # (e.g. `"recommended_skills": ["some-skill"]`) without matching
-        # arbitrary substrings in narrative text.
-        params.append(f'%"{subject}"%')
-    where = ("WHERE " + " AND ".join(clauses)) if clauses else ""
-    params.append(limit)
-    with connect_sessions() as conn:
-        rows = conn.execute(
-            f"""SELECT id, session_id, created_at, attempt, verdict,
-                       failure_cause, confidence, scout_viability,
-                       execution_mode, payload_json
-                FROM post_mortems {where}
-                ORDER BY created_at DESC LIMIT ?""",
-            params,
-        ).fetchall()
-    return [dict(r) for r in rows]
-
-
 def delete_old_post_mortems(cutoff_iso: str) -> int:
     """Delete synthesized post-mortems older than cutoff. Returns rowcount.
 

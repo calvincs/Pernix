@@ -155,22 +155,6 @@ def test_normal_post_mortem_not_stamped():
     assert "session_type" not in payload
 
 
-async def test_dream_evidence_skips_canary_pms():
-    from core.dream.observe import build_pack
-
-    canary = db.create_session(title="c", session_type="canary")
-    normal = db.create_session(title="n")
-    db.add_post_mortem(
-        canary, 1, "retry", "wrong_approach", 0.9, "m", 1, None, None, json.dumps({"session_type": "canary"})
-    )
-    db.add_post_mortem(normal, 1, "retry", "wrong_approach", 0.9, "m", 1, None, None, json.dumps({}))
-    pack = await build_pack(store=None)
-    pm_items = [i for i in pack.items if i.kind == "pm"]
-    referenced = {i.ref.get("session_id") for i in pm_items}
-    assert normal in referenced
-    assert canary not in referenced
-
-
 # ---------------------------------------------------------------------------
 # Tool gating: denied_session_types
 # ---------------------------------------------------------------------------

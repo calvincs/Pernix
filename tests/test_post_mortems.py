@@ -5,7 +5,7 @@ from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 
-from core.reflect import Deliverable, ReflectResult, _write_post_mortem, reflect_on_session
+from core.reflect import Deliverable, ReflectResult, _write_post_mortem
 from core.scout.report import DeliverableSpec, ScoutReport
 from db import models as db
 
@@ -96,45 +96,3 @@ def test_write_post_mortem_survives_db_failure(monkeypatch):
     _write_post_mortem("nonexistent_session", 1, result, None, None)
     # artifact_id remains empty since write failed
     assert result.artifact_id == ""
-
-
-@pytest.mark.asyncio
-async def test_reflect_on_session_writes_post_mortem_on_pass():
-    sid = _session_with_request()
-    # Mock the LLM to return a valid JSON reflect response
-    fake_client = MagicMock()
-    fake_client.chat = AsyncMock(
-        return_value=MagicMock(
-            content=json.dumps(
-                {
-                    "verdict": "pass",
-                    "reasoning": "looks good",
-                    "failure_cause": "none",
-                    "confidence": 0.9,
-                    "deliverables": [{"description": "Write report.md", "status": "met", "evidence_ref": "report.md"}],
-                }
-            )
-        )
-    )
-    with patch("core.llm.client.get_llm_client", return_value=fake_client):
-        result = await reflect_on_session(sid, attempt=1)
-    assert result.verdict == "pass"
-    assert result.artifact_id  # post-mortem was written
-    rows = db.list_post_mortems(session_id=sid)
-    assert len(rows) == 1
-    assert rows[0]["verdict"] == "pass"
-    assert rows[0]["failure_cause"] == "none"
-
-
-@pytest.mark.asyncio
-async def test_reflect_on_session_writes_post_mortem_on_parse_failure():
-    sid = _session_with_request()
-    fake_client = MagicMock()
-    fake_client.chat = AsyncMock(return_value=MagicMock(content="not json at all"))
-    with patch("core.llm.client.get_llm_client", return_value=fake_client):
-        # reflect_max_retries default=2, attempt=1 → retry verdict on parse fail
-        result = await reflect_on_session(sid, attempt=1)
-    # Post-mortem recorded even for parse failure
-    rows = db.list_post_mortems(session_id=sid)
-    assert len(rows) == 1
-    assert "parse error" in rows[0]["verdict"] or rows[0]["verdict"] in ("retry", "escalate", "pass")

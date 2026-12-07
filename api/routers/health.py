@@ -238,7 +238,6 @@ _SETTING_BOUNDS = {
     # 0 means "unlimited" here, so the floor is 0 rather than 1.
     "llm_session_timeout": (0, 86400),
     "cron_dispatch_timeout": (60, 86400),
-    "reflect_defer_idle_s": (0, 86400),
     "max_concurrent_workers": (1, 20),
     "max_fetch_size": (1024, 10_000_000),
     "browser_timeout": (5, 120),
@@ -411,7 +410,6 @@ _SETTING_UNITS = {
     "max_file_write_size": "bytes",
     "max_edit_read_size": "bytes",
     "large_result_bind_threshold": "chars",
-    "reflect_defer_idle_s": "seconds",
     "mcp_refresh_interval_s": "seconds",
     "kernel_snapshot_max_bytes": "bytes",
     "view_prune_min_chars": "chars",

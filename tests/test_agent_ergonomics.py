@@ -89,7 +89,7 @@ def test_turn_ledger_renders_and_gates(monkeypatch):
     assert block.startswith("[SINCE YOUR LAST TURN]")
     assert f"get_worker_result('{wid}')" in block
     assert "retry (cause=agent)" in block
-    assert "grader's opinion" in block
+    assert "failed a check" in block
 
     # Canary sessions never see the ledger (isolation).
     cid = db.create_session(title="canary", session_type="canary")

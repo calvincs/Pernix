@@ -5030,16 +5030,6 @@ function handleEvent(event) {
         if (statusEl) statusEl.classList.remove('active');
     }
 
-    else if (type === 'reflect.start') {
-        updateStatus('Reflect: verifying\u2026');
-        if (state.sid) updateSessionActivity(state.sid, 'reflecting\u2026');
-    }
-    else if (type === 'reflect.done') {
-        renderReflectCard(event);
-        if (event.verdict === 'pass') {
-            updateStatus('');
-        }
-    }
     else if (type === 'eval.done') {
         renderEvalCard(event);
     }
@@ -5050,7 +5040,7 @@ function handleEvent(event) {
             _showStopButton();
         }
         appendMessage('system',
-            `Reflect: task incomplete \u2014 retrying (attempt ${event.attempt}/${event.max}). ${event.reasoning || ''}`);
+            `Check failed \u2014 retrying (attempt ${event.attempt}/${event.max}). ${event.reasoning || ''}`);
         updateStatus(`Reflect: retry #${event.attempt}\u2026`);
         if (state.sid) updateSessionActivity(state.sid, `reflect: retry #${event.attempt}`);
     }

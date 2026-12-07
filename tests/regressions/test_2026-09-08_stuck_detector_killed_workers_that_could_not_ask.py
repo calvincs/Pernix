@@ -95,14 +95,6 @@ def test_stuck_loop_is_its_own_termination_reason():
     assert enum_value is not TerminationReason.ROUND_CEILING
 
 
-def test_reflect_advises_a_different_approach_for_a_stuck_loop():
-    """The two loop walls must not share advice."""
-    import core.reflect as reflect
-
-    assert "stuck_loop" in reflect.REFLECT_PROMPT
-    assert "never advise raising max_tool_rounds for it" in reflect.REFLECT_PROMPT
-
-
 def test_the_stuck_loop_transition_is_legal():
     """A reason string missing from the graph would make the turn's own exit
     an illegal transition."""

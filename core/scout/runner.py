@@ -153,7 +153,6 @@ _SCOUT_PROMPT_MULTI_ROUND = """You also have tools to search deeper if the basel
 - search_tools: Discover additional tools by capability
 - search_skills: Find more skill packages
 - read_skill_instructions: Read full instructions for a skill before recommending it
-- search_post_mortems: Look up past failure narratives (filter by failure_cause or subject tool/skill name). Use when you suspect a prior failure pattern is relevant.
 
 PROCEDURE:
 1. Review the user message, session context, and pre-loaded baseline data (memory, tools, skills).
@@ -425,30 +424,6 @@ _SCOUT_TOOLS = [
     {
         "type": "function",
         "function": {
-            "name": "search_post_mortems",
-            "description": "Look up past reflect post-mortems for targeted failure analysis. Use when the current task resembles a pattern that may have failed before (e.g. checking how a specific skill performed, or what went wrong with a particular failure cause). Returns concise summaries — NOT full payloads.",
-            "parameters": {
-                "type": "object",
-                "properties": {
-                    "failure_cause": {
-                        "type": "string",
-                        "description": "Optional exact failure cause filter (e.g. 'skill', 'tool', 'scout', 'none').",
-                    },
-                    "subject": {
-                        "type": "string",
-                        "description": "Optional tool or skill name to find post-mortems that referenced it.",
-                    },
-                    "limit": {
-                        "type": "integer",
-                        "description": "Max results (default 5, max 10).",
-                    },
-                },
-            },
-        },
-    },
-    {
-        "type": "function",
-        "function": {
             "name": "submit_report",
             "description": "Submit the final scout report. Call this exactly once when you have gathered enough context. This ends the scout session.",
             "parameters": {
@@ -680,19 +655,6 @@ def _exec_scout_tool(name: str, args: dict, brief: SessionBrief) -> str:
         except Exception as e:
             return f"Skill read error: {e}"
 
-    elif name == "search_post_mortems":
-        try:
-            from db import models as db_mod
-
-            hits = db_mod.search_post_mortems_for_scout(
-                failure_cause=(args.get("failure_cause") or None),
-                subject=(args.get("subject") or None),
-                limit=int(args.get("limit", 5) or 5),
-            )
-            return _format_post_mortem_hits(hits)
-        except Exception as e:
-            return f"Post-mortem search error: {e}"
-
     elif name == "submit_report":
         # Handled by the loop — this should not be called directly
         return "Report submitted."
@@ -909,52 +871,6 @@ def _format_revision_request(issues: list[str]) -> str:
         "Revision rounds are limited — if you cannot resolve an issue, explain "
         "why in tool_rationale/skill_rationale so the main agent is informed."
     )
-
-
-def _format_post_mortem_hits(hits: list[dict]) -> str:
-    """Format post-mortem search results as a scout-facing summary.
-
-    Never returns raw payload_json — only structured fields plus a short
-    reasoning excerpt. Each entry capped at ~300 chars; whole output capped.
-    """
-    if not hits:
-        return "No matching post-mortems."
-
-    import json as _json
-    from datetime import datetime as _dt
-    from datetime import timezone as _tz
-
-    lines: list[str] = []
-    now = _dt.now(_tz.utc)
-    for h in hits:
-        # Parse payload safely; extract a short reasoning excerpt only.
-        reasoning = ""
-        try:
-            payload = _json.loads(h.get("payload_json") or "{}")
-            reasoning = str(payload.get("reasoning", ""))[:200]
-        except (ValueError, TypeError):
-            pass
-        # Humanize created_at into "Nd ago" / "Nh ago".
-        age = ""
-        try:
-            created = _dt.fromisoformat(str(h.get("created_at", "")).replace("Z", "+00:00"))
-            delta = now - created
-            if delta.days >= 1:
-                age = f"{delta.days}d ago"
-            else:
-                age = f"{delta.seconds // 3600}h ago"
-        except (ValueError, TypeError):
-            age = "unknown"
-        session = (h.get("session_id") or "")[:8]
-        line = (
-            f"[session {session}, verdict={h.get('verdict','?')}, "
-            f"cause={h.get('failure_cause','?')}, attempt={h.get('attempt','?')}, "
-            f"{age}] {reasoning}"
-        )
-        lines.append(line[:300])
-
-    out = "\n".join(lines)
-    return out[:3000]
 
 
 # ---------------------------------------------------------------------------
@@ -1291,7 +1207,7 @@ def _prior_turn_verdict_block(session_id: str) -> str:
         strategy = " ".join(str(payload.get("strategy") or "").split())
         if not what_failed and not strategy:
             return ""
-        block = f"[PRIOR TURN GRADED {str(pm['verdict']).upper()} — grader's opinion, not ground truth]"
+        block = f"[PRIOR TURN FAILED A DETERMINISTIC CHECK ({str(pm['verdict']).upper()})]"
         if what_failed:
             block += f" what_failed: {what_failed}"
         if strategy:

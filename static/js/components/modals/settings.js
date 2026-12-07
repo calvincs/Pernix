@@ -381,38 +381,12 @@ const SECTIONS = [
         ],
     },
     {
-        title: 'Reflect',
+        title: 'Retries',
         tab: 'agent',
-        description: 'Post-task verification re-reads the agent\'s work and checks for mistakes or incomplete steps. If issues are found, the agent retries automatically. Min messages prevents reflect from firing on trivial exchanges. Deferred grading keeps interactive turns off the critical path: the grade runs in the background after a quiet period and can record lessons, but never retries the turn.',
+        description: 'A turn whose deterministic checks fail (a gate, a missing or oversized worker deliverable) is re-run automatically, up to this many times. No model grades the turn.',
         fields: [
-            { key: 'reflect_enabled', label: 'Post-Task Verification', type: 'bool' },
             { key: 'reflect_max_retries', label: 'Max Retries', type: 'number' },
-            { key: 'reflect_min_messages', label: 'Min Messages to Trigger', type: 'number' },
-            { key: 'reflect_deferred_normal', label: 'Defer Grading (Interactive)', type: 'bool' },
-            { key: 'reflect_defer_idle_s', label: 'Defer Delay (seconds)', type: 'number' },
-            {
-                key: 'reflect_next_turn_grading',
-                label: 'Grade on Your Next Message',
-                type: 'bool',
-                hint: 'A turn whose deferred grade is still pending when you send the next message is graded '
-                    + 'then, with that message as the evidence — a correction or a repeated request reads as a '
-                    + 'miss, moving on reads as a pass. Off, the grade is simply dropped.',
-            },
-            {
-                key: 'reflect_nonpass_confidence_floor',
-                label: 'Non-pass Confidence Floor (0–1 fraction)',
-                type: 'number', min: 0, max: 1, step: 0.05,
-                hint: 'A retry/escalate verdict the grader itself rates below this confidence is downgraded to pass-with-lessons — the prompt defines <0.5 as "evidence is ambiguous", and ambiguity should not burn a retry or fire an escalation. Malformed grades stay conservative. 0 disables.',
-            },
-            {
-                key: 'grader_holdout_enabled',
-                label: 'Grader Hold-out Run',
-                type: 'bool',
-                hint: 'Runs the reflect grader nightly over the fixtures in data/eval/grader — cases with a known '
-                    + 'right answer that never reach memory or the workspace. Its accuracy is the only check on '
-                    + 'the grader itself, and it shows in the Explorer’s Self-tuning → Trust tab.',
-            },
-            { key: 'grader_holdout_schedule', label: 'Grader Hold-out Schedule (cron)', type: 'text' },
+            { key: 'reflect_max_retries_worker', label: 'Max Retries (workers)', type: 'number' },
             { key: 'post_mortem_retention_days', label: 'Post-mortem retention (days)', type: 'number' },
         ],
     },

@@ -268,36 +268,6 @@ async def test_auto_title_title_already_set(mock_llm_client):
 # ===========================================================================
 
 
-def test_build_evidence_large_transcript():
-    """_build_evidence handles large transcripts by summarizing older messages."""
-    from core.reflect import _build_evidence
-    from db import models as db
-
-    sid = db.create_session(title="Large Session")
-    # Add enough messages to potentially trigger the budget path
-    for i in range(20):
-        db.add_message(sid, "user", f"Message {i}: " + "x" * 200)
-        db.add_message(sid, "assistant", f"Response {i}: " + "y" * 200)
-        db.add_message(sid, "tool", f"Tool result {i}: " + "z" * 200)
-
-    user_req, evidence = _build_evidence(sid, attempt=1)
-    assert isinstance(user_req, str)
-    assert isinstance(evidence, str)
-    assert len(evidence) > 0
-
-
-def test_try_repair_json_truncated():
-    """JSON repair handles truncated responses."""
-    from core.reflect import _try_repair_json
-
-    # Truncated JSON
-    raw = '{"verdict": "pass", "reasoning": "Task was completed successfu'
-    result = _try_repair_json(raw)
-    # May or may not repair successfully
-    if result:
-        assert "verdict" in result
-
-
 # ===========================================================================
 # DB models: remaining operations
 # ===========================================================================

@@ -767,102 +767,20 @@ class Settings:
     # captured before spending a model turn).
     voice_auto_send: bool = False
 
-    # --- Reflect (post-execution verification) ---
-    reflect_enabled: bool = True  # Run Reflect after agent turns
-    reflect_max_retries: int = 2  # Max retry attempts before giving up
-    reflect_max_retries_worker: int = 2  # Separate cap for worker sessions — bounds fan-out cost (2 retries allowed)
-    reflect_min_messages: int = 3  # Min messages to trigger (skip trivial exchanges)
-    # Materiality floor for non-pass verdicts (2026-08-27 audit): the prompt
-    # defines confidence <0.5 as "evidence is ambiguous" and the materiality
-    # bar grades ambiguity as pass — yet low-confidence retry/escalate
-    # verdicts kept landing (a 0.45-confidence escalate over evidence the
-    # verifier itself couldn't see). A non-pass verdict the model grades
-    # below this floor is downgraded to pass-with-lessons mechanically.
-    # Coerced verdicts (malformed grades) are exempt and stay conservative.
-    # 0 disables.
-    reflect_nonpass_confidence_floor: float = 0.5
-    reflect_full_transcript: bool = (
-        False  # DEPRECATED: reflect now always sees the per-attempt transcript; kept as a no-op for backwards compat
-    )
-    reflect_emit_digest_on_pass: bool = (
-        False  # Have reflect emit a turn_digest even on pass verdicts (debug/audit; default off saves tokens)
-    )
-    reflect_experience: bool = (
-        True  # Parse reflect's per-turn experience read (sentiment, friction, user observations)
-        # and feed it to post-mortems / user-profile memory. Prompt always asks for it.
-    )
-    # Interactive turns don't pay for their own verification. Reflect is
-    # synchronous today — 370 runs over 14 days on the box measured a 16.5s
-    # median and a 47s p90 between the agent's last word and IDLE_READY, all
-    # of it in front of a waiting human. With this on, "normal" sessions
-    # finalize immediately and the grade runs later, observe-only: lessons,
-    # post-mortem and experience records are written exactly as before, but no
-    # verdict can re-run the turn. Retry-capable reflect stays synchronous for
-    # cron/worker/canary, where nobody is waiting and a retry is free of
-    # interaction cost. Deterministic gates still run (and still clamp)
-    # in-line — they're cheap and material by construction.
-    reflect_deferred_normal: bool = True
-    # 2026-11-05 review (three reviewers, live data): an LLM verdict no longer
-    # re-runs a turn. 52 hand-classified retries: 42% fixed something real,
-    # 58% were cosmetic, wasted or wrong; canaries 0 wins; the FP8 grader
-    # contradicts itself on identical evidence. Off = reflect is a "debrief"
-    # everywhere: observe-only, off the critical path, extracting lessons and
-    # user observations. Deterministic gates (and the worker deliverable
-    # check) remain the only automatic retry trigger. On restores the old
-    # synchronous grade-and-retry for cron/worker/canary.
-    reflect_llm_retry: bool = False
-    # Bell notifications driven by reflect (non-pass verdicts, retries
-    # exhausted, budget/circuit breaker). 45 ever sent, 41 bulk-dismissed, 0
-    # acted on, 22 were parse-failure noise. Off by default.
-    reflect_notify: bool = False
-    # Ask the provider for JSON-constrained decoding on reflect calls. Plain
-    # replies parsed 5/12 under load in the 2026-11-05 probe; JSON mode 11/12.
-    reflect_json_mode: bool = True
-    # Debrief lessons (tool/process/environment/domain) written to memory as
-    # entry_type="lesson", through the store's duplicate gate. 0 disables.
-    reflect_max_lessons: int = 3
+    # --- Retries (deterministic) ---
+    # A failing gate or worker check re-runs the turn up to this many times.
+    # The names keep their reflect_ prefix so saved settings carry over; the
+    # LLM reflect grade they once capped was removed in the 2026-12 overhaul.
+    reflect_max_retries: int = 2
+    reflect_max_retries_worker: int = 2  # Separate cap for worker sessions — bounds fan-out cost
     # Deterministic worker checks (core/worker_checks.py): named deliverable
-    # files exist, deterministic gates, grounding of cited ids. They fill the
-    # worker result header the parent reads, in place of the LLM verdict.
+    # files exist, a stated size budget holds, deterministic gates. They fill
+    # the worker result header the parent reads.
     worker_checks_enabled: bool = True
-    # A worker whose task names an output file it never wrote gets ONE
-    # automatic retry (through the gate-retry path). The class of worker retry
-    # that actually paid in the review: "named deliverable never written".
+    # A worker whose task names an output file it never wrote, or whose file
+    # exceeds a size budget the task states, gets ONE automatic retry
+    # (through the gate-retry path).
     worker_deliverable_retry: bool = True
-    # A deferred grade used to be DROPPED the moment the user replied inside
-    # the quiet window — the "only the latest turn gets graded" rule. On the
-    # box that silently ungraded roughly a quarter of all turns, and it threw
-    # away the single best piece of ground truth there is: what the user said
-    # NEXT. With this on, turn N is graded anyway when a real turn N+1 starts,
-    # against the message-id range captured when the grade was scheduled, with
-    # the user's next message handed to the verifier as evidence ("did they
-    # correct us, or move on?"). Cost stays bounded by one in-flight deferred
-    # grade per session; turns with no reply keep the reflect_defer_idle_s
-    # path. Off restores the latest-turn-only rule.
-    reflect_next_turn_grading: bool = True
-    reflect_defer_idle_s: int = (
-        300  # Quiet period before a deferred grade runs. A turn superseded by a newer
-        # one inside this window is never graded — only the latest completed turn is.
-        # Keep this comfortably above one turn's tail: the grade only runs on an
-        # IDLE_READY session, so a near-zero delay finds the turn still finalizing
-        # and skips it.
-    )
-    reflect_digest_max_chars_per_excerpt: int = (
-        2000  # Per-call result_excerpt cap inside the turn_digest (defensive trim at parse time)
-    )
-    reflect_retry_budget_cap_s: int = (
-        600  # Ceiling on the computed min-budget-for-retry threshold (seconds). Prevents high
-        # scout_timeout values from blocking retries when plenty of wall-clock time remains.
-        # Formula is min(scout_timeout × 3 + 30, this cap). Raise to be more conservative.
-    )
-    # Grader hold-out (core/reflect_holdout.py): nightly, the reflect grader
-    # is run against data/eval/grader/*.json — turns whose correct verdict is
-    # already known — and the score lands in snooze_state under
-    # `trust.grader_holdout`. Nothing else grades the grader, and its verdict
-    # mix has drifted before. The fixtures never enter memory, the workspace,
-    # or post_mortems; a hold-out the loop can learn from measures nothing.
-    grader_holdout_enabled: bool = True
-    grader_holdout_schedule: str = "30 3 * * *"  # cron expression, UTC
     post_mortem_retention_days: int = 90  # Days to keep synthesized post-mortems before snooze sweeps them
     # Notifications had NO retention at all — the table only ever shrank by
     # manual dismiss clicks, and idle-loop producers refill it on a fixed

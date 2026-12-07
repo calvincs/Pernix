@@ -180,20 +180,6 @@ def test_person_facts_pass(text):
     assert profile.observation_rejection(text) == ""
 
 
-async def test_reflect_writes_no_observations_from_automated_sessions(monkeypatch, store):
-    from core import reflect
-    from db import models as db
-
-    monkeypatch.setattr("config.settings.embedding_model", "")
-    monkeypatch.setattr("core.memory.store.get_memory_store", lambda: store)
-    result = reflect.ReflectResult(verdict="pass", reasoning="")
-    result.experience = {"user_observations": ["The user prefers short replies in every chat."]}
-    for stype, expected in (("cron", 0), ("worker", 0), ("normal", 1)):
-        sid = db.create_session(title=f"t-{stype}", session_type=stype)
-        await reflect._save_user_observations(sid, result)
-        assert len(_live_profile(store)) == expected, stype
-
-
 def test_retype_entry_changes_markdown_and_index(store):
     _fact(store, "Findings go to the findings file each run.", 1000)
     assert store.retype_entry("user.profile", 1000, "note")

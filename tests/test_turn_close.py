@@ -77,7 +77,6 @@ async def test_post_task_hooks_write_the_turn_close_row(monkeypatch):
     from sessions.state import AgentSession
 
     monkeypatch.setattr("config.settings.gates_enabled", False)
-    monkeypatch.setattr("config.settings.reflect_enabled", False)
     monkeypatch.setattr(hooks, "_schedule_distill", lambda *a, **k: None)
     sid, uid, _ = _turn()
     db.update_session(sid, title="Named")

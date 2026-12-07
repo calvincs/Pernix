@@ -59,7 +59,6 @@ def test_llm_session_timeout_zero_still_means_unlimited(tmp_path, monkeypatch):
         "snooze_interval_ticks",
         "snooze_max_cycle_seconds",
         "cron_dispatch_timeout",
-        "reflect_defer_idle_s",
         "mcp_call_timeout",
         "mcp_connect_timeout",
         "mcp_max_servers",

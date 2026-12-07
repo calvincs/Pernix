@@ -280,7 +280,7 @@ async def test_trust_answers_with_zeros_over_empty_tables():
     dashboard that 500s until the last of them lands cannot be used to watch
     them land."""
     assert await _trust() == {
-        "grader": {"agreement": 0.0, "n": 0, "holdout": None},
+        "grader": {"agreement": 0.0, "n": 0},
         "outcomes": {"by_source": {"gate": 0, "llm": 0, "next_turn": 0, "user": 0}, "graded_7d": 0, "user_turns_7d": 0},
         "canaries": {"contaminated_14d": 0, "runs_14d": 0, "fails_14d": 0},
     }
@@ -310,19 +310,7 @@ async def test_trust_reports_the_outcome_mix_and_the_graders_report_card():
     assert body["outcomes"]["by_source"] == {"gate": 0, "llm": 0, "next_turn": 1, "user": 1}
     assert body["outcomes"]["graded_7d"] == 2
     assert body["outcomes"]["user_turns_7d"] == 1
-    assert body["grader"] == {"agreement": 0.0, "n": 1, "holdout": None}
-
-
-async def test_trust_reads_the_grader_holdout_when_one_exists():
-    db.set_snooze_state("trust.grader_holdout", json.dumps({"accuracy": 0.9, "n": 10, "model": "qwen"}))
-
-    assert (await _trust())["grader"]["holdout"] == {"accuracy": 0.9, "n": 10, "model": "qwen"}
-
-
-async def test_trust_survives_a_holdout_value_that_is_not_json():
-    db.set_snooze_state("trust.grader_holdout", "not json at all")
-
-    assert (await _trust())["grader"]["holdout"] is None
+    assert body["grader"] == {"agreement": 0.0, "n": 1}
 
 
 # ---------------------------------------------------------------------------

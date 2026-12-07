@@ -54,11 +54,7 @@ PENDING_ROUTES = ("/feedback", "/api/trust")
 # Their settings siblings: rows registered here in the browser whose keys the
 # 3.2 backend adds. Same rule — until the server publishes them, they do not
 # render at all.
-PENDING_SETTINGS = (
-    "reflect_next_turn_grading",
-    "grader_holdout_enabled",
-    "grader_holdout_schedule",
-)
+PENDING_SETTINGS = ()
 
 
 def _pending_route_404(msg):
@@ -2713,7 +2709,7 @@ def trust_loop_absent(browser):
     check(
         "absent",
         "m2: Settings hides a row this server has no key for, and still closes",
-        closed and not pending and "row-reflect_enabled" in rows,
+        closed and not pending and "row-reflect_max_retries" in rows,
         {"closed": closed, "pending_rows": pending, "rows": len(rows)},
         "m2",
     )

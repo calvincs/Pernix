@@ -83,8 +83,7 @@ const EVENT_TYPES = [
     'dialog.answered', 'dialog.dismissed', 'dialog.notification',
     // Browse (visible web-tool activity)
     'browse.start', 'browse.done',
-    // Reflect (post-turn verification)
-    'reflect.start', 'reflect.done',
+    // Deterministic retries (gates, worker checks)
     'reflect.retry', 'reflect.exhausted', 'reflect.circuit_breaker',
     // Eval (autonomous evaluation pass) + goal gates
     'eval.start', 'eval.pass', 'eval.done', 'eval.retry', 'eval.exhausted',

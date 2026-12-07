@@ -1,7 +1,6 @@
 """Pernix — Dream observe: assemble a small, labeled evidence pack.
 
 Sources, each behind its own cursor so steps stay incremental:
-  - post_mortems newer than snooze_state[dream_pm_cursor] (optional context)
   - memory SEEDS: entries added or changed (stamp = max(epoch, updated))
     since snooze_state[dream_seed_cursor], plus up to _BACKFILL_SEEDS older
     entries per step walked down by snooze_state[dream_backfill_cursor]
@@ -11,7 +10,7 @@ Sources, each behind its own cursor so steps stay incremental:
     reachable. An unchanged corpus with a finished backfill yields no memory
     items and generation makes no LLM call.
 
-Every item gets a short ref id ([P1], [M1]...). The hypothesizer may
+Every item gets a short ref id ([M1], [M2]...). The hypothesizer may
 cite only these ids — fabricated references die at the parse boundary.
 Memory refs carry a content-hash prefix so later validation can detect that
 consolidation/splitting moved or rewrote the entry (stale ref => expired,
@@ -28,7 +27,6 @@ from __future__ import annotations
 
 import asyncio
 import hashlib
-import json
 import logging
 import time
 from dataclasses import dataclass, field
@@ -37,7 +35,6 @@ from db import models as db
 
 logger = logging.getLogger("pernix.dream.observe")
 
-_PM_LIMIT = 6
 _NEW_SEEDS = 3
 _BACKFILL_SEEDS = 2
 _NEIGHBOURS = 5
@@ -63,8 +60,8 @@ def content_hash(text: str) -> str:
 
 @dataclass
 class EvidenceItem:
-    ref_id: str  # "P1" | "M1" ...
-    kind: str  # "pm" | "memory"
+    ref_id: str  # "M1" ...
+    kind: str  # "memory"
     render: str  # the line shown to the LLM (already ref-id prefixed)
     ref: dict  # machine ref for later validation
 
@@ -72,7 +69,6 @@ class EvidenceItem:
 @dataclass
 class EvidencePack:
     items: list[EvidenceItem] = field(default_factory=list)
-    pm_high_water: str | None = None  # max post-mortem created_at seen
     seed_cursor: str | None = None  # next dream_seed_cursor ("stamp|file|epoch")
     backfill_cursor: str | None = None  # next dream_backfill_cursor
     backfill_done: bool = False
@@ -82,8 +78,6 @@ class EvidencePack:
 
     def advance_cursors(self) -> None:
         """Persist the cursors once the step that used this pack finished."""
-        if self.pm_high_water:
-            db.set_snooze_state("dream_pm_cursor", self.pm_high_water)
         if self.seed_cursor:
             db.set_snooze_state("dream_seed_cursor", self.seed_cursor)
         if self.backfill_cursor:
@@ -101,53 +95,6 @@ class EvidencePack:
 async def build_pack(store) -> EvidencePack:
     """Gather the evidence pack. Never raises; missing sources are skipped."""
     pack = EvidencePack()
-
-    # --- Post-mortems since cursor ---------------------------------------
-    try:
-        cursor = db.get_snooze_state("dream_pm_cursor") or ""
-        pms = db.list_post_mortems_since(cursor, limit=_PM_LIMIT)
-        if pms:
-            pack.pm_high_water = pms[-1]["created_at"]
-        for i, pm in enumerate(pms, 1):
-            try:
-                payload = json.loads(pm.get("payload_json") or "{}")
-            except (TypeError, ValueError):
-                payload = {}
-            # Canary isolation (plan §5): synthetic-task post-mortems must not
-            # feed dream promotion evidence. Cursor already advanced above.
-            if payload.get("session_type") == "canary":
-                continue
-            detail = str(payload.get("what_failed") or payload.get("diagnostic") or "").strip()
-            render = (
-                f"[P{i}] post-mortem {str(pm.get('created_at', ''))[:10]}: "
-                f"verdict={pm.get('verdict')} cause={pm.get('failure_cause')} "
-                f"confidence={float(pm.get('confidence') or 0.0):.2f}"
-            )
-            if detail:
-                render += f" — {detail[:220]}"
-            # Reflect's experience read: interaction intangibles (sentiment,
-            # friction, why it felt that way) — evidence a pass verdict alone
-            # never carries, so pass turns become dreamable too.
-            exp = payload.get("experience") or {}
-            exp_bits = []
-            if exp.get("user_sentiment") and exp["user_sentiment"] != "unknown":
-                exp_bits.append(f"user {exp['user_sentiment']}")
-            if exp.get("friction"):
-                exp_bits.append("friction: " + ", ".join(str(f) for f in exp["friction"][:3]))
-            if exp.get("note"):
-                exp_bits.append(str(exp["note"])[:160])
-            if exp_bits:
-                render += " — experience: " + "; ".join(exp_bits)
-            pack.items.append(
-                EvidenceItem(
-                    ref_id=f"P{i}",
-                    kind="pm",
-                    render=render,
-                    ref={"id": pm.get("id"), "session_id": pm.get("session_id")},
-                )
-            )
-    except Exception as e:
-        logger.debug("dream observe: post-mortem gather failed: %s", e)
 
     # --- Memory seeds + recall neighbours --------------------------------
     try:

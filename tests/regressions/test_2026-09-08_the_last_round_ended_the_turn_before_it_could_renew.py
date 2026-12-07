@@ -362,10 +362,10 @@ async def test_a_round_exhausted_worker_does_not_look_finished(monkeypatch):
     reason = run.session.termination_reason
     assert reason == "round_ceiling"
 
-    from core import reflect as _reflect
+    from core import turn_close
     from sessions import manager as _manager
 
-    assert '_loop_walls = ("round_ceiling", "stuck_loop")' in inspect.getsource(_reflect)
+    assert "round_ceiling" in turn_close._AGENT_WALLS
     # Both guards are function-local, so this reads the source. Match the
     # membership test rather than one exact tuple: the set grew when worker
     # trust moved into orchestration, and the invariant is that a round-capped

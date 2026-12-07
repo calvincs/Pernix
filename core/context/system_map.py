@@ -134,7 +134,7 @@ _STORE_TOOLS = """\
 | long-term memory | recall, deep_recall | remember (supersede= for one-call repair), update_memory, forget |
 | session history | list_recent_sessions, read_session_summary, search_sessions | (automatic) |
 | skills | load_skill, read_skill_instructions | SKILL.md file (data/skills/<name>/); Skills panel editor |
-| post-mortems | (scout: search_post_mortems) | (reflect writes them) |
+| post-mortems | (scout: prior-turn check failure) | (turn close writes them) |
 | workspace files | file_read, grep, glob, bash, repl | file_write, bash |"""
 
 

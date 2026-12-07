@@ -96,52 +96,6 @@ async def test_a_failing_gate_is_still_the_retry_trigger(mgr, mock_llm_client, m
     assert s.turn.reflect_count == 1
 
 
-async def test_debrief_lessons_are_written_once(monkeypatch):
-    """The duplicate test reads the lesson text alone (the evidence quote
-    differs every session), and a lesson already on file is not written."""
-    from core.reflect import _save_debrief_lessons
-
-    class _Dup:
-        class entry:
-            file_name, epoch = "pernix.lessons_tool", 1
-
-    class _Store:
-        def __init__(self):
-            self.written: list[dict] = []
-            self.queried: list[str] = []
-
-        def find_duplicate(self, content):
-            self.queried.append(content)
-            return _Dup() if self.written else None
-
-        def add_entry(self, **kw):
-            self.written.append(kw)
-            return "Saved"
-
-    store = _Store()
-    monkeypatch.setattr("config.settings.memory_recall", True)
-    monkeypatch.setattr("core.memory.store.get_memory_store", lambda: store)
-    sid = db.create_session(title="P")
-    lesson = {"kind": "tool", "lesson": "x" * 50, "evidence": "seen in call 7"}
-
-    assert await _save_debrief_lessons(sid, [lesson]) == 1
-    assert await _save_debrief_lessons(sid, [lesson]) == 0
-    assert len(store.written) == 1
-    assert store.queried == [lesson["lesson"]] * 2
-    assert store.written[0]["entry_type"] == "lesson"
-    assert store.written[0]["file_name"] == "pernix.lessons"
-    assert "seen in call 7" in store.written[0]["content"]
-
-
-def test_outcome_maps_to_the_verdict_column():
-    from core.reflect import _debrief_to_data
-
-    assert _debrief_to_data({"outcome": "done"})["verdict"] == "pass"
-    assert _debrief_to_data({"outcome": "blocked"})["verdict"] == "escalate"
-    assert _debrief_to_data({"outcome": "nonsense"})["verdict"] == "pass"
-    assert _debrief_to_data({})["_outcome"] == "unclear"
-
-
 # --- 2. bells off ------------------------------------------------------------
 
 
@@ -290,14 +244,6 @@ def test_grounding_findings_are_recorded_but_do_not_flag(tmp_path, monkeypatch):
     assert checks["ungrounded"] and checks["unverified_rows"]
     assert checks["flags"] == []
     assert checks_row(checks)["verdict"] == "unchecked"
-
-
-def test_a_lesson_must_quote_friction():
-    from core.reflect import _clean_lessons
-
-    good = {"kind": "tool", "lesson": "x" * 50, "evidence": "content-type application/rdap+json is not text"}
-    fine = {"kind": "tool", "lesson": "y" * 50, "evidence": "http_get returned 17364 chars of full page HTML"}
-    assert _clean_lessons([good, fine]) == [good]
 
 
 def test_deliverable_under_an_output_heading_is_found():

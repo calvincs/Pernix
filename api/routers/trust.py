@@ -7,9 +7,10 @@ the signal it is learning from is real.
 
 So this endpoint reports the three things that can falsify it:
 
-* `grader`   — how often the reflect verdict and the user's own thumb agree,
-               plus the nightly hold-out score when one has been recorded.
-* `outcomes` — the outcome-source mix (llm < next_turn < user) and how much of
+* `grader`   — how often the turn's recorded verdict and the user's own
+               thumb agree.
+* `outcomes` — the outcome-source mix (gate, user; llm and next_turn on rows
+               from before the 2026-12 reflect overhaul) and how much of
                the week's traffic got graded at all.
 * `canaries` — runs, failures, and how many were contaminated by the memory
                they exist to test.
@@ -22,7 +23,6 @@ The `entries` and `trials` sections went with the adaptive layer in 3.2.
 from __future__ import annotations
 
 import asyncio
-import json
 import logging
 from datetime import datetime, timedelta, timezone
 
@@ -39,29 +39,9 @@ logger = logging.getLogger("pernix.api.trust")
 _OUTCOME_WINDOW_DAYS = 7
 _CANARY_WINDOW_DAYS = 14
 
-# Written by the nightly grader hold-out run.
-_HOLDOUT_KEY = "trust.grader_holdout"
-
 
 def _since(days: int) -> str:
     return (datetime.now(timezone.utc) - timedelta(days=days)).isoformat()
-
-
-def _holdout() -> dict | None:
-    """The last grader hold-out result, or None when none has been recorded."""
-    try:
-        raw = db.get_snooze_state(_HOLDOUT_KEY)
-    except Exception as e:
-        logger.debug("Grader hold-out state unavailable: %s", e)
-        return None
-    if not raw:
-        return None
-    try:
-        parsed = json.loads(raw)
-    except (ValueError, TypeError):
-        logger.debug("Grader hold-out state is not JSON; reporting none")
-        return None
-    return parsed if isinstance(parsed, dict) else None
 
 
 def _snapshot() -> dict:
@@ -84,7 +64,6 @@ def _snapshot() -> dict:
         "grader": {
             "agreement": grader.get("agreement", 0.0),
             "n": grader.get("n", 0),
-            "holdout": _holdout(),
         },
         "outcomes": {
             "by_source": outcomes["by_source"],

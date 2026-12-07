@@ -174,9 +174,9 @@ async def test_build_pack_labels_and_cursors(store, dream_on):
     _seed_failed_session()
     pack = await build_pack(store)
     ids = [i.ref_id for i in pack.items]
-    assert "P1" in ids and "M1" in ids and "M2" in ids
+    assert "M1" in ids and "M2" in ids
+    assert not [i for i in ids if i.startswith("P")], "post-mortems are no longer dream evidence"
     assert pack.seed_cursor and pack.backfill_cursor
-    assert pack.pm_high_water
     mem_ref = pack.refs_by_id()["M1"].ref
     assert mem_ref["file"] == "pernix.config" and mem_ref["hash"]
 
@@ -220,7 +220,6 @@ async def test_generate_saves_filters_and_advances_cursors(store, dream_on, monk
     evidence = json.loads(rows[0]["evidence_json"])
     assert {e["type"] for e in evidence} == {"memory"}
     assert all(e.get("quote") for e in evidence)
-    assert db.get_snooze_state("dream_pm_cursor")
     assert db.get_snooze_state("dream_seed_cursor")
 
     # Second run with identical output: dedup blocks it.

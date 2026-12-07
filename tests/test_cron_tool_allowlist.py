@@ -251,39 +251,6 @@ def _evidence(attempt, tool_summary, attempts_list):
     )
 
 
-def test_retry_evidence_carries_current_attempt_section():
-    cumulative = {
-        "bash": {"calls": 7, "failures": 7, "errors": [], "total_latency_ms": 100},
-        "recall": {"calls": 3, "failures": 0, "errors": [], "total_latency_ms": 50},
-    }
-    attempts = [
-        {"bash": {"calls": 7, "failures": 7}, "recall": {"calls": 1, "failures": 0}},
-        {"recall": {"calls": 2, "failures": 0}},
-    ]
-    evidence = _evidence(2, cumulative, attempts)
-    assert "cumulative across ALL attempts" in evidence
-    assert "CURRENT ATTEMPT (#2) TOOL CALLS" in evidence
-    # The current-attempt section must not inherit attempt 1's bash calls.
-    section = evidence.split("CURRENT ATTEMPT (#2) TOOL CALLS")[1].split("USER REQUEST")[0]
-    assert "bash" not in section
-    assert "recall: 2 call(s)" in section
-
-
-def test_first_attempt_evidence_has_no_per_attempt_section():
-    cumulative = {"recall": {"calls": 1, "failures": 0, "errors": [], "total_latency_ms": 10}}
-    evidence = _evidence(1, cumulative, [{"recall": {"calls": 1, "failures": 0}}])
-    assert "CURRENT ATTEMPT" not in evidence
-    assert "cumulative across ALL attempts" not in evidence
-
-
-def test_retry_evidence_tolerates_missing_attempt_data():
-    """Pre-C2 callers pass no attempts list — the section is simply absent."""
-    cumulative = {"recall": {"calls": 5, "failures": 0, "errors": [], "total_latency_ms": 10}}
-    evidence = _evidence(3, cumulative, None)
-    assert "CURRENT ATTEMPT" not in evidence
-    assert "cumulative across ALL attempts" in evidence
-
-
 async def test_dispatch_allowlist_outlives_a_timed_out_wait(monkeypatch):
     """Regression: manager.prompt() returns at task CREATION, not turn end.
     Clearing the allow-list right after prompt() returned unconstrained every
