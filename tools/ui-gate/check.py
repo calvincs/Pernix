@@ -1219,11 +1219,12 @@ def timeline_lane(browser, light=False):
         geom = lane_geometry(lane)
         check("timeline-lane", "m2: each bar is its own turn's phases, to scale", not geom, geom[:6], "m2")
         # The newest turn's story: the plan it opened with, the verdict it
-        # closed on, the gate that ran, and what the whole turn cost.
+        # closed on, and what the whole turn cost. (The gate block went with
+        # the gate runner; the seed no longer writes a gate row.)
         story = lane["story"]
-        missing = [
-            s for s in ("Run the suite, read the one failure", "gate tests", "620 / 180 / 800 tok") if s not in story
-        ]
+        missing = [s for s in ("Run the suite, read the one failure", "620 / 180 / 800 tok") if s not in story]
+        if "gate tests" in story:
+            missing.append("a gate block is still drawn")
         if lane["eyebrows"] != ["Plan", "Act", "Verify"]:
             missing.append(f"cards {lane['eyebrows']}")
         if "pass" not in lane["verdicts"]:
