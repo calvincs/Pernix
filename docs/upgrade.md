@@ -8,7 +8,7 @@ For the full list of changes by date, see [changelog.md](changelog.md). For DB s
 
 ## Upcoming: reflect grade and canaries removed (unreleased)
 
-Migration **v50** runs on startup. Update and restart.
+Migrations **v50** and **v51** run on startup. Update and restart.
 
 - **No model grades turns any more.** Every finished turn writes one
   post-mortem from worker checks and how the agent loop ended
@@ -33,6 +33,10 @@ Migration **v50** runs on startup. Update and restart.
   `remove_gate` tools, the turn-end gate hook, the `gates.done` event, the
   gate check in `goal_complete`, the gate runner and
   `GET /api/sessions/{id}/gates`. `goal_complete` now runs no checks.
+  Migration v51 deletes the gate result rows the runner left in transcripts
+  (`role='eval'`, kind `gate`); the chat view and the State timeline no
+  longer draw them. In `GET /api/sessions/{id}/turns`, an `eval` item is now
+  `{"attempt"}` with no `gates` list.
 - **The canary suite is gone:** `core/canary/`, `data/canaries/`, the
   Self-checks and Trust tabs (the whole Self-tuning group of the Explorer),
   `/api/canary/*`, `/api/trust`, the `canary_status` tool, the deploy and

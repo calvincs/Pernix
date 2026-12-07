@@ -190,10 +190,10 @@ def test_archived_history_does_not_enter_the_live_page():
 @pytest.mark.slow
 def test_excluded_types_do_not_enter_the_page_either():
     _bulk("live", 25, messages=20)
-    lean = _page_ms(exclude_types=["canary"])
-    _bulk("cana", 150, messages=120, session_type="canary")
-    fat = _page_ms(exclude_types=["canary"])
-    assert fat < max(lean * 4, lean + 25), f"lean {lean:.2f} ms -> fat {fat:.2f} ms with 18k canary messages"
+    lean = _page_ms(exclude_types=["cron"])
+    _bulk("cron", 150, messages=120, session_type="cron")
+    fat = _page_ms(exclude_types=["cron"])
+    assert fat < max(lean * 4, lean + 25), f"lean {lean:.2f} ms -> fat {fat:.2f} ms with 18k cron messages"
 
 
 @pytest.mark.slow

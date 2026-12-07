@@ -595,31 +595,7 @@ tl_log(
     t3 + 64 * SEC,
     elapsed_ms=56 * SEC,
     reflect_count=1,
-    eval_count=1,
     termination_reason="complete",
-)
-tl_msg(
-    tl_sid,
-    "eval",
-    t3 + 66 * SEC,
-    json.dumps(
-        {
-            "kind": "gate",
-            "attempt": 1,
-            "gates": [
-                {
-                    "kind": "gate",
-                    "name": "tests",
-                    "command": "pytest -q tools/",
-                    "passed": True,
-                    "exit_code": 0,
-                    "output_tail": "213 passed in 4.10s",
-                    "reused": False,
-                    "error": "",
-                }
-            ],
-        }
-    ),
 )
 tl_msg(
     tl_sid,
@@ -643,7 +619,6 @@ tl_log(
     t3 + 80 * SEC,
     elapsed_ms=16 * SEC,
     reflect_count=1,
-    eval_count=1,
 )
 
 # --- notifications: one row per tier, a coalesced repeat, a dismissed row ------

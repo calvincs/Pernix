@@ -205,29 +205,7 @@ def three_turns():
     _log(sid, 2, "compacting", "processing", "compact-done", k, compaction_count=1)
     _usage(sid, k + SECOND, 500, 10, cost=0.05)
     _log(sid, 2, "processing", "finalizing", "loop-complete", m, compaction_count=1, termination_reason="complete")
-    _msg(
-        sid,
-        "eval",
-        m + SECOND,
-        json.dumps(
-            {
-                "kind": "gate",
-                "attempt": 1,
-                "gates": [
-                    {
-                        "kind": "gate",
-                        "name": "tests",
-                        "command": "pytest -q",
-                        "passed": False,
-                        "exit_code": 1,
-                        "output_tail": "1 failed",
-                        "reused": False,
-                        "error": "",
-                    }
-                ],
-            }
-        ),
-    )
+    _msg(sid, "eval", m + SECOND, json.dumps({"attempt": 1, "results": [], "all_passed": True}))
     _msg(sid, "notice", m + 2 * SECOND, "💭 [contradiction] two answers disagree")
     _log(sid, 2, "finalizing", "idle_ready", "turn-complete", n, compaction_count=1, eval_count=1)
 
@@ -423,14 +401,11 @@ def test_reflect_is_the_retry_chain_in_order(three_turns):
     assert turn["reflect_count"] == 1
 
 
-def test_eval_gates_are_reported_per_attempt(three_turns):
+def test_an_older_eval_row_is_counted_without_gate_detail(three_turns):
+    """The gate runner is gone (its rows went in migration v51); an eval row
+    left by an older build still counts as one attempt."""
     turn = _by_id(db.get_turns(three_turns))[2]
-    assert len(turn["eval"]) == 1
-    attempt = turn["eval"][0]
-    assert attempt["attempt"] == 1
-    assert attempt["gates"] == [
-        {"name": "tests", "command": "pytest -q", "passed": False, "exit_code": 1, "output_tail": "1 failed"}
-    ]
+    assert turn["eval"] == [{"attempt": 1}]
     assert turn["eval_count"] == 1
 
 
@@ -462,7 +437,7 @@ def test_malformed_reflect_and_eval_also_degrade(three_turns):
     _msg(three_turns, "eval", T1_START + 131 * SECOND, "]][[")
     turn = _by_id(db.get_turns(three_turns))[1]
     assert turn["reflect"][-1] == {"attempt": 3, "raw": "not json either"}
-    assert turn["eval"][-1]["gates"] == []
+    assert "gates" not in turn["eval"][-1]
     assert turn["eval"][-1]["raw"] == "]][["
 
 

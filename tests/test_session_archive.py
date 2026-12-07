@@ -275,7 +275,7 @@ def test_archive_idle_selects_exactly_idle_normal_unpinned_from_behind_1000_rows
     stale = db.create_session(title="idle since spring")
     fresh = db.create_session(title="yesterday")
     pinned = db.create_session(title="pinned and idle")
-    typed = {t: db.create_session(title=f"{t} run", session_type=t) for t in ("canary", "worker", "cron", "rlm")}
+    typed = {t: db.create_session(title=f"{t} run", session_type=t) for t in ("snooze", "worker", "cron", "rlm")}
     for sid in (stale, pinned, *typed.values()):
         _backdate(sid, 90)
     _backdate(fresh, 1)

@@ -123,9 +123,7 @@ async def test_pinned_sessions_are_kept_and_counted():
 
 async def test_typed_sessions_are_kept_and_counted_under_other_types():
     """Each of these has its own retention horizon in core/retention.py."""
-    typed = {
-        t: db.create_session(title=f"{t} run", session_type=t) for t in ("canary", "worker", "cron", "rlm", "snooze")
-    }
+    typed = {t: db.create_session(title=f"{t} run", session_type=t) for t in ("worker", "cron", "rlm", "snooze")}
     plain = db.create_session(title="ordinary chat")
     for sid in (*typed.values(), plain):
         _backdate(sid, 30)
@@ -133,7 +131,7 @@ async def test_typed_sessions_are_kept_and_counted_under_other_types():
     result = await _purge(keep_days=7, keep_min=0)
 
     assert result["candidates"] == 1 and result["purged"] == 1
-    assert result["skipped"]["other_types"] == 5
+    assert result["skipped"]["other_types"] == 4
     assert all(db.get_session(sid) is not None for sid in typed.values())
     assert db.get_session(plain) is None
 

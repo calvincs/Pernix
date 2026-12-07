@@ -3012,16 +3012,6 @@ body.sidebar-resizing {
     font-size: var(--text-xxs);
 }
 .tl-verify-attempt { color: var(--text-dim); letter-spacing: 0.06em; }
-.tl-verify-exit { color: var(--text-faint); }
-.tl-verify-cmd {
-    background: var(--bg);
-    border-radius: 3px;
-    color: var(--text-dim);
-    font-family: var(--mono);
-    font-size: var(--text-xxs);
-    padding: 2px 6px;
-    overflow-wrap: anywhere;
-}
 .tl-fold-head {
     display: inline-flex;
     align-items: center;

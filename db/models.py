@@ -1796,26 +1796,13 @@ def _turn_record(page_turn: dict, rows: list[dict], msgs: list[dict], usage: lis
             reflects.append(entry)
         elif role == "eval":
             body, raw = _turn_json_body(msg["content"])
+            # Older rows only: nothing writes role='eval' any more (the gate
+            # runner's rows went in migration v51). The turn keeps a count and
+            # the raw text of a row that does not parse.
             if body is None:
-                evals.append({"attempt": len(evals) + 1, "gates": [], "raw": raw})
+                evals.append({"attempt": len(evals) + 1, "raw": raw})
                 continue
-            gates = body.get("gates")
-            evals.append(
-                {
-                    "attempt": body.get("attempt", len(evals) + 1),
-                    "gates": [
-                        {
-                            "name": g.get("name"),
-                            "command": g.get("command"),
-                            "passed": bool(g.get("passed")),
-                            "exit_code": g.get("exit_code"),
-                            "output_tail": g.get("output_tail") or "",
-                        }
-                        for g in (gates if isinstance(gates, list) else [])
-                        if isinstance(g, dict)
-                    ],
-                }
-            )
+            evals.append({"attempt": body.get("attempt", len(evals) + 1)})
         elif role == "compaction":
             body, raw = _turn_json_body(msg["content"])
             meta = msg["_meta"] or {}

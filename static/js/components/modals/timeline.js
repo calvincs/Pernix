@@ -6,7 +6,7 @@
 //                calls as ticks placed by start time, and its duration at the
 //                right edge. Selecting a row opens its Story below the lane:
 //                Plan (the scout report), Act (the tool calls and the token
-//                bill), Verify (the reflect chain and the eval gates) and
+//                bill), Verify (the worker-check rows of the turn) and
 //                Remembers (compactions and notices).
 //   * Map      — the state machine itself, hand-drawn as inline SVG: the ten
 //                states of sessions/state_v2.py and every edge of its
@@ -485,7 +485,7 @@ function _selectedTurnRecord() {
 // is a server-side read model, so what it needs is the page again — once,
 // after the burst, not once per event.
 const LANE_REFRESH_DEBOUNCE_MS = 700;
-// Reflect verdicts, eval gates and notices are written after the transition
+// Check rows and notices are written after the transition
 // that parks the machine, so the debounce above can win the race to an empty
 // Verify card. One more pass, once.
 const LANE_SETTLE_MS = 2000;
@@ -941,21 +941,6 @@ function _verifyCard(turn) {
     }
 
     for (const attempt of evals) {
-        for (const gate of attempt.gates || []) {
-            const head = [
-                el('span', { class: 'tl-verify-attempt' }, [text(`gate ${gate.name || '—'}`)]),
-                el('span', {
-                    class: `tl-chip ${gate.passed ? 'tl-chip-pass' : 'tl-chip-fail'}`,
-                }, [text(gate.passed ? 'passed' : 'failed')]),
-            ];
-            if (gate.exit_code != null) head.push(el('span', { class: 'tl-verify-exit' }, [text(`exit ${gate.exit_code}`)]));
-            const block = [el('div', { class: 'tl-verify-head' }, head)];
-            if (gate.command) block.push(el('code', { class: 'tl-verify-cmd' }, [text(String(gate.command))]));
-            if (gate.output_tail) {
-                block.push(_storyFold('Output tail', el('pre', { class: 'tl-story-raw' }, [text(String(gate.output_tail))])));
-            }
-            parts.push(el('div', { class: 'tl-verify-block' }, block));
-        }
         if (typeof attempt.raw === 'string') {
             parts.push(el('div', { class: 'tl-verify-block' }, [
                 el('div', { class: 'tl-verify-head' }, [
@@ -966,6 +951,7 @@ function _verifyCard(turn) {
             ]));
         }
     }
+    if (!parts.length) return _storyCard('Verify', [_storyEmpty('No verification ran.')]);
     return _storyCard('Verify', parts);
 }
 

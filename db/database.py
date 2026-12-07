@@ -1431,6 +1431,23 @@ MIGRATIONS: list[tuple[int, str, list[str]]] = [
             "DROP TABLE IF EXISTS gates",
         ],
     ),
+    (
+        51,
+        "delete the transcript rows the removed gate runner wrote",
+        [
+            # role='eval' rows of shape {"kind": "gate", ...}. Nothing writes
+            # them any more and the client no longer draws them; left in
+            # place they would fall through to the feature-judge card and
+            # show a passed check as a failure. Other eval rows are kept.
+            """DELETE FROM messages_fts
+               WHERE rowid IN (SELECT id FROM messages
+                                WHERE role = 'eval' AND json_valid(content)
+                                  AND json_extract(content, '$.kind') = 'gate')""",
+            """DELETE FROM messages
+               WHERE role = 'eval' AND json_valid(content)
+                 AND json_extract(content, '$.kind') = 'gate'""",
+        ],
+    ),
 ]
 
 

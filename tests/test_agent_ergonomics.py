@@ -91,8 +91,8 @@ def test_turn_ledger_renders_and_gates(monkeypatch):
     assert "retry (cause=agent)" in block
     assert "failed a check" in block
 
-    # Canary sessions never see the ledger (isolation).
-    cid = db.create_session(title="canary", session_type="canary")
+    # Machine sessions outside normal/cron never see the ledger.
+    cid = db.create_session(title="rlm run", session_type="rlm")
     db.add_message(cid, "user", "a")
     db.add_message(cid, "assistant", "b")
     cm = db.add_message(cid, "user", "c")

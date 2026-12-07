@@ -117,7 +117,7 @@ One record per turn, newest first, holding everything the agent produced inside 
     "scout":  {"approach","tools","tool_rationale","memory","model","scout_model",
                "latency_ms","from_cache","from_fallback","reused_prior", …} | null,
     "reflect": [ {"attempt","verdict","reasoning","diagnostic","what_worked"} ],  // worker-check rows; older turns: LLM grades
-    "eval":    [ {"attempt","gates":[{"name","command","passed","exit_code","output_tail"}]} ],
+    "eval":    [ {"attempt"} ],  // older turns only; nothing writes eval rows now
     "compactions": [ {"summary","compacted_up_to","original_count","at"} ],
     "notices": [ {"text","at"} ],
     "tokens": {"prompt","completion","total","calls","cost_estimate","models"},

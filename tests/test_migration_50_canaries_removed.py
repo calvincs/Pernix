@@ -46,7 +46,7 @@ def test_v50_removes_canary_sessions_their_rows_and_tables(tmp_path, monkeypatch
     from db import database
 
     full = list(database.MIGRATIONS)
-    assert full[-1][0] == 50
+    assert any(m[0] == 50 for m in full)
     monkeypatch.setattr("config.settings.db_path", str(tmp_path / "v49.db"))
     monkeypatch.setattr(database, "MIGRATIONS", [m for m in full if m[0] <= 49])
     database.init_sessions_db()
@@ -72,7 +72,7 @@ def test_v50_removes_canary_sessions_their_rows_and_tables(tmp_path, monkeypatch
                 (nid, NOW, cat, resolved),
             )
 
-    monkeypatch.setattr(database, "MIGRATIONS", full)
+    monkeypatch.setattr(database, "MIGRATIONS", [m for m in full if m[0] <= 50])
     database.init_sessions_db()
     with connect_sessions() as conn:
         tables = {r[0] for r in conn.execute("SELECT name FROM sqlite_master WHERE type = 'table'")}
