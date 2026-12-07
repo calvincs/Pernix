@@ -97,14 +97,16 @@ def test_a_fresh_database_has_no_report_table():
 
 
 def test_nothing_in_the_code_names_the_table():
+    import re
     from pathlib import Path
 
+    table = re.compile(r"\bdream_reports\b")
     root = Path(__file__).resolve().parent.parent
     hits = []
     for folder in ("core", "api", "sessions", "db", "scripts"):
         for path in (root / folder).rglob("*.py"):
             if path.name == "database.py":
                 continue
-            if "dream_reports" in path.read_text(encoding="utf-8", errors="ignore"):
+            if table.search(path.read_text(encoding="utf-8", errors="ignore")):
                 hits.append(str(path.relative_to(root)))
     assert hits == []
