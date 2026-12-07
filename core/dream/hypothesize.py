@@ -7,7 +7,8 @@ empty on failure). Two hard filters before anything is stored:
     it is exactly the conclusion class that validated poorly in production;
   - near-duplicates of ANY existing hypothesis (including refuted ones) are
     dropped, so the dreamer cannot resurrect an idea validation killed.
-A kind-specific gate on top: lesson_ineffective must cite a post-mortem
+Kind-specific gates on top: a contradiction must cite at least two memory
+refs (M#) — checked in parse_hypotheses — and lesson_ineffective must cite a post-mortem
 (replay validation is impossible without one). tool_pattern is no longer
 generated: it rested on Candor reliability evidence, which was retired in
 2026-10; the kind stays in db.DREAM_HYPOTHESIS_KINDS for historical rows.
@@ -61,6 +62,8 @@ Hypothesis kinds:
 Rules:
 - Cite evidence by ref id (e.g. ["M1", "P2"]). Cite ONLY ids present in the pack. Every \
 hypothesis needs at least one ref.
+- contradiction REQUIRES at least two distinct memory refs (M#): the two entries that \
+disagree. Post-mortems alone never make a contradiction.
 - lesson_ineffective REQUIRES at least one post-mortem ref (P#): it is tested by replaying \
 the recorded failure, so without one it is untestable — do not propose it.
 - statement must be self-contained (readable without the pack), 1-2 sentences.
@@ -114,6 +117,11 @@ def parse_hypotheses(raw: str) -> list[dict]:
             continue
         evidence_ids = [str(e).strip() for e in evidence if str(e).strip()]
         if not evidence_ids:
+            continue
+        if kind == "contradiction" and len({e for e in evidence_ids if e.startswith("M")}) < 2:
+            # A contradiction is between two memory entries. One citing a
+            # single entry (or only post-mortems) cannot be judged as one,
+            # and validation would only expire it.
             continue
         try:
             confidence = max(0.0, min(1.0, float(item.get("confidence", 0.5) or 0.5)))

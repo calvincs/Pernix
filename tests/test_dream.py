@@ -349,6 +349,17 @@ async def test_validate_tool_pattern_expires_now_candor_is_retired(store, dream_
     assert json.loads(row["validation_json"])["method"] == "candor_retired"
 
 
+def test_contradiction_needs_two_memory_refs_at_parse():
+    def _c(ev):
+        return json.dumps([{"kind": "contradiction", "statement": "Two entries disagree about the same setting.", "evidence": ev}])
+
+    assert parse_hypotheses(_c(["M1", "P1"])) == []
+    assert parse_hypotheses(_c(["P1", "P2"])) == []
+    assert parse_hypotheses(_c(["M1", "M1"])) == []
+    assert len(parse_hypotheses(_c(["M1", "M2"]))) == 1
+    assert len(parse_hypotheses(_c(["M1", "M3", "P1"]))) == 1
+
+
 def test_generation_drops_open_question_at_the_parse_boundary():
     raw = json.dumps(
         [{"kind": "open_question", "statement": "Something unknown that is worth measuring later.", "evidence": ["M1"]}]
