@@ -7,7 +7,6 @@ All agent runtime data lives here. Wiped on `--rebuild` except `settings.json`,
 data/
   workspace/           # Unified file space — all agent files go here
     {project}/         #   Project folders (e.g. "my-gallery/app.html")
-    dreams/            #   Dream reports (DREAM-<date>.md), written during idle introspection
     rlm/{run_id}/      #   RLM run residue (trace, staged context) — purged by snooze retention
     .venv/             #   Python venv for bash tool (auto-created)
     .cache/            #   pip cache and temp files

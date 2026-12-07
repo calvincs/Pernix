@@ -102,6 +102,24 @@ its first start on the new version.
   only removed features used: `dream_last_report`, `dream_last_probe`,
   `dream_pm_cursor`, `dream_mem_cursor`, `dream_replays:*` and
   `trust.grader_holdout`.
+- **A cleanup at every start** (`core/upgrade_cleanup.py`) deletes the
+  files those features left in the data folder, and logs each one as
+  `Upgrade cleanup: removed ...`:
+  - `data/canaries/`, the canary task folder, with any canary you wrote
+    yourself. Copy it somewhere else before you upgrade if you want to keep
+    one.
+  - `data/workspace/.canary-serve/`, the canary run file server folder.
+  - `data/eval/grader/`, the grader hold-out fixtures, and `data/eval/` if
+    that leaves it empty.
+  - `data/workspace/dreams/DREAM-*.md`, the periodic dream reports, and the
+    `dreams/` folder if that leaves it empty. Other files in that folder are
+    kept. Copy the reports out first if you want to keep them.
+
+  It does nothing when none of these exist. A symlink at one of these
+  paths is removed, not followed.
+- **Not removed:** the `adaptive_*` tables and `data/adaptive/` (kept as
+  history since 3.2), `data/telos/` and `data/candor/` (yours to delete),
+  and the `workflow_runs` table.
 
 ## Upgrading to 3.5.1
 

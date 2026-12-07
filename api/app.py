@@ -78,6 +78,15 @@ async def lifespan(app: FastAPI):
     # 1. Database
     init_db()
 
+    # 1.1 Files that removed features left in the data folder. The disk half
+    # of the migrations above: every start, idempotent, never fatal.
+    try:
+        from core.upgrade_cleanup import remove_leftovers
+
+        await asyncio.to_thread(remove_leftovers)
+    except Exception as e:
+        logger.warning("Upgrade cleanup failed: %s", e)
+
     # 2. Tool registry + extensions
     from core.extensions import load_extensions
     from core.tools.builtin import load_builtin_tools
