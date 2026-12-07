@@ -211,15 +211,12 @@ async def generate(store, is_cancelled) -> int:
             break
         if is_banned_claim(h["statement"]):
             logger.info("dream: rejected banned-claim hypothesis: %s", h["statement"][:120])
-            await journal(f"✗ rejected (banned claim class): {h['statement'][:160]}")
             continue
         cited = [refs[rid] for rid in h["evidence"] if rid in refs]
         if not cited:
             logger.debug("dream: dropped hypothesis with unknown refs: %s", h["evidence"])
-            await journal(f"✗ rejected (cited refs not in pack): {h['statement'][:160]}")
             continue
         if is_duplicate(h["statement"], existing):
-            await journal(f"✗ rejected (duplicate of a seen hypothesis): {h['statement'][:160]}")
             continue
         evidence = [{**item.ref, "type": item.kind, "quote": item.render[:400]} for item in cited]
         db.add_dream_hypothesis(
@@ -230,10 +227,6 @@ async def generate(store, is_cancelled) -> int:
         )
         existing.append(h["statement"])
         saved += 1
-        await journal(
-            f"💭 [{h['kind']}] {h['statement']} (confidence {h['confidence']:.2f}, "
-            f"evidence: {', '.join(h['evidence'])})"
-        )
 
     # LLM call completed — advance cursors.
     if pack.pm_high_water:

@@ -2,11 +2,11 @@
 
 Design: docs/dev/dream-plan.md. One bounded unit per snooze cycle (Activity
 14): either validate one pending hypothesis or generate new ones — never
-both — then write the periodic report when due. Round-robin between the two
+both — then promote what validated. Round-robin between the two
 via snooze_state[dream_last_action] so neither starves.
 
 Write-permission rule (enforced by construction): this package writes only
-the dream_* tables, snooze_state dream_* keys, workspace/dreams/ files, and
+the dream_* tables, snooze_state dream_* keys, and
 memory entries with source="dream"/"dream_fix". Entries it did not author it
 MAY ARCHIVE (the losing side of a validated contradiction, hash-checked,
 restorable) — never rewrite or delete — and never in user.* files.
@@ -26,6 +26,45 @@ logger = logging.getLogger("pernix.dream")
 # resolved, so they must be kept out of the validator's queue window and
 # aged out of `pending` — see archive_stale_dream_hypotheses.
 _NON_VALIDATED_KINDS = ("open_question",)
+_RETIRED_TTL_DAYS = 14
+_METRICS_KEY = "dream_metrics:"
+
+
+def _today() -> str:
+    from datetime import datetime, timezone
+
+    return datetime.now(timezone.utc).strftime("%Y-%m-%d")
+
+
+def _count_today(stats: dict) -> None:
+    """Fold this step's verdicts and archives into today's metrics line."""
+    import json
+
+    add = {
+        "validated": stats.get("dream_validated", 0),
+        "refuted": stats.get("dream_refuted", 0),
+        "archived": stats.get("dream_promoted", 0),
+    }
+    if not any(add.values()):
+        return
+    key = _METRICS_KEY + _today()
+    try:
+        cur = json.loads(db.get_snooze_state(key) or "{}")
+    except (TypeError, ValueError):
+        cur = {}
+    for k, v in add.items():
+        cur[k] = int(cur.get(k, 0)) + int(v or 0)
+    db.set_snooze_state(key, json.dumps(cur))
+
+
+def _day_metrics(day: str) -> dict:
+    import json
+
+    try:
+        cur = json.loads(db.get_snooze_state(_METRICS_KEY + day) or "{}")
+    except (TypeError, ValueError):
+        cur = {}
+    return {k: int(cur.get(k, 0)) for k in ("validated", "refuted", "archived")}
 
 
 async def run_step(is_cancelled) -> dict:
@@ -36,7 +75,6 @@ async def run_step(is_cancelled) -> dict:
         "dream_validated": 0,
         "dream_refuted": 0,
         "dream_expired": 0,
-        "dream_reports": 0,
     }
     if not settings.dream_enabled:
         return stats
@@ -104,25 +142,7 @@ async def run_step(is_cancelled) -> dict:
             stats["dream_promoted"] = await promote_validated()
         except Exception as e:
             logger.warning("dream: promotion failed: %s", e)
-
-    if not is_cancelled():
-        from core.dream.report import maybe_write_report
-
-        try:
-            if await maybe_write_report():
-                stats["dream_reports"] = 1
-        except Exception as e:
-            logger.warning("dream: report write failed: %s", e)
-
-    # Deep probe: fire-and-forget launch when due (runs outside the cycle
-    # as a maintenance-tracked task; the cycle never waits on it).
-    if not is_cancelled():
-        from core.dream.probe import launch_if_due
-
-        try:
-            await launch_if_due(store)
-        except Exception as e:
-            logger.warning("dream: probe launch failed: %s", e)
+    _count_today(stats)
 
     # Journal retention: once per day, drop journal sessions past the window.
     # The same daily slot ages out the kinds that have no validation path, so
@@ -136,14 +156,11 @@ async def run_step(is_cancelled) -> dict:
         today = datetime.now(timezone.utc).strftime("%Y-%m-%d")
         if db.get_snooze_state("dream_journal_prune") != today:
             await asyncio.to_thread(prune_old_journals_sync)
-            # Twice the report interval, so every open question is carried by
-            # at least one report before it is archived.
-            ttl_days = max(2, settings.dream_report_interval_days * 2)
             for kind in _NON_VALIDATED_KINDS:
                 try:
-                    n = await asyncio.to_thread(db.archive_stale_dream_hypotheses, kind, ttl_days)
+                    n = await asyncio.to_thread(db.archive_stale_dream_hypotheses, kind, _RETIRED_TTL_DAYS)
                     if n:
-                        logger.info("dream: archived %d stale %s rows (>%dd)", n, kind, ttl_days)
+                        logger.info("dream: archived %d stale %s rows (>%dd)", n, kind, _RETIRED_TTL_DAYS)
                 except Exception as e:
                     logger.warning("dream: %s archival failed: %s", kind, e)
             from datetime import timedelta
@@ -152,7 +169,7 @@ async def run_step(is_cancelled) -> dict:
 
             yesterday = (datetime.now(timezone.utc) - timedelta(days=1)).strftime("%Y-%m-%d")
             try:
-                send_daily_notice(yesterday)
+                send_daily_notice(yesterday, _day_metrics(yesterday))
             except Exception as e:
                 logger.warning("dream: daily notice failed: %s", e)
             _check_queue_health(pending)

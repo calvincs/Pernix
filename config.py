@@ -613,10 +613,7 @@ class Settings:
     dream_enabled: bool = False
     dream_hypotheses_per_cycle: int = 6  # cap on new hypotheses per dream step
     dream_max_pending: int = 200  # validation backlog cap: above it, generation pauses
-    dream_report_interval_days: int = 7  # dream report cadence
     dream_journal_retention_days: int = 14  # journal sessions kept (1/day)
-    dream_rlm_probe: bool = False  # deep cross-file probes via RLM (needs rlm_enabled)
-    dream_rlm_probe_interval_days: int = 7  # min days between probes
 
     # --- Snooze (idle-time self-optimization) ---
     snooze_enabled: bool = True

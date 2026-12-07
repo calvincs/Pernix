@@ -55,12 +55,12 @@ def test_correction_entry_round_trips_and_is_filtered():
     assert [e for e in entries if not is_dream_authored(e)] == []
 
 
-def test_both_gather_paths_use_the_shared_predicate():
-    """observe.py (per-cycle pack) and probe.py (whole-corpus RLM export)
-    diverging is exactly how the hole survived the first fix."""
+def test_the_gather_path_uses_the_shared_predicate():
+    """Two gather paths diverging is how the hole survived the first fix.
+    The whole-corpus probe is gone; the per-cycle pack must still use the
+    shared predicate for seeds and neighbours alike."""
     import inspect
 
-    from core.dream import observe, probe
+    from core.dream import observe
 
-    assert "is_dream_authored" in inspect.getsource(observe.build_pack)
-    assert "is_dream_authored" in inspect.getsource(probe.export_corpus)
+    assert "is_dream_authored" in inspect.getsource(observe._gather_memory)

@@ -10,7 +10,6 @@ import config
 from core.dream import run_step
 from core.dream.hypothesize import generate, is_banned_claim, is_duplicate, parse_hypotheses
 from core.dream.observe import build_pack, content_hash
-from core.dream.report import compose_report, maybe_write_report
 from core.dream.validate import parse_judge, validate_one
 from core.llm.types import ChatResponse, TokenUsage
 from core.memory.store import MemoryStore
@@ -119,25 +118,6 @@ def test_parse_judge():
     assert parse_judge('{"verdict": "holds", "note": "x"}')["verdict"] == "holds"
     assert parse_judge('```json\n{"verdict": "holds"}\n```')["verdict"] == "holds"
     assert parse_judge("nope") is None
-
-
-def test_compose_report_sections():
-    rows = [
-        {
-            "kind": "contradiction",
-            "statement": "S1 conflicts with S2.",
-            "status": "refuted",
-            "confidence": 0.5,
-            "validation_json": json.dumps({"method": "evidence_judge", "note": "did not hold"}),
-        },
-        {"kind": "tool_pattern", "statement": "browse_web degrades at night.", "status": "pending", "confidence": 0.6},
-    ]
-    text = compose_report("2026-07-01T00:00:00", "2026-07-30T00:00:00", rows)
-    assert "Refuted this period" in text
-    assert "New hypotheses" in text
-    assert "browse_web degrades at night." in text
-    assert "evidence_judge" in text
-    assert "Hypotheses are not beliefs" in text
 
 
 # ---------------------------------------------------------------------------
@@ -533,7 +513,6 @@ async def test_run_step_disabled_is_inert(store):
         "dream_validated": 0,
         "dream_refuted": 0,
         "dream_expired": 0,
-        "dream_reports": 0,
     }
     assert db.get_snooze_state("dream_last_action") is None
 
@@ -631,33 +610,6 @@ async def test_run_step_backpressure_pauses_generation(store, dream_on, monkeypa
 # ---------------------------------------------------------------------------
 # Report
 # ---------------------------------------------------------------------------
-
-
-async def test_report_first_call_starts_clock_then_writes(store, dream_on):
-    assert await maybe_write_report() is None  # starts the clock
-    assert db.get_snooze_state("dream_last_report")
-
-    # Backdate the clock and add material.
-    old = (datetime.now(timezone.utc) - timedelta(days=10)).isoformat()
-    db.set_snooze_state("dream_last_report", old)
-    db.add_dream_hypothesis(
-        "open_question", "Is the staging box still used for anything at all?", json.dumps([{"type": "pm", "id": "x"}])
-    )
-
-    rel = await maybe_write_report()
-    assert rel and rel.startswith("dreams/DREAM-")
-    written = Path(config.settings.workspace_dir) / rel
-    assert written.exists()
-    assert "staging box" in written.read_text()
-    assert len(db.list_dream_reports()) == 1
-    assert db.get_snooze_state("dream_last_report") > old
-
-    # Quiet period: no double write.
-    db.set_snooze_state("dream_last_report", old)
-    # all rows now older than the new backdated window? rows updated recently -> would write again;
-    # instead verify the no-material path with a fresh window
-    db.set_snooze_state("dream_last_report", datetime.now(timezone.utc).isoformat())
-    assert await maybe_write_report() is None
 
 
 # ---------------------------------------------------------------------------
@@ -885,3 +837,29 @@ def test_structured_verdict_mechanical_checks():
     # a post-mortem can be the winner (memory_stale)
     pm_win = {**good, "winner": "E3", "quote_b": "cache expiry caused stale reads"}
     assert check_structured_verdict(pm_win, items)[0]
+
+
+def test_daily_notice_carries_the_metrics_line():
+    from core.dream import _count_today, _day_metrics, _today
+    from core.dream.promote import _record_applied, send_daily_notice
+
+    _count_today({"dream_validated": 1, "dream_refuted": 2, "dream_promoted": 1})
+    _record_applied(
+        [{"id": "abcdef123456", "kind": "contradiction", "action": "archived", "target": "demo.x@5", "statement": "s"}]
+    )
+    day = _today()
+    assert _day_metrics(day) == {"validated": 1, "refuted": 2, "archived": 1}
+    assert send_daily_notice(day, _day_metrics(day))
+    body = [n for n in db.list_notifications("log", None, None, 50) if n["category"] == "dream.corrections_applied"][0][
+        "body"
+    ]
+    assert "1 validated, 2 refuted, 1 archived" in body
+
+
+def test_probe_and_report_modules_are_gone():
+    import importlib.util
+
+    assert importlib.util.find_spec("core.dream.probe") is None
+    assert importlib.util.find_spec("core.dream.report") is None
+    assert not hasattr(config.settings, "dream_rlm_probe")
+    assert not hasattr(config.settings, "dream_report_interval_days")

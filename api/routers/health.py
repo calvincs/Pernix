@@ -289,9 +289,7 @@ _SETTING_BOUNDS = {
     "kernel_max_concurrent": (1, 64),
     "large_result_bind_threshold": (1000, 10_000_000),
     "dream_hypotheses_per_cycle": (1, 20),
-    "dream_report_interval_days": (1, 90),
     "dream_journal_retention_days": (2, 365),
-    "dream_rlm_probe_interval_days": (1, 90),
     "canary_retention_days": (1, 365),
     # Mirrors scripts/backup.py's KEEP_MIN/KEEP_MAX so the API rejects what the
     # backup run would have clamped anyway. 0 disables scheduled backups.

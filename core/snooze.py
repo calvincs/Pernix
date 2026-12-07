@@ -1761,12 +1761,12 @@ Output valid JSON only. No markdown fences. /no_think"""
 
     async def _dream_step(self) -> None:
         """One bounded dream unit: validate a pending hypothesis or generate
-        new ones, then write the periodic report when due. Never raises."""
+        new ones, then promote what validated. Never raises."""
         try:
             from core.dream import run_step
 
             result = await run_step(self._is_cancelled)
-            for key in ("dream_hypotheses", "dream_validated", "dream_refuted", "dream_expired", "dream_reports"):
+            for key in ("dream_hypotheses", "dream_validated", "dream_refuted", "dream_expired", "dream_promoted"):
                 self._bump(key, result.get(key, 0))
         except Exception as e:
             logger.warning("Snooze dream step failed: %s", e)
