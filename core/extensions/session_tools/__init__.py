@@ -19,7 +19,7 @@ def list_recent_sessions(limit: int = 10, _context: dict | None = None) -> str:
         first = s.get("first_message") or ""
         first_str = f'  "{first[:80]}"' if first else ""
         lines.append(
-            f"- {s['id'][:8]} [{s['session_type']}] \"{s['title']}\""
+            f'- {s["id"][:8]} [{s["session_type"]}] "{s["title"]}"'
             f"  {(s.get('created_at') or '')[:16]} → {(s.get('updated_at') or '')[:16]}"
             f"  {msg_count} msgs{tokens_str}{parent}{first_str}"
         )
@@ -64,7 +64,7 @@ def read_session_summary(session_id: str, recent: int = 5, _context: dict | None
     state = session.get("state_v2") or session.get("state") or "unknown"
 
     lines = [
-        f"Session: {session['id'][:8]}  \"{session['title']}\"",
+        f'Session: {session["id"][:8]}  "{session["title"]}"',
     ]
     if subtitle:
         lines.append(f"Subtitle: {subtitle}")
@@ -86,9 +86,9 @@ def read_session_summary(session_id: str, recent: int = 5, _context: dict | None
     calls = usage.get("calls", 0)
     if total_tok:
         lines.append(
-            f"Tokens: {total_tok:,} total  ({usage.get('prompt',0):,} prompt / "
-            f"{usage.get('completion',0):,} completion / "
-            f"{usage.get('cache_read',0):,} cache_read)  "
+            f"Tokens: {total_tok:,} total  ({usage.get('prompt', 0):,} prompt / "
+            f"{usage.get('completion', 0):,} completion / "
+            f"{usage.get('cache_read', 0):,} cache_read)  "
             f"Est. cost: ${cost:.4f}  LLM calls: {calls}"
         )
 
@@ -163,18 +163,6 @@ def agent_state(_context: dict | None = None) -> str:
         except Exception:
             pass
         try:
-            fails = conn.execute(
-                "SELECT task, created_at FROM canary_runs WHERE outcome = 'gate_fail' "
-                "ORDER BY created_at DESC LIMIT 3"
-            ).fetchall()
-            if fails:
-                lines.append(
-                    "CANARY RECENT GATE-FAILS: "
-                    + "; ".join(f"{f['task']} ({(f['created_at'] or '')[:16]})" for f in fails)
-                )
-        except Exception:
-            pass
-        try:
             crons = conn.execute(
                 "SELECT COUNT(*) c, SUM(CASE WHEN error IS NOT NULL AND error != '' THEN 1 ELSE 0 END) bad "
                 "FROM cron_runs WHERE started_at > datetime('now', '-3 days')"
@@ -226,8 +214,8 @@ def register(reg) -> None:
         func=agent_state,
         description=(
             "One-call digest of platform state: work in flight (sessions, jobs, RLM), "
-            "this session's recent reflect verdicts, recent notifications, recent canary "
-            "gate-fails, cron health and memory-store size. Use INSTEAD of "
+            "this session's recent reflect verdicts, recent notifications, "
+            "cron health and memory-store size. Use INSTEAD of "
             "querying each subsystem separately when asked about Pernix's own state."
         ),
         parameters={"type": "object", "properties": {}},

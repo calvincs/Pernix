@@ -238,8 +238,7 @@ class MCPConnection:
         # Inside the window, answer immediately with the known reason.
         if self.status == "degraded" and time.time() < self._degraded_until:
             raise MCPUnavailable(
-                f"MCP server '{self.cfg.name}' is degraded; retrying shortly"
-                f"{': ' + self.error if self.error else ''}"
+                f"MCP server '{self.cfg.name}' is degraded; retrying shortly{': ' + self.error if self.error else ''}"
             )
         fut: asyncio.Future = asyncio.get_running_loop().create_future()
         self._ready_waiters.append(fut)
@@ -934,7 +933,6 @@ class MCPManager:
                 # the executor's wait_for is the last resort, not a race.
                 timeout=conn.call_timeout + 15,
                 parallel_safe=True,
-                denied_session_types={"canary"},
                 source="mcp",
                 safety_level=self._resolve_safety(cfg, annotations),
                 # idempotent_hint=False opts out of cross-round dedup; the

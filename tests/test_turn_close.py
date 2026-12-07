@@ -89,12 +89,10 @@ def test_check_row_feeds_tool_counters_and_metrics():
 def test_thumbs_and_trust_no_longer_touch_post_mortems():
     import importlib.util
 
-    from api.routers.trust import _snapshot
-
     assert importlib.util.find_spec("core.feedback") is None
+    assert importlib.util.find_spec("api.routers.trust") is None
     assert not hasattr(db, "set_post_mortem_user_signal")
     assert not hasattr(db, "list_post_mortems_since")
-    assert set(_snapshot()) == {"canaries"}
 
 
 async def test_post_task_hooks_write_the_turn_close_row(monkeypatch):

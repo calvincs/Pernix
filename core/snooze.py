@@ -10,8 +10,8 @@ the authoritative order). They fall into a few clusters:
   feedback loop).
 - Skill learning — extracting skill requirements, mining skill co-occurrence.
 - Signal synthesis — folding operational signals into durable memory.
-- Retention sweeps — expiring post-mortems, RLM runs, canary
-  runs, and old cron runs/sessions.
+- Retention sweeps — expiring post-mortems, RLM runs, worker sessions,
+  dream hypotheses, and old cron runs/sessions.
 - Self-modification — refine (authoring improvements) and applying approved
   skill proposals.
 - Introspection add-ons — dream.
@@ -64,29 +64,19 @@ RUNG_TIMEOUTS = {
 }
 
 
-# Session types snooze looks straight through (plan §5, pass-3 F3): they
-# neither cancel a running cycle, nor block the idle gate, nor refresh the
-# activity cooldown. Without this, a canary sweep and snooze deadlock — the
-# sweep waits for idle while its own sessions keep snooze from being idle.
-SNOOZE_TRANSPARENT_TYPES = frozenset({"canary"})
-
-
 def snooze_transparent(session) -> bool:
     """True when a session should be invisible to the idle gate.
 
-    Canary sessions by type, plus any session currently driven by goal
-    auto-continuations (audit P5): a multi-hour autonomous goal used to
+    Any session currently driven by goal auto-continuations (audit P5): a multi-hour autonomous goal used to
     starve the entire self-improvement ladder — refine and dream — for
     its whole duration. The LLM semaphore's priority tiers
     keep snooze's background calls from contending with the goal's own.
     """
-    return getattr(session, "session_type", "") in SNOOZE_TRANSPARENT_TYPES or bool(
-        getattr(session, "goal_continuation_active", False)
-    )
+    return bool(getattr(session, "goal_continuation_active", False))
 
 
 def _mutation_blocked() -> bool:
-    """True while any non-canary session (including a goal-continuation
+    """True while any session (including a goal-continuation
     turn) is mid-flight. Read-only/LLM review activities run fine alongside
     an autonomous goal — the semaphore's background priority handles
     contention — but activities that MUTATE shared state the live turn
@@ -202,7 +192,7 @@ class SnoozeRunner:
         # (spawn_worker -> create_session) while this runs on the event loop,
         # and iterating the live dict raises "dictionary changed size during
         # iteration" — which would kill the snooze cycle outright.
-        # Transparent types (canary) are invisible to every check below.
+        # Goal-continuation sessions are invisible to every check below.
         sessions = [s for s in list(manager._sessions.values()) if not snooze_transparent(s)]
 
         for session in sessions:
@@ -634,13 +624,10 @@ class SnoozeRunner:
         if not self._is_cancelled() and settings.workspace_tmp_retention_days > 0:
             await self._rung("sweep_workspace_tmp", self._sweep_workspace_tmp(bus))
 
-        # Activity 12c: Canary retention cleanup (no LLM). Prunes canary_runs
-        # rows and the canary sessions behind them past canary_retention_days
-        # and drains the .retired/ quarantine past canary_purge_after_days.
-        # NEVER dispatches sweeps.
-        if not self._is_cancelled() and settings.canary_enabled:
-            _announce(bus, "cleanup_canary_runs", "Pruning old canary runs and sessions")
-            await self._rung("cleanup_canary_runs", self._cleanup_canary_runs())
+        # Activity 12c: worker session and dream hypothesis retention (no LLM).
+        if not self._is_cancelled():
+            _announce(bus, "prune_worker_and_dream_residue", "Pruning old worker sessions and dream hypotheses")
+            await self._rung("prune_worker_and_dream_residue", self._prune_worker_and_dream_residue())
 
         # Activity 12e: Session archive sweeps (no LLM). Archiving ordinary
         # chats idle past the horizon is the one retention sweep that loses
@@ -1495,15 +1482,11 @@ Output valid JSON only. No markdown fences. /no_think"""
         self._bump("post_mortems_pruned", await asyncio.to_thread(retention.prune_post_mortems))
         self._bump("notifications_pruned", await asyncio.to_thread(retention.prune_notifications))
 
-    async def _cleanup_canary_runs(self) -> None:
-        """Activity 12c — canary run/session retention plus the purge of the
-        retired-canary quarantine, and the two retention sweeps that had no
-        home: worker sessions and terminal dream hypotheses."""
+    async def _prune_worker_and_dream_residue(self) -> None:
+        """Activity 12c — worker session retention, the worker result
+        manifests, and terminal dream hypotheses."""
         from core import retention
-        from core.canary.maintain import purge_quarantine
 
-        await retention.prune_canary_runs()
-        self._bump("canaries_purged", len(await asyncio.to_thread(purge_quarantine)))
         self._bump("worker_sessions_pruned", await retention.prune_worker_sessions())
         # The result manifests those transcripts leave behind, on their own
         # much longer window — a worker's transcript is debugging residue, its

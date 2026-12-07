@@ -252,7 +252,7 @@ def _grounding_check(final_assistant: str, attempt_msgs: list[dict], user_reques
 
 def _effective_workspace(session_id: str) -> tuple[str, bool]:
     """(workspace_root, is_override) for a session. workspace_override is an
-    in-memory AgentSession field (job test-runs, canary sandboxes) — never a
+    in-memory AgentSession field (job test-runs) — never a
     DB column — so it must come from the live session object; a missing or
     ended session falls back to the shared workspace."""
     try:

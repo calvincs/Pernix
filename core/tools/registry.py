@@ -134,8 +134,7 @@ class ToolDef:
     parallel_safe: bool = False
     # Session types this tool refuses to run in (plan §5, generalizing the old
     # worker_allowed bool: worker_allowed=False ≙ {"worker"}). Empty = allowed
-    # everywhere. Memory-write tools add "canary" so synthetic runs can read
-    # memory but never mutate it.
+    # everywhere.
     denied_session_types: set[str] = field(default_factory=set)
     source: str = "builtin"  # builtin | extension | mcp
     safety_level: str = "safe"  # safe | caution | dangerous

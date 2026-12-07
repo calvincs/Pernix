@@ -412,7 +412,6 @@ def _fill_every_table(sid: str) -> str:
             timestamp_ms=int(time.time() * 1e3),
         )
         db.create_job(f"job{s[:8]}", s, f"{TOKEN} job", f"echo {TOKEN}", 999999, f"/nowhere/{TOKEN}.log", 60)
-        db.add_gate(s, f"{TOKEN} gate", f"echo {TOKEN}")
         db.create_goal(s, f"{TOKEN} goal")
         db.set_snooze_state(f"refined:{s}", "5")
         db.record_model_selection(s, None, f"{TOKEN}-model")
@@ -479,7 +478,6 @@ def test_every_table_with_a_session_column_is_covered_by_the_purge():
         "notifications",
         "session_state_log",
         "jobs",
-        "gates",
         "session_goals",
         "message_feedback",
         "session_messages",
@@ -496,7 +494,7 @@ def test_deleting_a_worker_alone_removes_all_of_its_rows():
     get_manager().delete_session(worker)
     assert db.get_session(worker) is None and db.get_session(sid) is not None
     with db.connect_sessions() as conn:
-        for table in ("token_usage", "jobs", "notifications", "gates"):
+        for table in ("token_usage", "jobs", "notifications"):
             assert conn.execute(f"SELECT COUNT(*) FROM {table} WHERE session_id = ?", (worker,)).fetchone()[0] == 0
             assert conn.execute(f"SELECT COUNT(*) FROM {table} WHERE session_id = ?", (sid,)).fetchone()[0] >= 1
 

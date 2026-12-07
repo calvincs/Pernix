@@ -493,37 +493,13 @@ _SUBMIT_TOOL_CHOICE = {"type": "function", "function": {"name": "submit_report"}
 # ---------------------------------------------------------------------------
 
 
-def memory_recall_denied(brief: SessionBrief) -> bool:
-    """True when this session's scout must not read memory at all.
-
-    Canary isolation (trust-loop hardening W5, plan §5): eval sessions run
-    WITH the treatment under measurement — skills, tools — and
-    WITHOUT memory recall. A canary that can look up "the answer to
-    gen-grep-count" measures the memory index, not the pipeline, and the
-    generated sentinels exist precisely so a memorised answer cannot pass.
-    Enforced at three points, like the tool allowlist: the preload gatherers
-    below, the scout tool schema, and this executor backstop.
-    """
-    return (getattr(brief, "session_type", "") or "") == "canary"
-
-
 def scout_tools_for(brief: SessionBrief) -> list:
-    """The scout tool schema for this session — search_memory removed when
-    memory recall is denied, so the model is never offered a door it would
-    only be refused at."""
-    if not memory_recall_denied(brief):
-        return _SCOUT_TOOLS
-    return [t for t in _SCOUT_TOOLS if t.get("function", {}).get("name") != "search_memory"]
+    """The scout tool schema for this session."""
+    return _SCOUT_TOOLS
 
 
 def _exec_scout_tool(name: str, args: dict, brief: SessionBrief) -> str:
     """Execute a scout tool and return the result as a string."""
-
-    if name == "search_memory" and memory_recall_denied(brief):
-        return (
-            "Memory search is not available in this session. Plan from the "
-            "task description, the workspace, and your own tools."
-        )
 
     if name == "search_memory":
         try:
@@ -1217,7 +1193,7 @@ async def run_scout(
     """
     brief = session_brief or build_session_brief(session_id)
     report = await _run_scout_core(session_id, message, brief, emit, is_retry)
-    if report is not None and not memory_recall_denied(brief):
+    if report is not None:
         try:
             from core.lessons import pitfalls_block
 
@@ -1526,16 +1502,9 @@ async def _run_scout_llm(
     except Exception:
         _space_slug = None
 
-    # Canary isolation (W5): the four memory-derived gatherers below are the
-    # scout's whole recall surface. A canary session gets none of them — the
-    # non-memory preload (tools, skills, models, workspace
-    # state) is the treatment being measured and stays.
-    _no_recall = memory_recall_denied(brief)
     search_text = _search_text(message)
 
     def _gather_memory_baseline() -> str | None:
-        if _no_recall:
-            return None
         _step("memory", "Searching memory")
         try:
             from core.memory.store import get_memory_store
@@ -1568,8 +1537,6 @@ async def _run_scout_llm(
             return None
 
     def _gather_deep_memory() -> str | None:
-        if _no_recall:
-            return None
         try:
             from core.scout.search import gather_deep_memory
 
@@ -1582,8 +1549,6 @@ async def _run_scout_llm(
         return None
 
     def _gather_cross_session() -> str | None:
-        if _no_recall:
-            return None
         _step("sessions", "Searching other sessions")
         try:
             from core.scout.search import gather_cross_session_data
@@ -1638,8 +1603,6 @@ async def _run_scout_llm(
         return None
 
     def _gather_lessons() -> str | None:
-        if _no_recall:
-            return None
         # Relevant past lessons (entry_type='lesson') — workarounds extracted
         # by the refine pass from prior failed sessions, via hybrid search.
         try:
@@ -2386,19 +2349,17 @@ def _build_fallback_report(
     every turn, fallback or not — this report carries only what scout would
     have curated.
     """
-    # Basic memory recall — skipped entirely for canary sessions (W5): the
-    # fallback path must not become the recall hole the LLM path just closed.
+    # Basic memory recall.
     memory_context = ""
-    if not memory_recall_denied(brief):
-        try:
-            from core.memory.store import get_memory_store
+    try:
+        from core.memory.store import get_memory_store
 
-            store = get_memory_store()
-            if store:
-                query = message[:_NO_LLM_QUERY_CHARS] if reason == "no_llm" else message
-                memory_context = store.recall(query, top=3) or ""
-        except Exception:
-            pass
+        store = get_memory_store()
+        if store:
+            query = message[:_NO_LLM_QUERY_CHARS] if reason == "no_llm" else message
+            memory_context = store.recall(query, top=3) or ""
+    except Exception:
+        pass
     if reason == "no_llm":
         memory_context = memory_context[:_NO_LLM_MEMORY_CHARS]
 

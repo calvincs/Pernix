@@ -235,7 +235,7 @@ def _expand_user_message_with_attachments(
             projected = int(st.st_size * 1.34)
             if spent + projected > budget:
                 logger.info(
-                    "attachment %s (%d bytes) exceeds inline budget (%d/%d used); " "leaving as text marker",
+                    "attachment %s (%d bytes) exceeds inline budget (%d/%d used); leaving as text marker",
                     fname,
                     st.st_size,
                     spent,
@@ -587,7 +587,7 @@ def _build_server_context() -> str:
             "Never share localhost, /app/... or file:// links: they do not work on the user's device.",
             "",
             "SELF-INSPECTION — questions about Pernix's own state (notifications, reflect",
-            "verdicts, cron runs, dream, canaries, other sessions):",
+            "verdicts, cron runs, dream, other sessions):",
             "- START at SYSTEM-MAP.md in the workspace: the machine-generated map of the DB",
             "  schema, data layout, API routes, and context blocks. Read it BEFORE guessing a",
             "  table name, path, or endpoint — it is regenerated every boot and cannot drift.",
@@ -756,7 +756,7 @@ def _build_space_block(session_id: str) -> str:
         scratch = Path(settings.workspace_dir).resolve() / "tmp"
         return (
             f"[SPACE]\n"
-            f"This session belongs to the space \"{space['label']}\" (slug: {space['slug']}).\n"
+            f'This session belongs to the space "{space["label"]}" (slug: {space["slug"]}).\n'
             f"- Your working folder is spaces/{space['slug']}/ inside the shared workspace: "
             f"bash runs there, and relative paths resolve there first. Keep this space's "
             f"files in it.\n"
@@ -989,7 +989,7 @@ def _build_watched_workers_block(session_id: str) -> str:
         lines = ["[WORKERS YOU ARE WATCHING]"]
         for wid in ids[:8]:
             w = db.get_session(wid) or {}
-            lines.append(f"- {wid} \"{w.get('title', '?')}\": {w.get('state_v2') or w.get('state') or '?'}")
+            lines.append(f'- {wid} "{w.get("title", "?")}": {w.get("state_v2") or w.get("state") or "?"}')
         lines.append(
             "These workers are STILL RUNNING and belong to this session. Do NOT spawn "
             "a replacement for the same job — await_workers resumes waiting, "
@@ -1006,10 +1006,8 @@ def _build_watched_workers_block(session_id: str) -> str:
 # turn.
 _ledger_cache: dict[tuple[str, int], str] = {}
 _LEDGER_CACHE_MAX = 128
-# Ledger renders only for these session types. Canary sessions are excluded
-# by isolation (platform state leaking into a synthetic measurement turn
-# would contaminate it); workers stay lean (I5); dream/rlm views take no
-# turns.
+# Ledger renders only for these session types. Workers stay lean (I5);
+# dream/rlm views take no turns.
 _LEDGER_SESSION_TYPES = ("normal", "cron")
 
 
@@ -1020,7 +1018,7 @@ def _build_turn_ledger(session_id: str, turn_user_msg_id: int | None) -> str:
     Every line answers "what happened while I wasn't looking": work that
     finished, the verdict on the previous turn (deferred reflect lands ~300s
     AFTER the turn — without this line the agent learns its grade one turn
-    late or never), self-modifications applied, canary regressions, platform
+    late or never), self-modifications applied, platform
     restarts. Delta-based: a quiet system renders nothing, and the block is
     the empty string when disabled — the tail is then byte-identical to the
     pre-ledger shape.
@@ -1105,13 +1103,7 @@ def _format_turn_ledger(snap: dict, anchor: str, sess: dict) -> str:
         )
 
     for q in snap.get("open_questions", []):
-        lines.append(
-            f"- Unanswered question you asked earlier: \"{' '.join(str(q.get('question', '')).split())[:100]}\""
-        )
-    fails = snap.get("canary_fails", [])
-    if fails:
-        names = sorted({str(f.get("task") or "?") for f in fails})
-        lines.append(f"- Canary regression(s) since your last turn: {', '.join(names)[:120]}")
+        lines.append(f'- Unanswered question you asked earlier: "{" ".join(str(q.get("question", "")).split())[:100]}"')
 
     boot = snap.get("boot") or {}
     if boot.get("at") and boot["at"] > anchor:
@@ -1923,7 +1915,7 @@ def compile_context(
                 # Normalize to OpenAI format
                 openai_tcs = []
                 tool_names = []
-                for tc in (raw_tcs if isinstance(raw_tcs, list) else []):
+                for tc in raw_tcs if isinstance(raw_tcs, list) else []:
                     name = tc.get("name", tc.get("function", {}).get("name", ""))
                     if name:
                         tool_names.append(name)
@@ -2313,7 +2305,9 @@ def _build_trim_notice(dropped_groups: list[dict]) -> str:
                 tools_label = (
                     f"{tool_names[0]} ×{len(tool_names)}"
                     if len(tool_names) > 1 and len(set(tool_names)) == 1
-                    else "+".join(tool_names) if len(tool_names) <= 4 else f"{len(tool_names)} tool calls"
+                    else "+".join(tool_names)
+                    if len(tool_names) <= 4
+                    else f"{len(tool_names)} tool calls"
                 )
             else:
                 tools_label = "tool call"

@@ -28,7 +28,6 @@ from types import SimpleNamespace
 
 import pytest
 
-from core import checks as gates
 from core.tools.registry import ToolRegistry
 from db import models as db
 
@@ -123,11 +122,6 @@ def _job_output(space, command: str, timeout: float = 20.0) -> str:
     return started + "\n" + _run(space, "job_tail", job_id=job_id)
 
 
-def _gate(space, command: str, name: str = "check") -> gates.CheckResult:
-    db.add_gate(space.sid, name, command, watch_paths=[], cwd="")
-    return gates.run_checks(space.sid)[0]
-
-
 def _which(text: str) -> str:
     """Which tree did this output come from? Fails loudly on a mixed answer."""
     hits = [m for m in MARKERS if m in text]
@@ -135,33 +129,11 @@ def _which(text: str) -> str:
     return hits[0]
 
 
-# ── the headline: a gate certified work the foreground had failed ────────────
-
-
-def test_the_gate_now_agrees_with_the_foreground_shell(space):
-    """Verbatim from the H07 reproduction. The space's suite fails and the
-    global suite of the same relative name passes; bash, the job and the gate
-    all ran the identical command and gave three different verdicts."""
-    suite = f"cd impl && {sys.executable} -m pytest -q -p no:cacheprovider"
-
-    foreground = _run(space, "bash", command=suite)
-    assert "1 failed" in foreground, foreground
-
-    job = _job_output(space, suite)
-    assert "1 failed" in job, job
-
-    gate = _gate(space, suite)
-    assert gate.passed is False, gate
-    assert gates.failing([gate]) == [gate], "a gate that ran the broken tree must block the turn"
-    assert gate.cwd == str(space.home), "the gate must report where it ran"
-
-
 def test_every_tool_resolves_one_relative_name_to_the_same_project(space):
     assert _which(_run(space, "file_read", path="impl/app.py")) == "SPACE"
     assert _which(_run(space, "bash", command="cat impl/app.py")) == "SPACE"
     assert _which(_run(space, "grep", pattern="MARKER", path="impl")) == "SPACE"
     assert _which(_job_output(space, "cat impl/app.py")) == "SPACE"
-    assert _which(_gate(space, "cat impl/app.py").output_tail) == "SPACE"
 
     listing = _run(space, "glob", pattern="*.py", path="impl")
     assert "app.py" in listing
@@ -209,7 +181,6 @@ def test_venv_and_path_stay_on_the_global_workspace(space):
     for where, output in (
         ("bash", _run(space, "bash", command=probe)),
         ("job", _job_output(space, probe)),
-        ("gate", _gate(space, probe, name="env-probe").output_tail),
     ):
         assert f"PATH1={venv_bin}" in output, f"{where}: {output}"
         assert f"HOME={space.home}" in output, f"{where}: {output}"
@@ -260,7 +231,6 @@ def test_a_global_session_resolves_everything_at_the_workspace_root(space, monke
     assert _which(_run(space, "bash", command="cat impl/app.py")) == "GLOBAL"
     assert _which(_run(space, "grep", pattern="MARKER", path="impl")) == "GLOBAL"
     assert _which(_job_output(space, "cat impl/app.py")) == "GLOBAL"
-    assert _which(_gate(space, "cat impl/app.py").output_tail) == "GLOBAL"
     assert f"[root: {space.ws}]" in _run(space, "glob", pattern="*.py", path="impl")
 
 
@@ -288,7 +258,6 @@ def test_a_workspace_override_remains_the_only_root(space, monkeypatch, tmp_path
     assert f"[root: {override.resolve()}]" in _run(space, "grep", pattern="MARKER", path="impl")
     assert f"[root: {override.resolve()}]" in _run(space, "glob", pattern="*.py", path="impl")
     assert f"[cwd: {override.resolve()}]" in _job_output(space, "pwd")
-    assert str(override.resolve()) in _gate(space, "pwd", name="pwd-gate").output_tail
     assert "Error" in _run(space, "grep", pattern="MARKER", path=str(space.home / "impl"))
 
 

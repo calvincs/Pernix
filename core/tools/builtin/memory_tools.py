@@ -629,7 +629,7 @@ def update_memory(file: str, epoch: int, content: str, _context: dict | None = N
     try:
         epoch = _coerce_epoch(epoch)
     except (TypeError, ValueError):
-        return "NOT UPDATED — epoch must be the entry's integer timestamp from the " f"recall output (got {epoch!r})"
+        return f"NOT UPDATED — epoch must be the entry's integer timestamp from the recall output (got {epoch!r})"
     try:
         result = store.update_entry(file, epoch, content)
     except Exception as e:
@@ -656,7 +656,7 @@ def forget(file: str, epoch: int, _context: dict | None = None) -> str:
     try:
         epoch = _coerce_epoch(epoch)
     except (TypeError, ValueError):
-        return "NOT DELETED — epoch must be the entry's integer timestamp from the " f"recall output (got {epoch!r})"
+        return f"NOT DELETED — epoch must be the entry's integer timestamp from the recall output (got {epoch!r})"
     try:
         result = store.delete_entry(file, epoch)
     except Exception as e:
@@ -675,9 +675,7 @@ def forget(file: str, epoch: int, _context: dict | None = None) -> str:
         logger.warning("Memory read-back failed for %s@%s: %s", file_name, deleted_epoch, e)
         return f"{head} VERIFY=UNVERIFIED — read-back failed ({e}); confirm with recall()"
     if entry is not None:
-        return (
-            f"NOT DELETED — VERIFY=STILL-PRESENT: entry epoch={deleted_epoch} is still in " f"{file_name} on read-back"
-        )
+        return f"NOT DELETED — VERIFY=STILL-PRESENT: entry epoch={deleted_epoch} is still in {file_name} on read-back"
     return f"{head} VERIFY=OK"
 
 
@@ -723,7 +721,6 @@ def register(reg) -> None:
         tags=["remember", "save", "store", "memory", "persist", "note", "record"],
         timeout=90,
         parallel_safe=True,
-        denied_session_types={"canary"},  # plan §5: canaries read memory, never write
     )
 
     reg.register(
@@ -749,7 +746,6 @@ def register(reg) -> None:
         tags=["ingest", "import", "restore", "bulk", "memory", "document", "backup"],
         timeout=120,
         parallel_safe=False,
-        denied_session_types={"canary"},
     )
 
     reg.register(
@@ -873,7 +869,6 @@ def register(reg) -> None:
         safety_level="caution",
         timeout=15,
         parallel_safe=False,
-        denied_session_types={"canary"},
     )
 
     reg.register(
@@ -903,5 +898,4 @@ def register(reg) -> None:
         safety_level="caution",
         timeout=15,
         parallel_safe=False,
-        denied_session_types={"canary"},
     )

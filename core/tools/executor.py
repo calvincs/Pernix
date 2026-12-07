@@ -449,7 +449,7 @@ def _is_unattended_session(sid: str) -> bool:
     protection — it is a dead end that turns a granted tool into an unusable
     one.
 
-      1. cron/canary sessions — nobody is watching.
+      1. cron sessions — nobody is watching.
       2. workers spawned from them — same, one level down.
       3. any session whose EXCLUSIVE tool_allowlist omits `ask_user` — the
          harness itself removed the ability to ask. Worker kinds
@@ -470,11 +470,11 @@ def _is_unattended_session(sid: str) -> bool:
     s = get_manager().get(sid)
     if s is None:
         return False
-    if s.session_type in ("cron", "canary"):
+    if s.session_type == "cron":
         return True
     if s.session_type == "worker" and s.parent_session_id:
         parent = get_manager().get(s.parent_session_id)
-        if parent and parent.session_type in ("cron", "canary"):
+        if parent and parent.session_type == "cron":
             return True
     allowlist = getattr(s, "tool_allowlist", None)
     if allowlist and "ask_user" not in allowlist:
@@ -515,7 +515,7 @@ async def _execute_single(
         return _refusal(name, f"Error: Tool '{name}' is disabled. Enable it in Explorer > Tools before use.")
 
     # Enforce denied_session_types (plan §5, generalizing worker_allowed):
-    # workers can't spawn sub-workers; canaries can't write memory; etc.
+    # workers can't spawn sub-workers; etc.
     sid = (context or {}).get("session_id", "")
     session_type = ""
     workspace_override: str | None = None
@@ -542,7 +542,7 @@ async def _execute_single(
             "without it.",
         )
 
-    # Session allow-list (E1 scheduled-job charters, canary sandbox):
+    # Session allow-list (E1 scheduled-job charters, job test runs):
     # backstop for the schema-side intersection in core/agent.py — catches a
     # model that fabricates a call to a tool its schema no longer offers.
     # Same two-point enforcement as retry_excluded.

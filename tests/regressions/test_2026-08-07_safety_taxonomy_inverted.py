@@ -17,7 +17,8 @@ were live at 3ef1e6c:
    copy of os.environ, including every provider API key.
 4. `add_gate` commands ran with shell=True, agent-chosen cwd, no
    _check_command_security, no setsid/rlimits — a cleaner bypass of shell
-   policy than any denylist trick, and persistent across turns.
+   policy than any denylist trick, and persistent across turns. (Gates
+   were removed entirely in 2026-12.)
 5. `repl`'s timeout was unclamped despite the schema advertising max 1800,
    leaking one executor thread plus an unkillable child per call.
 6. Truncation drill-in pointers were dead: truncate_output wrote to
@@ -99,70 +100,6 @@ def test_bash_child_env_excludes_secrets(monkeypatch, tmp_path):
     out, _meta = core_tools.bash("env")
     assert "sk-should-not-leak" not in out
     assert "PATH=" in out  # the sandbox env is still usable
-
-
-# ---------------------------------------------------------------------------
-# 4. Gate commands are subject to shell policy
-# ---------------------------------------------------------------------------
-
-
-def test_gate_cwd_is_workspace_relative_not_process_relative(tmp_path, monkeypatch):
-    """A relative cwd resolves against the workspace — the server's own
-    process cwd is the source tree, which is exactly what containment is
-    protecting."""
-    from core.checks import resolve_gate_cwd
-
-    ws = tmp_path / "workspace"
-    (ws / "proj").mkdir(parents=True)
-    assert resolve_gate_cwd("proj", ws) == (ws / "proj").resolve()
-    assert resolve_gate_cwd("", ws) == ws.resolve()
-    with pytest.raises(ValueError, match="inside the workspace"):
-        resolve_gate_cwd("../..", ws)
-    with pytest.raises(ValueError, match="inside the workspace"):
-        resolve_gate_cwd("/", ws)
-
-
-def test_legacy_gate_rows_are_refused_at_run_time_not_crashed(monkeypatch):
-    """Rows predating registration-time validation still exist in the DB.
-    _run_one refuses them (a gate that cannot run has verified nothing) while
-    every other gate in the sweep still runs."""
-    from core.checks import run_checks
-    from core.tools.paths import workspace
-    from db import models as db
-
-    workspace().mkdir(parents=True, exist_ok=True)
-    sid = db.create_session(title="legacy-gate")
-    # Written straight to the table, as a pre-fix add_gate would have.
-    db.add_gate(sid, "legacy", "sudo rm -rf /")
-    db.add_gate(sid, "escapee", "true", cwd="/")
-    db.add_gate(sid, "fine", "true")
-
-    from types import SimpleNamespace
-
-    results = {r.name: r for r in run_checks(sid, SimpleNamespace(workspace_override=None, workspace_home=None))}
-    assert not results["legacy"].passed and "security policy" in results["legacy"].error
-    assert not results["escapee"].passed and "workspace" in results["escapee"].error
-    assert results["fine"].passed  # unaffected by its neighbours
-
-
-def test_gate_children_get_their_own_process_group(monkeypatch):
-    """setsid, like bash: a timeout must be able to kill the whole tree."""
-    import os
-    from types import SimpleNamespace
-
-    from core.checks import run_checks
-    from core.tools.paths import workspace
-    from db import models as db
-
-    workspace().mkdir(parents=True, exist_ok=True)
-    sid = db.create_session(title="gate-pgid")
-    db.add_gate(sid, "pgid", 'python3 -c "import os;print(os.getpgid(0))"')
-
-    r = run_checks(sid, SimpleNamespace(workspace_override=None, workspace_home=None))[0]
-    assert r.passed, r.output_tail or r.error
-    # Without setsid the child would share the server's process group, and a
-    # killpg on timeout would either miss the tree or hit the server itself.
-    assert int(r.output_tail.strip()) != os.getpgrp()
 
 
 # ---------------------------------------------------------------------------

@@ -3,7 +3,7 @@
 The sidebar's legend has always hidden types in the browser, which cannot
 help with the problem it looks like it solves: the row was already on the
 page it was being hidden from. On the owner's box the 500 most recently
-updated sessions are 277 canary self-checks, 47 workers and 33 cron runs, so
+updated sessions are 277 synthetic self-checks, 47 workers and 33 cron runs, so
 106 of 310 chats made page one and the rest sat behind "Load older
 sessions" — with "Self-check" switched off in the legend the whole time.
 
@@ -60,11 +60,11 @@ def _sessions_client() -> AsyncClient:
 
 def test_the_filtered_listing_leaves_the_named_types_out():
     chats = [_mk(f"chat {i}") for i in range(3)]
-    _mk("canary 1", "canary")
-    _mk("canary 2", "canary")
+    _mk("snooze 1", "snooze")
+    _mk("snooze 2", "snooze")
     _mk("nightly", "cron")
 
-    kept = {r["id"] for r in db.list_sessions_enriched(limit=50, exclude_types=["canary", "cron"])}
+    kept = {r["id"] for r in db.list_sessions_enriched(limit=50, exclude_types=["snooze", "cron"])}
     assert kept == set(chats)
     assert len(db.list_sessions_enriched(limit=50)) == 6
 
@@ -80,13 +80,13 @@ def test_excluding_normal_also_excludes_rows_written_before_the_column_had_a_def
 
 def test_unknown_type_names_are_ignored_rather_than_rejected():
     chat = _mk("chat")
-    canary = _mk("canary", "canary")
+    snooze = _mk("snooze", "snooze")
 
     # A client that has learned a type this build never heard of must degrade
     # to showing it, not error on every list request.
-    kept = {r["id"] for r in db.list_sessions_enriched(limit=50, exclude_types=["hologram", "canary"])}
+    kept = {r["id"] for r in db.list_sessions_enriched(limit=50, exclude_types=["hologram", "snooze"])}
     assert kept == {chat}
-    assert {r["id"] for r in db.list_sessions_enriched(limit=50, exclude_types=["hologram"])} == {chat, canary}
+    assert {r["id"] for r in db.list_sessions_enriched(limit=50, exclude_types=["hologram"])} == {chat, snooze}
 
 
 def test_the_filter_runs_before_the_limit():
@@ -99,12 +99,12 @@ def test_the_filter_runs_before_the_limit():
     """
     chats = [_mk(f"chat {i}") for i in range(5)]
     for i in range(20):
-        _mk(f"canary {i}", "canary")
+        _mk(f"snooze {i}", "snooze")
 
     unfiltered = db.list_sessions_enriched(limit=5)
     assert not {r["id"] for r in unfiltered} & set(chats), "the newest five are all canaries"
 
-    filtered = db.list_sessions_enriched(limit=5, exclude_types=["canary"])
+    filtered = db.list_sessions_enriched(limit=5, exclude_types=["snooze"])
     assert {r["id"] for r in filtered} == set(chats)
 
 
@@ -130,28 +130,28 @@ def test_count_sessions_counts_the_narrowed_population():
     for i in range(4):
         _mk(f"chat {i}")
     for i in range(6):
-        _mk(f"canary {i}", "canary")
-    gone = _mk("archived canary", "canary")
+        _mk(f"snooze {i}", "snooze")
+    gone = _mk("archived snooze", "snooze")
     db.set_session_meta(gone, archived=True)
 
     assert db.count_sessions() == 10
-    assert db.count_sessions(exclude_types=["canary"]) == 4
-    assert db.count_sessions(archived=True, exclude_types=["canary"]) == 0
+    assert db.count_sessions(exclude_types=["snooze"]) == 4
+    assert db.count_sessions(archived=True, exclude_types=["snooze"]) == 0
     assert db.count_sessions(archived=True) == 1
-    assert db.count_sessions(archived=None, exclude_types=["canary"]) == 4
+    assert db.count_sessions(archived=None, exclude_types=["snooze"]) == 4
 
 
 def test_count_sessions_by_type_partitions_the_live_population():
     for i in range(3):
         _mk(f"chat {i}")
     _mk("w", "worker")
-    _mk("c", "canary")
-    _mk("c2", "canary")
+    _mk("c", "snooze")
+    _mk("c2", "snooze")
     _untype(_mk("untyped"))
-    db.set_session_meta(_mk("filed away", "canary"), archived=True)
+    db.set_session_meta(_mk("filed away", "snooze"), archived=True)
 
     counts = db.count_sessions_by_type()
-    assert counts == {"normal": 4, "worker": 1, "cron": 0, "rlm": 0, "snooze": 0, "canary": 2}
+    assert counts == {"normal": 4, "worker": 1, "cron": 0, "rlm": 0, "snooze": 2}
     assert sum(counts.values()) == db.count_sessions(), "the live list, partitioned"
 
 
@@ -171,25 +171,25 @@ def test_an_unknown_type_is_reported_under_its_own_name():
 async def test_exclude_types_is_a_comma_list_and_the_counts_follow_it():
     chats = [_mk(f"chat {i}") for i in range(3)]
     for i in range(7):
-        _mk(f"canary {i}", "canary")
+        _mk(f"snooze {i}", "snooze")
     _mk("nightly", "cron")
 
     async with _sessions_client() as c:
         all_of_it = (await c.get("/api/sessions?limit=100")).json()
-        filtered = (await c.get("/api/sessions?limit=100&exclude_types=canary,cron")).json()
+        filtered = (await c.get("/api/sessions?limit=100&exclude_types=snooze,cron")).json()
 
     assert all_of_it["total"] == 11
     assert {s["id"] for s in filtered["items"]} == set(chats)
     assert filtered["total"] == 3, "total counts the population being listed"
     assert filtered["has_more"] is False
-    assert filtered["excluded_types"] == ["canary", "cron"]
+    assert filtered["excluded_types"] == ["snooze", "cron"]
 
 
 async def test_unknown_and_blank_names_are_dropped_from_the_echo():
     _mk("chat")
     async with _sessions_client() as c:
-        r = (await c.get("/api/sessions?exclude_types=,canary,,hologram,")).json()
-    assert r["excluded_types"] == ["canary"]
+        r = (await c.get("/api/sessions?exclude_types=,snooze,,hologram,")).json()
+    assert r["excluded_types"] == ["snooze"]
     assert r["count"] == 1
 
 
@@ -197,15 +197,15 @@ async def test_has_more_and_the_pages_behind_it_honour_the_exclusion():
     """An excluded type is absent from every page, not only the first."""
     chats = [_mk(f"chat {i}") for i in range(12)]
     for i in range(40):
-        _mk(f"canary {i}", "canary")
+        _mk(f"snooze {i}", "snooze")
 
     seen: list[str] = []
     async with _sessions_client() as c:
         offset = 0
         while True:
-            page = (await c.get(f"/api/sessions?limit=5&offset={offset}&exclude_types=canary")).json()
+            page = (await c.get(f"/api/sessions?limit=5&offset={offset}&exclude_types=snooze")).json()
             assert page["total"] == 12
-            assert all(s["session_type"] != "canary" for s in page["items"])
+            assert all(s["session_type"] != "snooze" for s in page["items"])
             seen += [s["id"] for s in page["items"]]
             if not page["has_more"]:
                 break
@@ -219,12 +219,12 @@ async def test_has_more_and_the_pages_behind_it_honour_the_exclusion():
 async def test_the_archived_listing_honours_it_too():
     live = _mk("live chat")
     filed_chat = _mk("filed chat")
-    filed_canary = _mk("filed canary", "canary")
-    for sid in (filed_chat, filed_canary):
+    filed_snooze = _mk("filed snooze", "snooze")
+    for sid in (filed_chat, filed_snooze):
         db.set_session_meta(sid, archived=True)
 
     async with _sessions_client() as c:
-        page = (await c.get("/api/sessions?archived=1&exclude_types=canary")).json()
+        page = (await c.get("/api/sessions?archived=1&exclude_types=snooze")).json()
 
     assert [s["id"] for s in page["items"]] == [filed_chat]
     assert page["total"] == 1
@@ -238,19 +238,19 @@ async def test_type_counts_covers_the_whole_unfiltered_live_population():
     for i in range(2):
         _mk(f"chat {i}")
     for i in range(5):
-        _mk(f"canary {i}", "canary")
-    db.set_session_meta(_mk("filed", "canary"), archived=True)
+        _mk(f"snooze {i}", "snooze")
+    db.set_session_meta(_mk("filed", "snooze"), archived=True)
 
     async with _sessions_client() as c:
-        filtered = (await c.get("/api/sessions?exclude_types=canary")).json()
+        filtered = (await c.get("/api/sessions?exclude_types=snooze")).json()
 
     # The legend has to keep naming what it is hiding — otherwise switching a
     # type off erases the control that switches it back on.
-    assert filtered["type_counts"]["canary"] == 5
+    assert filtered["type_counts"]["snooze"] == 5
     assert filtered["type_counts"]["normal"] == 2
     assert filtered["type_counts"]["worker"] == 0
     assert filtered["total"] == 2
-    assert not any(s["session_type"] == "canary" for s in filtered["items"])
+    assert not any(s["session_type"] == "snooze" for s in filtered["items"])
 
 
 async def test_an_excluded_child_type_leaves_its_parent_standing():

@@ -339,14 +339,3 @@ def test_a_broken_section_does_not_lose_the_others(monkeypatch):
     monkeypatch.setattr(lookup_tools, "_tool_section", lambda *a: "")
 
     assert "- s: a skill" in lookup_tools.lookup("anything")
-
-
-def test_a_canary_cannot_look_up_memory(monkeypatch):
-    sid = db.create_session(session_type="canary")
-
-    def _no_recall(*a, **k):
-        raise AssertionError("canary reached memory")
-
-    monkeypatch.setattr("core.memory.internal_recall.internal_recall", _no_recall)
-
-    assert lookup_tools._memory_section("answer", sid) == ""

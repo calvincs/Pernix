@@ -234,6 +234,5 @@ def test_goal_complete_runs_no_shell_checks():
     sid = db.create_session(title="no gates")
     ctx = {"session_id": sid}
     goal_tools.goal_create("ship the release notes for this week", _context=ctx)
-    db.add_gate(sid, "leftover", "exit 1", scope="goal")  # a stale row is ignored
     assert "completed" in goal_tools.goal_complete(_context=ctx)
     assert not hasattr(goal_tools, "_gate_roots")

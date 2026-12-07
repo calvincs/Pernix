@@ -289,7 +289,6 @@ _SETTING_BOUNDS = {
     "large_result_bind_threshold": (1000, 10_000_000),
     "dream_hypotheses_per_cycle": (1, 20),
     "dream_journal_retention_days": (2, 365),
-    "canary_retention_days": (1, 365),
     # Mirrors scripts/backup.py's KEEP_MIN/KEEP_MAX so the API rejects what the
     # backup run would have clamped anyway. 0 disables scheduled backups.
     "backup_keep_count": (0, 90),
@@ -643,16 +642,6 @@ async def update_settings(body: dict):
     ):
         settings.mcp_default_safety = "caution"
         settings.save()
-
-    # A different llm_model is a different agent: re-baseline the whole
-    # canary suite. Same hook as POST /api/models/switch.
-    if "llm_model" in updated:
-        try:
-            from core.extensions.scheduling import enqueue_full_sweep
-
-            enqueue_full_sweep("model-swap", delay_s=60)
-        except Exception:
-            pass  # Non-critical — the next deploy or a manual run still measures
 
     restart_required = bool(_RESTART_FIELDS & set(updated))
 

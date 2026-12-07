@@ -1,6 +1,6 @@
 """Pernix — Retention sweeps: age out the transient records the system emits.
 
-Cron runs, post-mortems, canary runs and RLM run
+Cron runs, post-mortems, worker sessions and RLM run
 directories all accumulate as a side effect of normal operation. Nothing here
 decides *when* to sweep — snooze's activity ladder (Activities 7, 11, 12, 12a,
 12c) and maintenance's 24h fallback own the cadence and the watermarks. These
@@ -75,7 +75,7 @@ def _digest_pruned(label: str, lines: list[str]) -> None:
 def _session_digest_line(row: dict) -> str:
     title = " ".join(str(row.get("title") or "untitled").split())[:70]
     last = str(row.get("updated_at") or "")[:10]
-    return f"{row.get('id', '?')} \"{title}\" (last active {last})"
+    return f'{row.get("id", "?")} "{title}" (last active {last})'
 
 
 # ---------------------------------------------------------------------------
@@ -159,38 +159,6 @@ def prune_notifications(retention_days: int | None = None) -> int:
     return deleted
 
 
-# ---------------------------------------------------------------------------
-# Canary runs
-# ---------------------------------------------------------------------------
-
-
-async def prune_canary_runs(retention_days: int | None = None) -> tuple[int, int]:
-    """Prune canary_runs rows and stale canary sessions past retention.
-
-    Session prune mirrors the dream-journal pattern (core/dream/journal.py):
-    list, filter by type + age, delete. Scoring rows outlive their session only
-    inside the retention window — the Canary tab reads canary_runs, never
-    the sessions.
-
-    Returns (rows_deleted, sessions_deleted).
-    """
-    days = max(int((retention_days if retention_days is not None else settings.canary_retention_days) or 0), 1)
-    try:
-        deleted = await asyncio.to_thread(db.prune_canary_runs, days)
-        pruned_sessions = await prune_sessions_of_type("canary", days)
-    except Exception as e:
-        logger.warning("Snooze canary cleanup failed: %s", e)
-        return 0, 0
-    if deleted or pruned_sessions:
-        logger.info(
-            "Snooze canary cleanup: %d run row(s), %d session(s) older than %dd",
-            deleted,
-            pruned_sessions,
-            days,
-        )
-    return deleted, pruned_sessions
-
-
 async def prune_sessions_of_type(
     session_type: str,
     retention_days: int,
@@ -206,7 +174,7 @@ async def prune_sessions_of_type(
     one journal already past its retention with no way to be pruned).
 
     With digest_label set, a one-line-per-session summary lands in memory
-    before deletion (distill-before-delete). Canary/journal callers pass
+    before deletion (distill-before-delete). Journal callers pass
     none — synthetic residue earns no memory entry.
     """
     days = max(int(retention_days or 0), 1)
@@ -547,7 +515,7 @@ async def prune_rlm_runs(retention_days: int | None = None) -> int:
             task = " ".join(str(run.get("task") or "").split())[:80]
             preview = " ".join(str(run.get("answer_preview") or "").split())[:100]
             lines.append(
-                f"{run['run_id']} ({run.get('status', '?')}) task \"{task}\"" + (f' → "{preview}"' if preview else "")
+                f'{run["run_id"]} ({run.get("status", "?")}) task "{task}"' + (f' → "{preview}"' if preview else "")
             )
         _digest_pruned("RLM run", lines)
     except Exception as e:

@@ -115,7 +115,7 @@ def _exit_text(code: int | None) -> str:
 #
 # Only the denylist half of the policy applies, in strict mode too: strict's
 # allowlist is a first-word check and would refuse ordinary input to a REPL or
-# an editor (`print(1)`, `:wq`). Same reasoning as `core.checks.check_gate_command`.
+# an editor (`print(1)`, `:wq`).
 # A mode in which bash itself applies no policy (`check_shell_command` returns
 # None for anything other than permissive/strict) scans nothing here either.
 #

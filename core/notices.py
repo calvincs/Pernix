@@ -21,17 +21,18 @@ Rules the callers rely on:
   not mask the error path that raised it, and a notice must never be able to
   trigger another notice (only `interrupt` reaches the event bus, and nothing
   subscribes to the bus except push/webhook delivery).
-- A category's tier can differ by SESSION TYPE (a canary session's reflect
-  verdict is a log line; a normal session's is an interrupt) and can be
+- A category's tier can differ by SESSION TYPE (a worker's timeout is not
+  recorded; a normal session's is an interrupt) and can be
   overridden per area or per category in `settings.notify_tier_overrides`.
 - `settings.notify_tiers_enabled = False` is the kill switch: every category
   behaves like before v42 — a bell row with its legacy urgency, emitted on the
   same channels its old call site used.
 
 `link` is a small dict the client turns into an "open" button:
-  {"kind": "session", "id": <session_id>}   or   {"kind": "tab", "tab": "canary"|"skills"|"dream"|"jobs"|"mcp"|"settings"|"spaces"}
+  {"kind": "session", "id": <session_id>}   or   {"kind": "tab", "tab": "skills"|"dream"|"jobs"|"mcp"|"settings"|"spaces"}
 ("learning" — the retired adaptive layer's tab — still appears on rows written
-before 3.2; the client opens the Self-tuning group for it.)
+before 3.2; the client opens the Self-tuning group for it. "canary" appears
+on rows written before the canary suite was removed.)
 """
 
 from __future__ import annotations
@@ -62,15 +63,14 @@ class Category:
     legacy_emit: str = "none"
 
 
-# Canary runs are synthetic (the Canary tab records each outcome) and a worker
-# reports to its orchestrator, so their timeout/stream-error alerts are
+# A worker reports to its orchestrator, so its timeout/stream-error alerts are
 # not recorded at all; a background (snooze) session's go to the activity log.
-_NOT_FOR_SYNTHETIC = {"canary": "drop", "worker": "drop", "snooze": "log"}
+_NOT_FOR_SYNTHETIC = {"worker": "drop", "snooze": "log"}
 
 CATEGORIES: dict[str, Category] = {
     # --- the agent talking to the user -------------------------------------
-    "agent.notify_user": Category("bell", {"canary": "drop"}, legacy_emit="push"),
-    "agent.notify_user_urgent": Category("interrupt", {"canary": "drop"}, legacy_urgency="high", legacy_emit="push"),
+    "agent.notify_user": Category("bell", legacy_emit="push"),
+    "agent.notify_user_urgent": Category("interrupt", legacy_urgency="high", legacy_emit="push"),
     "external.message": Category("bell", legacy_emit="push"),
     "external.message_urgent": Category("interrupt", legacy_urgency="high", legacy_emit="push"),
     # --- sessions: the turn stopped, or ended badly ------------------------
@@ -84,12 +84,6 @@ CATEGORIES: dict[str, Category] = {
     "jobs.uncertain_after_restart": Category("bell", legacy_urgency="high"),
     "jobs.test_passed": Category("log", legacy_emit="sse"),
     "jobs.test_failed": Category("bell", legacy_urgency="high", legacy_emit="sse"),
-    # --- canary suite (synthetic tests; the Canary tab is the surface) -----
-    # One notice per full sweep (deploy, model swap, Run all): a gate failure
-    # is a quiet bell item that coalesces until a clean sweep resolves it;
-    # anything else is a log line.
-    "canary.sweep_failed": Category("bell", coalesce=True),
-    "canary.sweep_result": Category("log"),
     # --- skills --------------------------------------------------------------
     "skills.rolled_back": Category("log"),
     "skills.proposals_auto_applied": Category("log"),

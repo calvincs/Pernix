@@ -33,10 +33,8 @@ _MAPPED_TABLES = (
     "notifications",
     "questions",
     "jobs",
-    "gates",
     "session_goals",
     "token_usage",
-    "canary_runs",
     "rlm_runs",
     "dream_hypotheses",
     "scout_signals",
@@ -49,13 +47,12 @@ data/sessions.db          all tables below (SQLite; WAL)
 data/memories/*.md        long-term memory (markdown = source of truth; _index.db is rebuildable)
 data/workspace/           your working directory (you view it at {base}/workspace/...; share with the user as a relative link like [x](dir/x.html), never localhost)
 data/workspace/.jobs/     background-job logs + exit sidecars
-data/workspace/tmp/       scratch ($TMPDIR for bash/jobs/gates; use it, not /tmp); old entries swept by age
+data/workspace/tmp/       scratch ($TMPDIR for bash/jobs; use it, not /tmp); old entries swept by age
 data/workspace/rlm/       RLM run residue (trace.jsonl, payloads.jsonl, draft.txt)
 data/workspace/spaces/    per-space home folders (space sessions work here; runs' rlm/ nests inside)
 data/skills/              skills (SKILL.md + scripts/ + references/)
 data/agent/               SOUL.md / RULES.md / SESSIONS.md (user-owned — never machine-written)
 data/agent/spaces/<slug>/ per-space directive overrides (same three files; present file wins)
-data/canaries/            canary suite (CANARY.md per task)
 data/kernels/<sid>/       session-kernel snapshots + large-tool-result payloads
 data/settings.json        runtime settings
 data/cron_jobs.json       scheduled jobs"""
@@ -117,7 +114,7 @@ CONTEXT_BLOCKS = (
         "turn ledger (composed)",
         "reference — verify before acting",
         "per turn",
-        "finished work, last verdict, open questions, canary regressions, platform restarts",
+        "finished work, last verdict, open questions, platform restarts",
     ),
     (
         "PRIOR ATTEMPT DIGEST",

@@ -380,10 +380,6 @@ async def _maybe_distill(session_id: str, session: dict) -> None:
     """Trigger memory distillation if session qualifies."""
     if not settings.memory_recall:
         return
-    # Canary isolation (plan §5): memory writes are disabled for synthetic
-    # runs — reads stay (recall quality is part of what canaries measure).
-    if session.get("session_type") == "canary":
-        return
     # Incognito: nothing from the session becomes memory.
     from core import incognito
 

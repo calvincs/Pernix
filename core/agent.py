@@ -98,7 +98,7 @@ def _prior_turn_tool_names(session_id: str, lookback: int = 40) -> set[str]:
             tcs = json.loads(tc_raw) if isinstance(tc_raw, str) else tc_raw
         except (json.JSONDecodeError, TypeError):
             continue
-        for tc in (tcs if isinstance(tcs, list) else []):
+        for tc in tcs if isinstance(tcs, list) else []:
             if not isinstance(tc, dict) or is_rejected_call(tc):
                 continue
             name = tc.get("name") or tc.get("function", {}).get("name", "")
@@ -265,7 +265,7 @@ class StuckDetector:
         # workspace mutation. A verbatim rerun after a file edit or repl
         # execution is legitimate iteration and must not count.
         if tool_calls:
-            sig = tuple(sorted(f"{tc.get('name','')}:{_hash_args(tc.get('arguments',''))}" for tc in tool_calls))
+            sig = tuple(sorted(f"{tc.get('name', '')}:{_hash_args(tc.get('arguments', ''))}" for tc in tool_calls))
             if not all_forgiven and any(s == sig and e == self.mutation_epoch for s, e in self.tool_call_history):
                 score += 0.4
                 self.behavioral_flags.add("tool_cycle")
@@ -3031,8 +3031,7 @@ async def _grant_round_renewal(
     tail = (
         f"{left} further renewal(s) can follow it."
         if left
-        else "This is the LAST renewal — when these rounds run out the next "
-        "round is text-only synthesis with no tools."
+        else "This is the LAST renewal — when these rounds run out the next round is text-only synthesis with no tools."
     )
     # The budget-cut notice names goal_create too, but only after the turn
     # has ended, when no tool call can follow it. A renewal is the one point
@@ -3418,7 +3417,7 @@ def record_tool_outcome(turn, result) -> None:
         a_entry["failures"] += 1
 
 
-# Neutral on who cancelled: the session flag is also set by canary and job
+# Neutral on who cancelled: the session flag is also set by job
 # timeouts, the parent-to-worker cascade and cancel_worker, not only the user.
 CANCEL_STUB = "[cancelled before it finished. The call was stopped. Do not run it again unless asked.]"
 
@@ -4032,7 +4031,7 @@ async def _end_turn_on_stream_error(
     # reflect, so nothing downstream ever says what happened (field case
     # ae952f40e3d1: 61 rounds of work ended mid-flight with no final message,
     # no verdict, no notification — the session just went quiet). Leave a
-    # durable trace a human will actually see. Canary and worker sessions are
+    # durable trace a human will actually see. Worker sessions are
     # not the user's conversations: the sessions.stream_error category drops
     # them, so they leave no bell item.
     try:

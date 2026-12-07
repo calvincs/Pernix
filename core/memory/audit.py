@@ -151,9 +151,8 @@ def parse_facts(raw: str) -> list[dict]:
 def _pick_session() -> dict | None:
     """One distilled, idle, not-yet-audited session — oldest first.
 
-    Distilled = snooze_reviewed_at stamped (Activity 1 ran). Worker and
-    canary sessions are excluded: workers are already summarized into their
-    parent, and canary transcripts are synthetic by design (plan §5).
+    Distilled = snooze_reviewed_at stamped (Activity 1 ran). Worker
+    sessions are excluded: they are already summarized into their parent.
     """
     cutoff = (datetime.now(timezone.utc) - timedelta(minutes=settings.snooze_cooldown_minutes * 2)).isoformat()
     with db.connect_sessions() as conn:
@@ -163,7 +162,7 @@ def _pick_session() -> dict | None:
                  AND {db.SQL_SESSION_IS_IDLE}
                  AND s.updated_at < ?
                  AND s.incognito_root IS NULL
-                 AND s.session_type NOT IN ('worker', 'canary')
+                 AND s.session_type != 'worker'
                  AND (
                      SELECT COUNT(*) FROM messages m
                      WHERE m.session_id = s.id

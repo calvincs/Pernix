@@ -105,7 +105,7 @@ def list_sessions(limit: int = 50, offset: int = 0) -> list[dict]:
 # somebody had renamed and never saw a cron session titled anything else
 # (see list_cron_sessions_before), and a filter that hides the wrong rows is
 # worse than one that hides none.
-SESSION_TYPE_NAMES = ("normal", "worker", "cron", "rlm", "snooze", "canary")
+SESSION_TYPE_NAMES = ("normal", "worker", "cron", "rlm", "snooze")
 
 
 def _exclude_types_sql(exclude_types: Iterable[str] | None, prefix: str = "") -> tuple[str, list[str]]:
@@ -257,7 +257,7 @@ def list_sessions_enriched(
     group, not back in the space it was pulled out of.
 
     ``exclude_types`` drops whole session types in SQL, BEFORE the LIMIT.
-    That is the whole point of it: a box whose 500 newest rows are 277 canary
+    That is the whole point of it: a box whose 500 newest rows were 277 synthetic
     self-checks was spending more than half of every page on sessions the
     user had already told the legend to hide, and the chats they were looking
     for sat behind a "load older" button. Filtering after the page has been
@@ -387,7 +387,7 @@ def list_purge_candidates(cutoff_iso: str) -> dict:
     partition the excluded rows and can be shown to a user as a sentence
     rather than three overlapping numbers.
 
-    The three rules exist for three different reasons. Canary, worker, cron,
+    The three rules exist for three different reasons. Worker, cron,
     rlm and snooze sessions each have their own horizon in core/retention.py,
     tuned to what that machinery needs to keep; a blanket age sweep deleted
     them out from under it. Pinning is the user saying "keep this" and had no
@@ -431,7 +431,7 @@ def list_purge_candidates(cutoff_iso: str) -> dict:
 def list_idle_sessions_to_archive(cutoff_iso: str, space_id: str | None = None) -> list[dict]:
     """Ordinary chats idle since before the cutoff and not already archived.
 
-    'normal' only: canary, worker, cron, rlm and snooze sessions are
+    'normal' only: worker, cron, rlm and snooze sessions are
     machinery with their own horizon in core/retention.py, and archiving
     them would only hide residue that is due to be deleted anyway. Pinned is
     the user saying keep this in front of me, so it is exempt here for the
@@ -1194,7 +1194,7 @@ def delete_session(session_id: str) -> None:
         )
         conn.execute("DELETE FROM session_messages WHERE sender_id = ? OR recipient_id = ?", (session_id, session_id))
         # session_state_log has no FK to sessions, so its rows outlived every
-        # deleted session. Cron/worker/canary sessions are deleted after a
+        # deleted session. Cron/worker sessions are deleted after a
         # week and each leaves 10-50 transitions behind forever, which made
         # this the largest table by row count and slowed the prune sweep
         # (whose own DISTINCT scan grows with it).
@@ -2527,7 +2527,6 @@ def search_messages_fts(
             LEFT JOIN sessions s ON f.session_id = s.id
             WHERE messages_fts MATCH ?
               AND f.role IN ('user', 'assistant', 'tool')
-              AND (s.session_type IS NULL OR s.session_type NOT IN ('canary'))
               AND (s.incognito_root IS NULL OR s.incognito_root = ?)
         """
         # An incognito session's messages are found only by a search made
@@ -2648,7 +2647,6 @@ def ledger_snapshot(session_id: str, anchor_iso: str) -> dict:
         "inflight": {},
         "last_verdict": None,
         "open_questions": [],
-        "canary_fails": [],
         "boot": {},
     }
     with connect_sessions() as conn:
@@ -2721,18 +2719,6 @@ def ledger_snapshot(session_id: str, anchor_iso: str) -> dict:
                        WHERE session_id = ? AND answered_at IS NULL
                        ORDER BY created_at DESC LIMIT 2""",
                     (session_id,),
-                ).fetchall()
-            ]
-        except Exception:
-            pass
-        try:
-            out["canary_fails"] = [
-                dict(r)
-                for r in conn.execute(
-                    """SELECT task, created_at FROM canary_runs
-                       WHERE created_at > ? AND outcome = 'gate_fail'
-                       ORDER BY created_at DESC LIMIT 3""",
-                    (anchor_iso,),
                 ).fetchall()
             ]
         except Exception:
@@ -3698,139 +3684,6 @@ def reconcile_orphan_goals() -> int:
         return cur.rowcount or 0
 
 
-# ---------------------------------------------------------------------------
-# Gates (adaptation plan 3a)
-# ---------------------------------------------------------------------------
-
-
-def add_gate(
-    session_id: str,
-    name: str,
-    command: str,
-    watch_paths: list[str] | None = None,
-    cwd: str | None = None,
-    scope: str = "session",
-) -> int:
-    """Create or replace a gate (upsert on (session_id, name))."""
-    import json as _json
-
-    with connect_sessions() as conn:
-        cur = conn.execute(
-            "INSERT INTO gates (session_id, scope, name, command, watch_paths, cwd, enabled, created_at) "
-            "VALUES (?, ?, ?, ?, ?, ?, 1, ?) "
-            "ON CONFLICT(session_id, name) DO UPDATE SET "
-            "command = excluded.command, watch_paths = excluded.watch_paths, "
-            "cwd = excluded.cwd, scope = excluded.scope, enabled = 1",
-            (session_id, scope, name, command, _json.dumps(watch_paths or []), cwd, _now()),
-        )
-        return cur.lastrowid
-
-
-def get_gates(session_id: str, enabled_only: bool = True) -> list[dict]:
-    import json as _json
-
-    with connect_sessions() as conn:
-        q = "SELECT * FROM gates WHERE session_id = ?"
-        if enabled_only:
-            q += " AND enabled = 1"
-        rows = conn.execute(q + " ORDER BY id", (session_id,)).fetchall()
-        out = []
-        for r in rows:
-            d = dict(r)
-            try:
-                d["watch_paths"] = _json.loads(d.get("watch_paths") or "[]")
-            except (ValueError, TypeError):
-                d["watch_paths"] = []
-            out.append(d)
-        return out
-
-
-def remove_gate(session_id: str, name: str) -> bool:
-    with connect_sessions() as conn:
-        cur = conn.execute("DELETE FROM gates WHERE session_id = ? AND name = ?", (session_id, name))
-        return cur.rowcount > 0
-
-
-# ---------------------------------------------------------------------------
-# Canary runs (adaptation plan 3.5): active-measurement scoring rows
-# ---------------------------------------------------------------------------
-
-
-def add_canary_run(
-    task: str,
-    trigger: str,
-    session_id: str | None,
-    gate_results_json: str,
-    passed: bool,
-    retries: int = 0,
-    tokens: int = 0,
-    duration_s: float = 0.0,
-    batch_id: str | None = None,
-    outcome: str = "",
-    error: str = "",
-) -> int:
-    """Record a completed canary run. batch_id tagged post-batch sweeps of the
-    adaptive layer (retired in 3.2); nothing passes one now.
-    outcome separates timeout/error/noop from honest gate failures; rows
-    written before v30 keep it NULL."""
-    with connect_sessions() as conn:
-        cur = conn.execute(
-            """INSERT INTO canary_runs
-               (task, trigger, batch_id, session_id, gate_results_json,
-                passed, retries, tokens, duration_s, outcome, error, created_at)
-               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
-            (
-                task,
-                trigger,
-                batch_id,
-                session_id,
-                gate_results_json,
-                1 if passed else 0,
-                int(retries),
-                int(tokens),
-                float(duration_s),
-                outcome or None,
-                error or None,
-                _now(),
-            ),
-        )
-        return cur.lastrowid
-
-
-def list_canary_runs(
-    task: str | None = None,
-    batch_id: str | None = None,
-    limit: int = 100,
-) -> list[dict]:
-    """Canary runs, newest first, optionally filtered by task or batch."""
-    clauses = []
-    params: list = []
-    if task:
-        clauses.append("task = ?")
-        params.append(task)
-    if batch_id:
-        clauses.append("batch_id = ?")
-        params.append(batch_id)
-    where = ("WHERE " + " AND ".join(clauses)) if clauses else ""
-    params.append(int(limit))
-    with connect_sessions() as conn:
-        rows = conn.execute(
-            f"SELECT * FROM canary_runs {where} ORDER BY created_at DESC, id DESC LIMIT ?",
-            params,
-        ).fetchall()
-        return [dict(r) for r in rows]
-
-
-def prune_canary_runs(retention_days: int) -> int:
-    """Delete canary runs older than the retention window. Returns count."""
-    from datetime import timedelta
-
-    cutoff = (datetime.now(timezone.utc) - timedelta(days=max(1, retention_days))).isoformat()
-    with connect_sessions() as conn:
-        cur = conn.execute("DELETE FROM canary_runs WHERE created_at < ?", (cutoff,))
-        return cur.rowcount
-
-
 def list_cron_runs(job_name: str | None = None, limit: int = 50) -> list[dict]:
     with connect_sessions() as conn:
         if job_name:
@@ -4236,7 +4089,7 @@ def get_unreviewed_sessions(min_age_minutes: int = 10, limit: int = 5) -> list[d
                  AND s.updated_at < ?
                  AND s.archived_at IS NULL
                  AND s.incognito_root IS NULL
-                 AND s.session_type NOT IN ('worker', 'canary')
+                 AND s.session_type != 'worker'
                  AND (
                      SELECT COUNT(*) FROM messages m
                      WHERE m.session_id = s.id
@@ -4341,7 +4194,7 @@ def get_unrefined_sessions(min_idle_minutes: int = 10, limit: int = 1) -> list[d
                  AND s.updated_at < ?
                  AND s.archived_at IS NULL
                  AND s.incognito_root IS NULL
-                 AND s.session_type NOT IN ('worker', 'canary')
+                 AND s.session_type != 'worker'
                  AND NOT EXISTS (
                      SELECT 1 FROM snooze_state ss
                      WHERE ss.key = 'refined:' || s.id
@@ -4545,43 +4398,6 @@ def update_post_mortem_payload(pm_id: str, payload: dict) -> None:
             "UPDATE post_mortems SET payload_json = ? WHERE id = ?",
             (json.dumps(payload, ensure_ascii=False), pm_id),
         )
-
-
-# ---------------------------------------------------------------------------
-# Trust surface counters (/api/trust)
-#
-# Every one of these answers with zeros rather than raising: the endpoint is a
-# dashboard, and a table another workstream has not created yet must read as
-# "nothing recorded", never as a 500.
-# ---------------------------------------------------------------------------
-
-
-def canary_outcome_counts(since_iso: str) -> dict:
-    """Canary runs in the window: how many ran, failed, and were contaminated.
-
-    `contaminated` is written by the post-run contamination scan; until that
-    ships the count is honestly zero rather than absent.
-    """
-    zero = {"runs": 0, "fails": 0, "contaminated": 0}
-    try:
-        with connect_sessions() as conn:
-            row = conn.execute(
-                """SELECT COUNT(*) AS runs,
-                          SUM(CASE WHEN COALESCE(passed, 0) = 0 THEN 1 ELSE 0 END) AS fails,
-                          SUM(CASE WHEN outcome = 'contaminated' THEN 1 ELSE 0 END) AS contaminated
-                   FROM canary_runs WHERE created_at >= ?""",
-                (since_iso,),
-            ).fetchone()
-    except sqlite3.Error as e:
-        logger.debug("canary outcome counts unavailable: %s", e)
-        return zero
-    if not row:
-        return zero
-    return {
-        "runs": int(row["runs"] or 0),
-        "fails": int(row["fails"] or 0),
-        "contaminated": int(row["contaminated"] or 0),
-    }
 
 
 def list_unsynthesized_post_mortems(limit: int = 500) -> list[dict]:

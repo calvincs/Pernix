@@ -292,7 +292,7 @@ class Settings:
     # Turn-boundary ledger (agent-ergonomics plan, Tier 1): a delta block in
     # the volatile tail telling the agent what changed since its previous
     # turn — finished workers/jobs/RLM runs, its last reflect verdict,
-    # open questions, canary regressions, platform restarts. Composition
+    # open questions, platform restarts. Composition
     # over existing tables; renders nothing when nothing changed. Off = the
     # tail is byte-identical to the pre-ledger shape.
     turn_ledger_enabled: bool = True
@@ -481,21 +481,6 @@ class Settings:
     # Persistent cross-turn goals with budgets; only goal_complete finishes
     # one. continuation defaults are opt-in per goal (plan 3b).
     goals_enabled: bool = False
-
-    # --- Golden-task canary suite (plan 3.5, off by default) ---
-    # Canned tasks + deterministic gates run headlessly through the full
-    # pipeline in session_type="canary" sessions. Zero rows, zero behavior
-    # change while off.
-    #
-    # Canaries are CHANGE-DRIVEN: they run after a deploy or a model swap, or
-    # when you press Run — never on a wall clock.
-    canary_enabled: bool = False
-    canaries_dir: str = "data/canaries"
-    canary_retention_days: int = 30
-    # The suite is hand-curated: it neither grows nor maintains itself.
-    # DELETE /api/canary/{name} moves a canary to .retired/, and snooze
-    # retention deletes it for good after canary_purge_after_days.
-    canary_purge_after_days: int = 30  # retired canaries older than this are deleted
 
     # --- Skill self-healing (refine skill proposals, auto-apply) ---
     # Refine writes SKILL.md improvement proposals. With auto-apply on (the
@@ -796,7 +781,7 @@ class Settings:
     # Tiered notifications (core/notices.py). Every notification belongs to a
     # category and each category has ONE tier: interrupt (badge + push), bell
     # (quiet item in the bell), log (activity log only) or drop. Overrides map
-    # an area ("canary") or a category ("canary.sweep_failed") to a tier; the
+    # an area ("jobs") or a category ("jobs.failed") to a tier; the
     # default {} needs no tuning. notify_tiers_enabled=False is the kill
     # switch: every category goes back to a bell row with its legacy urgency.
     notify_tiers_enabled: bool = True

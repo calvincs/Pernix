@@ -12,11 +12,6 @@ from db.database import init_db
 
 logger = logging.getLogger("pernix.api")
 
-# A deploy queues one full canary sweep this long after boot. Restarts inside
-# the window replace the queued job (same job id), so a burst of rebuilds is
-# measured once, after things have settled.
-_DEPLOY_SWEEP_DELAY_S = 900
-
 
 def end_all_streams() -> None:
     """Tell every open SSE stream to finish, now.
@@ -289,12 +284,11 @@ async def lifespan(app: FastAPI):
     except Exception as e:
         logger.warning("Scheduler init failed: %s", e)
 
-    # 4b. Deploy detection: a new version means new code drove the agent, so
-    # the whole canary suite re-baselines. APP_VERSION plus the git sha when
-    # one is obtainable (the baked image usually has no .git — the version
-    # string alone still catches releases). Never allowed to fail the boot.
+    # 4b. Deploy detection: the boot stamp the turn ledger reads. APP_VERSION
+    # plus the git sha when one is obtainable (the baked image usually has no
+    # .git — the version string alone still catches releases). Never allowed
+    # to fail the boot.
     try:
-        from core.extensions.scheduling import enqueue_full_sweep
         from db import models as _db
 
         _sha = ""
@@ -309,8 +303,7 @@ async def lifespan(app: FastAPI):
         if not _sha:
             # No .git in the image (the deployment norm — code is baked via
             # COPY and .dockerignore drops the repo). Version alone missed
-            # every same-version rebuild, so the box's "full sweep on deploy"
-            # trigger never fired between releases. Fall back to a content
+            # every same-version rebuild between releases. Fall back to a content
             # hash over the shipped code: it changes exactly when the code
             # does — hand-patched containers included — and is deterministic
             # across restarts of the same image.
@@ -330,12 +323,6 @@ async def lifespan(app: FastAPI):
         _db.set_snooze_state("app_last_boot_was_deploy", "1" if (_seen and _seen != _stamp) else "0")
         if _seen != _stamp:
             _db.set_snooze_state("app_version_seen", _stamp)
-            # First boot ever (no stamp) is a fresh install, not a deploy.
-            if _seen and settings.canary_enabled:
-                # Debounced: the sweep waits 15 minutes, and a restart inside
-                # that window replaces the queued job instead of adding one.
-                logger.info("Deploy detected (%s -> %s): full canary sweep queued", _seen, _stamp)
-                enqueue_full_sweep("deploy", delay_s=_DEPLOY_SWEEP_DELAY_S)
     except Exception as e:
         logger.warning("Deploy detection failed (continuing): %s", e)
 
@@ -762,7 +749,6 @@ app.add_middleware(_AuthMiddleware)
 
 # Mount routers
 from api.routers import (
-    canary,
     chat,
     context,
     health,
@@ -779,13 +765,11 @@ from api.routers import (
     spaces,
     storage,
     tools,
-    trust,
     voice,
     workspace,
 )
 
 app.include_router(health.router)
-app.include_router(canary.router)
 app.include_router(sessions.router)
 app.include_router(privacy.router)
 app.include_router(spaces.router)
@@ -803,7 +787,6 @@ app.include_router(rlm.router)
 app.include_router(voice.router)
 app.include_router(mcp.router)
 app.include_router(storage.router)
-app.include_router(trust.router)
 
 
 @app.get("/")

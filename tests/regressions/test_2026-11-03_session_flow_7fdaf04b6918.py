@@ -354,7 +354,7 @@ def test_a_no_llm_report_is_labelled_by_design(monkeypatch):
     from core.scout import runner
     from core.scout.report import SessionBrief
 
-    monkeypatch.setattr(runner, "memory_recall_denied", lambda _b: True)
+    monkeypatch.setattr("core.memory.store.get_memory_store", lambda: None)
     report = runner._build_fallback_report("next", SessionBrief(session_id="s"), reason="no_llm", session_id="s")
 
     assert report.viability == "inherited"

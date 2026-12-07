@@ -391,12 +391,9 @@ def _turn_in_flight() -> bool:
 
     Not `has_active_work()`, which is what this endpoint used to ask.
     That routes through `snooze_transparent`, the idle-SCHEDULING rule: it
-    looks straight through canary sessions and through any session driven by
-    a goal auto-continuation, because snooze must not deadlock against its
-    own sweeps. Asked as proof of database quiescence it answered "idle"
-    while a canary turn and while an hours-long autonomous goal were both
-    mid-write, and `strict=True` — the codebase's own stricter reading —
-    still looks through the canary. A canary's INSERTs are INSERTs;
+    looks straight through any session driven by a goal auto-continuation.
+    Asked as proof of database quiescence it answered "idle" while an
+    hours-long autonomous goal was mid-write. Its INSERTs are INSERTs;
     `has_database_writers()` is the reading with no exemptions in it.
     """
     from sessions.manager import get_manager

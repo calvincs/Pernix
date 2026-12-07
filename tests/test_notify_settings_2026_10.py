@@ -29,7 +29,7 @@ async def test_valid_overrides_saved_and_default_entries_dropped():
             "/api/settings",
             json={
                 "notify_tier_overrides": {
-                    "canary": "drop",
+                    "skills": "drop",
                     "jobs.test_failed": "interrupt",
                     "dream": "default",
                     "spaces": "",
@@ -39,14 +39,14 @@ async def test_valid_overrides_saved_and_default_entries_dropped():
         )
     assert resp.status_code == 200
     assert "notify_tier_overrides" in resp.json()["updated"]
-    assert settings.notify_tier_overrides == {"canary": "drop", "jobs.test_failed": "interrupt"}
+    assert settings.notify_tier_overrides == {"skills": "drop", "jobs.test_failed": "interrupt"}
 
 
 async def test_unknown_key_rejected_and_nothing_applied():
     async with _client() as client:
         resp = await client.post(
             "/api/settings",
-            json={"notify_tier_overrides": {"canary": "drop", "nosuch": "bell"}, "notify_tiers_enabled": False},
+            json={"notify_tier_overrides": {"skills": "drop", "nosuch": "bell"}, "notify_tiers_enabled": False},
         )
     assert resp.status_code == 400
     assert "nosuch" in resp.json()["detail"]
@@ -62,14 +62,14 @@ async def test_overrides_for_a_retired_area_are_dropped_not_rejected():
             "/api/settings",
             json={
                 "notify_tier_overrides": {
-                    "canary": "drop",
+                    "skills": "drop",
                     "adaptive": "log",
                     "adaptive.tripwire_suspect": "interrupt",
                 }
             },
         )
     assert resp.status_code == 200
-    assert settings.notify_tier_overrides == {"canary": "drop"}
+    assert settings.notify_tier_overrides == {"skills": "drop"}
 
 
 def test_the_adaptive_area_is_retired_and_has_no_categories():
@@ -82,7 +82,7 @@ def test_the_adaptive_area_is_retired_and_has_no_categories():
 @pytest.mark.parametrize("bad", ["loud", "INTERRUPT", 3, ["bell"]])
 async def test_bad_tier_rejected(bad):
     async with _client() as client:
-        resp = await client.post("/api/settings", json={"notify_tier_overrides": {"canary": bad}})
+        resp = await client.post("/api/settings", json={"notify_tier_overrides": {"skills": bad}})
     assert resp.status_code == 400
     assert "tier must be one of" in resp.json()["detail"]
     assert settings.notify_tier_overrides == {}
@@ -90,7 +90,7 @@ async def test_bad_tier_rejected(bad):
 
 async def test_non_dict_overrides_rejected():
     async with _client() as client:
-        resp = await client.post("/api/settings", json={"notify_tier_overrides": ["canary"]})
+        resp = await client.post("/api/settings", json={"notify_tier_overrides": ["skills"]})
     assert resp.status_code == 400
 
 
@@ -119,26 +119,26 @@ async def test_settings_get_exposes_areas_from_registry():
         assert key in data
     areas = data["notify_areas"]
     assert set(areas) == {area_of(c) for c in CATEGORIES}
-    assert len(areas) == 10  # adaptive retired in 3.2
+    assert len(areas) == 9  # adaptive retired in 3.2, canary in 2026-12
     for area, info in areas.items():
         cats = [c for c in CATEGORIES if area_of(c) == area]
         assert info["categories"] == cats
         assert info["default_tiers"] == [t for t in TIERS if any(CATEGORIES[c].tier == t for c in cats)]
-    assert areas["canary"]["default_tiers"] == ["bell", "log"]
+    assert areas["skills"]["default_tiers"] == ["bell", "log"]
 
 
 async def test_saved_override_reaches_resolve_tier():
     from core.notices import resolve_tier
 
-    assert resolve_tier("canary.sweep_failed") == "bell"
+    assert resolve_tier("skills.saturated") == "bell"
     assert resolve_tier("jobs.test_failed") == "bell"
     async with _client() as client:
         resp = await client.post(
             "/api/settings",
-            json={"notify_tier_overrides": {"canary": "drop", "jobs": "log", "jobs.test_failed": "interrupt"}},
+            json={"notify_tier_overrides": {"skills": "drop", "jobs": "log", "jobs.test_failed": "interrupt"}},
         )
     assert resp.status_code == 200
-    assert resolve_tier("canary.sweep_failed") == "drop"
+    assert resolve_tier("skills.saturated") == "drop"
     assert resolve_tier("jobs.failed") == "log"
     # A category override beats its area's.
     assert resolve_tier("jobs.test_failed") == "interrupt"
@@ -146,7 +146,7 @@ async def test_saved_override_reaches_resolve_tier():
     # Removing an entry with "default" restores the registry tier.
     async with _client() as client:
         await client.post(
-            "/api/settings", json={"notify_tier_overrides": {"canary": "default", "jobs.test_failed": "interrupt"}}
+            "/api/settings", json={"notify_tier_overrides": {"skills": "default", "jobs.test_failed": "interrupt"}}
         )
-    assert resolve_tier("canary.sweep_failed") == "bell"
+    assert resolve_tier("skills.saturated") == "bell"
     assert resolve_tier("jobs.failed") == "interrupt"

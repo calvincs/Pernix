@@ -81,7 +81,7 @@ async def list_sessions(
     `exclude_types` is a comma list of session types to leave out entirely —
     the sidebar's legend, moved from the client to the SQL. A machine-heavy
     instance spends most of its page on rows nobody asked to see: on the
-    owner's box the 500 newest sessions are 277 canary self-checks, 47
+    owner's box the 500 newest sessions were 277 synthetic self-checks, 47
     workers and 33 cron runs, so only 106 of 310 chats fit on page one and
     the rest sit behind "Load older sessions". Hiding a type in the browser
     could not fix that — the row was already on the page it was hiding it
@@ -211,14 +211,6 @@ async def get_session_goal(session_id: str):
         return {"goal": None}
     tokens_used = await _asyncio.to_thread(db.goal_token_usage, int(goal["id"]))
     return {"goal": {**goal, "tokens_used": tokens_used}}
-
-
-@router.get("/api/sessions/{session_id}/gates")
-async def get_session_gates(session_id: str):
-    """Deterministic gates registered on the session (plan §12.6)."""
-    import asyncio as _asyncio
-
-    return {"gates": await _asyncio.to_thread(db.get_gates, session_id, False)}
 
 
 @router.get("/api/kernel/status")
@@ -950,7 +942,7 @@ async def purge_sessions(body: dict = {}):
     survive regardless, newest first.
 
     Candidates are ordinary user chats only: unpinned, spaceless, session_type
-    'normal', last touched before the cutoff. Typed sessions (canary, worker,
+    'normal', last touched before the cutoff. Typed sessions (worker,
     cron, rlm, snooze) each have their own retention horizon in
     core/retention.py and are counted, not deleted. The scan is the whole
     table — it used to be the 1,000 most recently updated rows, which hid

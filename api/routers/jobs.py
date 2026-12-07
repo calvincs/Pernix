@@ -250,8 +250,8 @@ async def jobs_status():
                     next_time = str(job.next_run_time) if job.next_run_time else None
                 except Exception:
                     next_time = None
-                # Transient jobs are the harness's own housekeeping (canary
-                # sweep, grader hold-out, catch-up one-shots): recreated each
+                # Transient jobs are the harness's own housekeeping (grader
+                # hold-out, catch-up one-shots): recreated each
                 # boot, never in cron_jobs.json, not something the user
                 # scheduled. They stay in next_runs for the Jobs view but do
                 # not count as the user's scheduled work — the status-bar

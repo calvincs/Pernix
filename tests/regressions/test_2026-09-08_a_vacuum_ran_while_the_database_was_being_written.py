@@ -10,13 +10,10 @@ Four things were wrong with that, and all four reproduce.
 
 1. The predicate was the wrong one. `has_active_work()` routes through
    `snooze_transparent`, which is the idle-SCHEDULING rule: it looks straight
-   through canary sessions (SNOOZE_TRANSPARENT_TYPES) and through any session
-   driven by a goal auto-continuation, because snooze must not deadlock
-   against its own sweeps. A canary turn mid-write and an hours-long
-   autonomous goal mid-write both read as an idle database, and `VACUUM` was
-   admitted. `has_active_work(strict=True)` — the codebase's own stricter
-   reading of the same generator — catches the goal continuation and still
-   looks through the canary, so neither strictness was the right question.
+   through any session driven by a goal auto-continuation (and, until the
+   canary suite was removed in 2026-12, through canary sessions). An
+   hours-long autonomous goal mid-write read as an idle database, and
+   `VACUUM` was admitted.
 
 2. Nothing recorded that a rebuild was in flight. There was no serialization
    primitive in storage.py at all, so a second `/optimize` walked straight
@@ -131,21 +128,6 @@ def free_gate():
 # ---------------------------------------------------------------------------
 # 1. The predicate
 # ---------------------------------------------------------------------------
-
-
-async def test_a_canary_turn_is_no_longer_read_as_an_idle_database(live_turn, free_gate):
-    """The verified admission: canary PROCESSING, and VACUUM went ahead."""
-    from sessions.manager import get_manager
-
-    live_turn(_Turn(session_type="canary"))
-
-    assert get_manager().has_active_work() is False, "the idle-scheduling predicate looks through canaries"
-    assert get_manager().has_active_work(strict=True) is False, "and so does the stricter one"
-    assert get_manager().has_database_writers() is True, "a canary's writes are writes"
-
-    resp = await _post()
-    assert resp.status_code == 409, "a canary turn is a writer like any other"
-    assert "turn is running" in resp.json()["detail"]
 
 
 async def test_a_goal_continuation_turn_is_no_longer_read_as_an_idle_database(live_turn, free_gate):

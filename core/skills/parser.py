@@ -17,7 +17,7 @@ class SkillParseError(Exception):
 def parse_frontmatter_md(path: Path, error_cls: type[Exception] = SkillParseError) -> tuple[dict, str]:
     """Split a markdown file into (yaml_frontmatter_dict, body).
 
-    Shared by SKILL.md and CANARY.md (adaptation plan §5). Raises error_cls
+    Used for SKILL.md. Raises error_cls
     on structural problems; field-level validation is the caller's job.
     """
     text = path.read_text(encoding="utf-8")

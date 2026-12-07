@@ -11,8 +11,7 @@ What these tests pin:
 * `outcome_source` — gate (turn close) / llm / next_turn (legacy rows) < user;
 * migration v36 on a fresh database and on a v35 one;
 * the feedback API contract W3 renders against;
-* thumbs correcting the per-entry credit a verdict handed out, idempotently;
-* /api/trust answering with zeros over empty tables rather than a 500.
+* thumbs correcting the per-entry credit a verdict handed out, idempotently.
 """
 
 from __future__ import annotations
@@ -222,31 +221,6 @@ def _graded_turn(verdict: str) -> tuple[str, int]:
     )
     db.mark_post_mortems_synthesized([pm_id])
     return sid, aid
-
-
-# ---------------------------------------------------------------------------
-# /api/trust
-# ---------------------------------------------------------------------------
-
-
-async def _trust() -> dict:
-    from api.routers import trust
-
-    app = FastAPI()
-    app.include_router(trust.router)
-    async with await _client(app) as c:
-        resp = await c.get("/api/trust")
-    assert resp.status_code == 200
-    return resp.json()
-
-
-async def test_trust_answers_with_zeros_over_empty_tables():
-    """Half of what this reports is written by sibling workstreams. A
-    dashboard that 500s until the last of them lands cannot be used to watch
-    them land."""
-    assert await _trust() == {
-        "canaries": {"contaminated_14d": 0, "runs_14d": 0, "fails_14d": 0},
-    }
 
 
 # ---------------------------------------------------------------------------

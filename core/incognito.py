@@ -404,7 +404,6 @@ TOOL_POLICY: dict[str, str] = {
     "remove_scheduled_job": "warn",
     "set_job_state": "warn",
     "test_job": "warn",
-    "canary_status": "allow",
     # server-wide configuration
     "mcp_list_servers": "allow",
     "mcp_add_server": "warn",

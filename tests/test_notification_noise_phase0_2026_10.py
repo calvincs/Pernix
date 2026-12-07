@@ -5,7 +5,7 @@ dismissed every one; ~95% were receipts nobody needed, and 17 of the 19
 high-urgency pushes were reflect verdicts on *canary* sessions (synthetic
 test runs the Canary tab already records). Pinned here:
 
-- canary and worker sessions raise no reflect / timeout / stream-error alert
+- worker sessions raise no reflect / timeout / stream-error alert
   (a normal session still does)
 - a maintenance sweep whose only change is `skills_changed` stays silent
   (the skill apply already announced it)
@@ -17,7 +17,7 @@ from __future__ import annotations
 import pytest
 
 from db import models as db
-from tests.test_canary_isolation_hardening import _auto_applied, _skill_env
+from tests.test_skill_rollback import _auto_applied, _skill_env
 
 
 class _Recorder:

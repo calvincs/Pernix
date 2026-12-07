@@ -41,7 +41,6 @@ def test_default_tier_and_session_type_map():
     assert notices.resolve_tier("sessions.timeout") == "interrupt"
     assert notices.resolve_tier("sessions.timeout", "normal") == "interrupt"
     assert notices.resolve_tier("sessions.timeout", "cron") == "bell"
-    assert notices.resolve_tier("sessions.timeout", "canary") == "drop"
     assert notices.resolve_tier("sessions.timeout", "worker") == "drop"
     assert notices.resolve_tier("sessions.timeout", "snooze") == "log"
 
@@ -93,15 +92,15 @@ def test_interrupt_tier_reaches_sse_and_the_bus(wires):
     assert bus.events[0]["urgency"] == "high"
 
 
-def test_canary_session_reflect_is_recorded_nowhere(wires):
+def test_worker_session_timeout_is_recorded_nowhere(wires):
     sse, bus = wires
-    assert notices.notify("sessions.timeout", "Canary: x: timed out", session_type="canary") == ""
+    assert notices.notify("sessions.timeout", "Worker: x: timed out", session_type="worker") == ""
     assert sse.events == [] and bus.events == []
     assert db.list_notifications("log") == []
 
 
 def test_session_type_is_looked_up_from_the_session_row(wires, monkeypatch):
-    monkeypatch.setattr(db, "get_session", lambda sid: {"session_type": "canary"})
+    monkeypatch.setattr(db, "get_session", lambda sid: {"session_type": "worker"})
     assert notices.notify("sessions.timeout", "Session ran out of LLM time", session_id="abc") == ""
     monkeypatch.setattr(db, "get_session", lambda sid: {"session_type": "snooze"})
     notices.notify("sessions.timeout", "Session ran out of LLM time", session_id="abc")

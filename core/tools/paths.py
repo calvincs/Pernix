@@ -55,8 +55,8 @@ PROTECTED_DIRS = frozenset({".git", "__pycache__", ".venv"})
 def workspace() -> Path:
     """The active workspace root for the current tool call.
 
-    Honors the session's workspace_override when one is set (canary runs,
-    isolated tasks); otherwise the shared global workspace. Callers must
+    Honors the session's workspace_override when one is set (job test
+    runs, isolated tasks); otherwise the shared global workspace. Callers must
     always call this fresh rather than caching the result — the override is
     per-call state.
     """
@@ -150,7 +150,6 @@ HARNESS_DATA_DIRS = frozenset(
     {
         "adaptive",
         "memories",
-        "canaries",
         "kernels",
         "sessions",
         "logs",
@@ -220,8 +219,8 @@ def root_mismatch_hint(path: str) -> str:
             return moved_file_hint(raw)
 
     return (
-        f" — resolved against workspace root ({ws}). Harness data (memory files, canary "
-        f"state, session kernels) lives outside the workspace at {data}; use bash with an "
+        f" — resolved against workspace root ({ws}). Harness data (memory files, "
+        f"session kernels) lives outside the workspace at {data}; use bash with an "
         f"absolute path (e.g. ls {data}/memories/) or purpose-built tools "
         f"(recall, search_sessions)."
     )
@@ -371,9 +370,9 @@ def allowed_write_roots() -> list[Path]:
     to write there freely, so refusing it in the file tools bought no
     containment — only mid-task "Path not within allowed directories"
     surprises (field case: bp35 solver scratch files). Approved by Calvin
-    2026-08-25. Under a session workspace_override (canary runs, isolated
+    2026-08-25. Under a session workspace_override (job test runs, isolated
     tasks) the override stays the ONLY root: isolation is the whole point
-    there, and pytest/canary sandboxes themselves live under /tmp.
+    there, and pytest/job-test sandboxes themselves live under /tmp.
     """
     return _base_roots()
 

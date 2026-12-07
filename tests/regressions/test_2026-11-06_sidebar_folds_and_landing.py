@@ -141,7 +141,7 @@ report({
   rlmToTop: pick([S('p'), S('w', { session_type: 'worker', parent_session_id: 'p' }),
                   S('r', { session_type: 'rlm', parent_session_id: 'w', state_v2: 'processing' })]),
   skipsBackground: pick([S('c', { session_type: 'cron', state_v2: 'processing', updated_at: '2026-11-06T12:00' }),
-                         S('k', { session_type: 'canary', state_v2: 'processing' }),
+                         S('k', { session_type: 'snooze', state_v2: 'processing' }),
                          S('t', { title: 'Cron: nightly', state_v2: 'processing' }),
                          S('a', { state_v2: 'processing', updated_at: '2026-11-06T08:00' })]),
   cronWorker: pick([S('c', { session_type: 'cron' }),

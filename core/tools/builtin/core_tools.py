@@ -852,9 +852,9 @@ def _check_command_security(command: str) -> str | None:
                     "or use 'find ... -delete' for narrowly-scoped cleanup."
                 )
         if word == "chmod" and "777" in command and "/" in command:
-            return "Error: Command blocked by security policy: 'chmod 777' " "on system paths is denylisted."
+            return "Error: Command blocked by security policy: 'chmod 777' on system paths is denylisted."
         if word == "chown" and "root" in command:
-            return "Error: Command blocked by security policy: 'chown root' " "is denylisted."
+            return "Error: Command blocked by security policy: 'chown root' is denylisted."
 
     # Layer 2: Regex for redirect/pipe patterns shlex can't catch
     normalized = " ".join(command.split()).lower()
@@ -890,9 +890,7 @@ def check_shell_command(command: str) -> str | None:
     agent already knows, so a refusal reads the same whichever tool it used.
 
     The two modes differ deliberately: permissive runs the denylist scan,
-    strict is a first-word allowlist. `core.checks.check_gate_command` is the
-    third launcher and takes only the denylist half, for the reason documented
-    there.
+    strict is a first-word allowlist.
     """
     if not command or not command.strip():
         return "Error: Empty command"
@@ -1627,11 +1625,11 @@ def _bash_cancelled(cancel_event, session) -> bool:
 def _cancelled_result(elapsed: int, partial: str, cwd_display: str, metas: list) -> tuple[str, dict]:
     """Tool result for a bash call whose turn was cancelled.
 
-    Neutral on who cancelled (user, cascade, canary timeout), and not a
+    Neutral on who cancelled (user, cascade, job-test timeout), and not a
     failure: an "Error:" here read like a
     flaky tool, and the model re-ran the same command on its next turn.
     """
-    msg = f"[cancelled after {elapsed}s. The command was stopped. " "Do not run it again unless asked.]"
+    msg = f"[cancelled after {elapsed}s. The command was stopped. Do not run it again unless asked.]"
     if partial:
         msg += f"\n[partial output before the cancel]\n{partial[-2000:]}"
     if metas:

@@ -4,7 +4,8 @@ The canary-session and dream-journal pruners walked list_sessions(500) —
 the 500 most recently updated rows — so once the table passed 500 the
 OLDEST sessions, the ones due for pruning, were the ones they could not
 see (161 outside the window on the live box; one journal already past its
-14 days and unprunable). Worker sessions and dream hypotheses had no pruner
+14 days and unprunable). (The canary pruner went with the canary suite in
+2026-12.) Worker sessions and dream hypotheses had no pruner
 at all. Pinned here: pruning queries by type and age, workers a parent
 still waits on are kept, and only terminal hypothesis statuses are swept.
 """
@@ -28,21 +29,6 @@ def _crowd(n: int = 505) -> None:
     """More than 500 fresher sessions, so a windowed scan cannot see the old ones."""
     for i in range(n):
         db.create_session(title=f"filler {i}")
-
-
-async def test_old_canary_sessions_are_pruned_even_behind_500_newer_ones():
-    from core.retention import prune_canary_runs
-
-    old = db.create_session(title="canary old", session_type="canary")
-    fresh = db.create_session(title="canary fresh", session_type="canary")
-    _backdate_session(old, 40)
-    _backdate_session(fresh, 2)
-    _crowd()
-
-    _, pruned = await prune_canary_runs(30)
-    assert pruned == 1
-    assert db.get_session(old) is None and db.get_session(fresh) is not None
-    assert db.get_session(db.list_sessions(1)[0]["id"]) is not None  # fillers untouched
 
 
 async def test_worker_sessions_prune_once_their_work_is_done_with_unless_referenced(monkeypatch):

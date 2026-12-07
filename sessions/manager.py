@@ -264,7 +264,7 @@ def _broadcast_session_timeout_notification(session) -> None:
     Best-effort. Never re-raises — failure to notify must not mask the
     underlying error path. Tier and delivery come from the sessions.timeout
     category (interrupt for a normal session, bell for cron, nothing for
-    canary/worker).
+    a worker).
     """
     try:
         session_id = session.session_id
@@ -969,7 +969,7 @@ class SessionManager:
                 # Boot reconcile finds an AWAITING_WORKERS session with an
                 # empty watch-set — broken state. Push to IDLE_READY.
                 logger.warning(
-                    "Boot reconcile: %s in AWAITING_WORKERS with empty " "watch-set; force-resuming",
+                    "Boot reconcile: %s in AWAITING_WORKERS with empty watch-set; force-resuming",
                     sid,
                 )
                 try:
@@ -1020,13 +1020,13 @@ class SessionManager:
                 parent._watched_worker_ids = watched
                 self._persist_watched(parent)
                 logger.info(
-                    "Boot reconcile: purged %d completed/missing worker(s) " "from %s's watch-set",
+                    "Boot reconcile: purged %d completed/missing worker(s) from %s's watch-set",
                     len(stale),
                     sid,
                 )
             if not watched:
                 logger.info(
-                    "Boot reconcile: all watched workers for %s have " "completed; resuming",
+                    "Boot reconcile: all watched workers for %s have completed; resuming",
                     sid,
                 )
                 try:
@@ -1331,15 +1331,14 @@ class SessionManager:
             db.delete_session(sid)
             raise
         self._sessions[sid] = session
-        from core.snooze import SNOOZE_TRANSPARENT_TYPES, get_snooze
+        from core.snooze import get_snooze
 
         if incognito_root:
             # No id in the log, and snooze does not hear about it.
             logger.info("Created an incognito session (type=%s)", session_type)
             return sid
         logger.info("Created session %s (type=%s)", sid, session_type)
-        if session_type not in SNOOZE_TRANSPARENT_TYPES:
-            get_snooze().notify_activity()
+        get_snooze().notify_activity()
         return sid
 
     async def _maybe_enqueue_goal_continuation(self, session: AgentSession) -> None:
@@ -1520,7 +1519,7 @@ class SessionManager:
             return 0.0
         if headroom <= 0:
             logger.warning(
-                "Session %s: goal continuation gets no headroom — cumulative " "budget ceiling of %.0fs reached",
+                "Session %s: goal continuation gets no headroom — cumulative budget ceiling of %.0fs reached",
                 session.session_id[:12],
                 ceiling,
             )
@@ -1997,15 +1996,11 @@ class SessionManager:
         # not cancelled by shutdown at all.
         if self.shutting_down:
             return self._reject_admission(execution, self.get(session_id), session_id, "shutting_down")
-        # Cancel Snooze if running (user work takes priority). Snooze-
-        # transparent sessions (canary sweeps) skip both signals — a 3am
-        # sweep must not cancel the very snooze cycle it coexists with.
-        from core.snooze import SNOOZE_TRANSPARENT_TYPES, get_snooze
+        # Cancel Snooze if running (user work takes priority).
+        from core.snooze import get_snooze
 
-        _pre = self.get(session_id)
-        if _pre is None or _pre.session_type not in SNOOZE_TRANSPARENT_TYPES:
-            get_snooze().request_cancel()
-            get_snooze().notify_activity()
+        get_snooze().request_cancel()
+        get_snooze().notify_activity()
 
         session = self.get_or_create(session_id)
 
@@ -2411,7 +2406,9 @@ class SessionManager:
             start_reason = (
                 "answer-received"
                 if start_state is sv2.SessionStateV2.AWAITING_USER
-                else "workers-complete" if start_state is sv2.SessionStateV2.AWAITING_WORKERS else "prompt-arrived"
+                else "workers-complete"
+                if start_state is sv2.SessionStateV2.AWAITING_WORKERS
+                else "prompt-arrived"
             )
 
             # Persist the user message immediately so it's visible in the DB
@@ -2560,8 +2557,8 @@ class SessionManager:
 
             # Notify the user so they know which session needs a nudge, rather
             # than leaving them to wonder why their conversation went quiet.
-            # Worker and canary sessions record nothing: the sessions.timeout
-            # category drops them (the orchestrator / Canary tab owns those).
+            # Worker sessions record nothing: the sessions.timeout category
+            # drops them (the orchestrator owns those).
             if is_budget_exhausted:
                 _broadcast_session_timeout_notification(session)
         finally:
@@ -4304,17 +4301,15 @@ class SessionManager:
         running?" and the question "how many things are running?" can never
         answer from two different rules.
 
-        strict=True ignores goal-continuation transparency: only canary
-        sessions stay invisible. Mutating snooze work (memory-store surgery,
+        strict=True ignores goal-continuation transparency. Mutating snooze work (memory-store surgery,
         skill-file applies) uses this so it never runs while a goal turn is
         mid-flight — a mid-turn memory mutation changes the very turn that
         is reading it.
 
-        transparent=False drops both exemptions: nothing is invisible. Both
-        exemptions exist so snooze does not deadlock against its own sweeps,
-        which is a scheduling question; asked as proof that nothing is
-        WRITING to SQLite, even strict=True answered "idle" through a canary
-        turn that was mid-write (3.2.2 audit S07).
+        transparent=False drops the exemption: nothing is invisible. The
+        exemption answers a scheduling question; asked as proof that nothing
+        is WRITING to SQLite, the answer must count every turn (3.2.2 audit
+        S07).
 
         Uses the v2 state machine directly. AWAITING_USER and AWAITING_WORKERS
         are excluded (agent genuinely suspended); FINALIZING is caught by the
@@ -4326,17 +4321,11 @@ class SessionManager:
             sv2.SessionStateV2.AWAITING_WORKERS,
         )
         # Snapshot — a tool thread can insert into _sessions (spawn_worker ->
-        # create_session) while this runs on the event loop. Snooze-transparent
-        # types (canary) never count as active work (plan §5).
-        from core.snooze import SNOOZE_TRANSPARENT_TYPES, snooze_transparent
+        # create_session) while this runs on the event loop.
+        from core.snooze import snooze_transparent
 
         for session in list(self._sessions.values()):
-            if not transparent:
-                pass  # every turn counts, canaries and goal continuations too
-            elif strict:
-                if session.session_type in SNOOZE_TRANSPARENT_TYPES:
-                    continue
-            elif snooze_transparent(session):
+            if transparent and not strict and snooze_transparent(session):
                 continue
             if sv2._current_state(session) not in _idle_v2:
                 yield session
@@ -4355,8 +4344,8 @@ class SessionManager:
         """True if any in-memory session is mid-turn — no exemptions.
 
         What a database-exclusive operation has to ask. `has_active_work()`
-        answers the idle-SCHEDULING question, and both of its strictness
-        levels look through a canary turn, which writes to the same file as
+        answers the idle-SCHEDULING question, and its default level looks
+        through a goal-continuation turn, which writes to the same file as
         any other turn. See _working_sessions(transparent=False).
         """
         return next(self._working_sessions(transparent=False), None) is not None
@@ -4537,7 +4526,7 @@ class SessionManager:
                 )
                 if idle >= 86400 or parent_gone:
                     logger.warning(
-                        "Force-cancelling orphan/stale PAUSED session %s " "(idle=%ds, parent_gone=%s)",
+                        "Force-cancelling orphan/stale PAUSED session %s (idle=%ds, parent_gone=%s)",
                         sid,
                         int(idle),
                         parent_gone,
@@ -4566,7 +4555,7 @@ class SessionManager:
                     questions = []
                 if not questions and idle >= max_idle:
                     logger.warning(
-                        "AWAITING_USER session %s has no question row " "(idle=%ds); force unstuck", sid, int(idle)
+                        "AWAITING_USER session %s has no question row (idle=%ds); force unstuck", sid, int(idle)
                     )
                     try:
                         sv2.transition(session, sv2.SessionStateV2.IDLE_READY, "reaper-unstick")
@@ -4622,7 +4611,7 @@ class SessionManager:
                 # Empty watch-set safety net (kept from the original logic).
                 if not watched and idle >= max_idle:
                     logger.warning(
-                        "AWAITING_WORKERS session %s has no watched workers " "(idle=%ds); force unstuck",
+                        "AWAITING_WORKERS session %s has no watched workers (idle=%ds); force unstuck",
                         sid,
                         int(idle),
                     )
@@ -4642,7 +4631,7 @@ class SessionManager:
                 workers_timeout = max_idle * 2
                 if watched and idle >= workers_timeout:
                     logger.warning(
-                        "AWAITING_WORKERS session %s timed out (idle=%ds, " "watched=%d); firing worker-timeout",
+                        "AWAITING_WORKERS session %s timed out (idle=%ds, watched=%d); firing worker-timeout",
                         sid,
                         int(idle),
                         len(watched),

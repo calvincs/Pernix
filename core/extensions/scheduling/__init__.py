@@ -285,9 +285,8 @@ def _schedule_coalesced_catchup(job_entries: list[dict]) -> None:
         if job is None or not expr or entry.get("paused"):
             continue
         # Only jobs whose callable IS _execute_cron_job — every job added
-        # through _add_job_internal. What this excludes are the jobs on other
-        # callables: canary sweeps/batches.
-        # Those own their own cadence and must not be catch-up dispatched
+        # through _add_job_internal. Jobs on other callables own their own
+        # cadence and must not be catch-up dispatched
         # through the prompt path.
         if job.func is not _execute_cron_job:
             continue
@@ -770,125 +769,6 @@ async def _init_scheduler_async():
 
 
 # ---------------------------------------------------------------------------
-# Canary triggers: manual / full
-# ---------------------------------------------------------------------------
-
-# One sweep at a time. A second trigger firing mid-sweep skips rather than
-# queues — canaries measure, they don't backlog. The exception is a sweep
-# whose meta says must_run (full sweeps after a model swap, a deploy or
-# "Run all"): those reschedule themselves instead of being
-# silently eaten by a sweep that happened to be in flight.
-_canary_sweep_lock = asyncio.Lock()
-
-# must_run lock-retry cap: ~20 minutes of 2-minute retries.
-_CANARY_LOCK_MAX_ATTEMPTS = 10
-_CANARY_LOCK_RETRY_S = 120
-
-
-async def _execute_canary_sweep_job(meta: dict):
-    """Sweep executor for every trigger. Never raises."""
-    if not settings.canary_enabled:
-        return
-    if _canary_sweep_lock.locked():
-        if meta.get("must_run"):
-            attempts = int(meta.get("lock_attempts", 0)) + 1
-            scheduler = _get_scheduler()
-            if scheduler and attempts <= _CANARY_LOCK_MAX_ATTEMPTS:
-                from datetime import timedelta
-
-                from apscheduler.triggers.date import DateTrigger
-
-                scheduler.add_job(
-                    _execute_canary_sweep_job,
-                    trigger=DateTrigger(run_date=datetime.now(timezone.utc) + timedelta(seconds=_CANARY_LOCK_RETRY_S)),
-                    id=meta.get("job_id") or "_canary_must_run_retry",
-                    replace_existing=True,
-                    kwargs={"meta": {**meta, "lock_attempts": attempts}},
-                )
-                logger.info(
-                    "Canary %s sweep waiting out the running sweep (attempt %d)",
-                    meta.get("trigger", "?"),
-                    attempts,
-                )
-                return
-        logger.info("Canary sweep skipped: another sweep is running")
-        return
-    async with _canary_sweep_lock:
-        try:
-            from core.canary import run_sweep
-
-            await run_sweep(
-                trigger=meta.get("trigger", "manual"),
-                batch_id=meta.get("batch_id"),
-                names=meta.get("names"),
-                report=bool(meta.get("report")),
-            )
-        except Exception as e:
-            logger.error("Canary sweep failed: %s", e)
-
-
-def enqueue_manual_canary(name: str) -> bool:
-    """Fire a single canary ASAP without blocking the caller's turn."""
-    scheduler = _get_scheduler()
-    if not scheduler:
-        return False
-    from apscheduler.triggers.date import DateTrigger
-
-    scheduler.add_job(
-        _execute_canary_sweep_job,
-        trigger=DateTrigger(run_date=datetime.now(timezone.utc)),
-        id=f"_canary_manual_{name}",
-        replace_existing=True,
-        kwargs={"meta": {"kind": "canary", "transient": True, "trigger": "manual", "names": [name]}},
-    )
-    return True
-
-
-# The trigger label each full-sweep reason records on its canary_runs rows.
-# "Run all" is a human pressing a button, so it reads as manual. Rows written
-# before 3.2 carry 'full', 'scheduled' or 'post_batch' and stay readable.
-_FULL_SWEEP_TRIGGERS = {"deploy": "deploy", "model-swap": "model-swap", "run-all": "manual"}
-
-
-def enqueue_full_sweep(reason: str, delay_s: int = 0) -> bool:
-    """A the-world-changed sweep (model swap, deploy, 'Run all'): every
-    canary, must_run so nothing in flight eats it.
-
-    One job id per reason with replace_existing, so a re-queue before the
-    job fires replaces it: three restarts inside the deploy delay are one
-    sweep, not three. The sweep reports one notice when it finishes
-    (core.canary.runner.report_sweep)."""
-    if not settings.canary_enabled:
-        return False
-    scheduler = _get_scheduler()
-    if not scheduler:
-        return False
-    from datetime import timedelta
-
-    from apscheduler.triggers.date import DateTrigger
-
-    job_id = f"_canary_full_{reason}"
-    scheduler.add_job(
-        _execute_canary_sweep_job,
-        trigger=DateTrigger(run_date=datetime.now(timezone.utc) + timedelta(seconds=max(0, delay_s))),
-        id=job_id,
-        replace_existing=True,
-        kwargs={
-            "meta": {
-                "kind": "canary",
-                "transient": True,
-                "trigger": _FULL_SWEEP_TRIGGERS.get(reason, reason),
-                "must_run": True,
-                "job_id": job_id,
-                "reason": reason,
-                "report": True,
-            }
-        },
-    )
-    return True
-
-
-# ---------------------------------------------------------------------------
 # Tool functions
 # ---------------------------------------------------------------------------
 
@@ -959,7 +839,7 @@ def validate_job_spec(
 async def run_job_test(name: str) -> dict:
     """Dry-run one job's prompt in an isolated temp workspace.
 
-    Mirrors the canary runner's mechanics (temp workspace override, real
+    Temp workspace override, real
     manager.prompt, wait on the task handle, cancel + grace on timeout) but
     runs under the job's OWN model and allow-list for fidelity. Never records
     a cron_runs row and never consumes the schedule. The transcript session
@@ -969,10 +849,10 @@ async def run_job_test(name: str) -> dict:
     import tempfile
     from pathlib import Path
 
-    from sessions.turn_wait import wait_for_turn_end
     from core.events import get_event_bus
     from sessions import state_v2 as sv2
     from sessions.manager import get_manager
+    from sessions.turn_wait import wait_for_turn_end
 
     saved = _read_jobs_json()
     job = next((j for j in saved if j["name"] == name), None)
@@ -1047,7 +927,7 @@ async def run_job_test(name: str) -> dict:
                 s.tool_allowlist = None
         except Exception:
             pass
-        # Same reclamation rule as the canary runner: never delete the temp
+        # Never delete the temp
         # workspace under a still-running agent — leak and log instead.
         if turn_ended or not turn_started:
             shutil.rmtree(tmp, ignore_errors=True)
@@ -1295,7 +1175,7 @@ def list_scheduled_jobs(_context: dict | None = None) -> str:
                     lines.append(
                         f"- {job.id}: cron={meta.get('cron_expr', '')} "
                         f"next={next_run}{model_str} "
-                        f"prompt=\"{meta.get('prompt', '')[:60]}\""
+                        f'prompt="{meta.get("prompt", "")[:60]}"'
                     )
                 return "\n".join(lines)
         except Exception as e:
@@ -1310,8 +1190,7 @@ def list_scheduled_jobs(_context: dict | None = None) -> str:
         paused = " [paused]" if job.get("paused") else ""
         model = f" model={job['model']}" if job.get("model") else ""
         lines.append(
-            f"- {job['name']}: cron={job.get('cron_expr', '')}{paused}{model} "
-            f"prompt=\"{job.get('prompt', '')[:60]}\""
+            f'- {job["name"]}: cron={job.get("cron_expr", "")}{paused}{model} prompt="{job.get("prompt", "")[:60]}"'
         )
     return "\n".join(lines)
 
@@ -1518,7 +1397,7 @@ def register(reg) -> None:
         parallel_safe=False,
         long_poll=True,
         safety_level="safe",
-        denied_session_types={"worker", "canary"},
+        denied_session_types={"worker"},
         **common,
     )
     reg.register(

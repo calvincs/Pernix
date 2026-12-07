@@ -11,8 +11,6 @@ from __future__ import annotations
 import json
 import logging
 
-from db import models as db
-
 logger = logging.getLogger("pernix.tools.lookup")
 
 _MEMORY_CHARS = 1800
@@ -24,10 +22,6 @@ _SCHEMA_CHARS = 700
 def _memory_section(query: str, session_id: str) -> str:
     from core.memory.internal_recall import format_for_tool_output, internal_recall
 
-    # Same rule as recall: a canary must not look up its own answer.
-    session = db.get_session(session_id) if session_id else None
-    if session and session.get("session_type") == "canary":
-        return ""
     found = internal_recall(query, current_session_id=session_id or None, memory_limit=4)
     return format_for_tool_output(found)[:_MEMORY_CHARS]
 

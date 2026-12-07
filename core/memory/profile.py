@@ -34,7 +34,7 @@ logger = logging.getLogger("pernix.memory.profile")
 _DAY = 86400
 
 # Sessions whose user turns come from the person. Everything else (worker,
-# cron, canary, rlm, snooze) speaks for a job or a parent agent.
+# cron, rlm, snooze) speaks for a job or a parent agent.
 PROFILE_SESSION_TYPES = frozenset({"normal"})
 
 _PERSON_RE = re.compile(r"\b(?:the user|user's|users?|they|their|them|he|she|his|her)\b", re.IGNORECASE)

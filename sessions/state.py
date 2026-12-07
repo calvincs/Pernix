@@ -144,7 +144,7 @@ def turn_state(session_obj) -> TurnState:
     """Read a session-like object's TurnState, tolerating objects that have none.
 
     The peripheral hooks (the executor's retry-exclusion guard,
-    the canary runner) accept duck-typed or partially-built session objects and
+    the job test runner) accept duck-typed or partially-built session objects and
     used `getattr(session, "<field>", <default>)` for exactly that reason.
     Returning a throwaway TurnState preserves that forgiveness now that the
     fields live one level down. Read-only: a write to the throwaway is
@@ -206,7 +206,7 @@ class AgentSession:
     # Per-session workspace root override (absolute path). None = the shared
     # global workspace (settings.workspace_dir) — the default and the normal
     # case. Set at spawn time for sessions that need filesystem isolation
-    # (canary runs, isolated tasks). Runtime-only: not persisted; sessions
+    # (job test runs, isolated tasks). Runtime-only: not persisted; sessions
     # that need it are re-created with it. Plumbed to file tools per-call via
     # executor context -> paths.WORKSPACE_OVERRIDE.
     workspace_override: str | None = None

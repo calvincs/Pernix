@@ -59,8 +59,6 @@ async def test_lifecycle_end_to_end(mcp_env):
         # Safety: default caution; destructive annotation escalates.
         assert reg.get("mcp_stub_echo").safety_level == "caution"
         assert reg.get("mcp_stub_wipe").safety_level == "dangerous"
-        # Canary sessions must never reach external services.
-        assert "canary" in reg.get("mcp_stub_echo").denied_session_types
         assert reg.get("mcp_stub_echo").source == "mcp"
 
         # Round trips through the sync bridge.

@@ -4,9 +4,9 @@ Each producer used to write its own bell row and hand-roll SSE + push, each
 choosing its own urgency. Pinned here: the category each one uses and the
 tier that results per session type —
 
-- reflect "needs attention": normal = interrupt, cron = bell, canary/worker = nothing
+- reflect "needs attention": normal = interrupt, cron = bell, worker = nothing
 - reflect deferred follow-up (answer already delivered): bell
-- LLM time-budget timeout and stream error: normal = interrupt, canary/worker = nothing
+- LLM time-budget timeout and stream error: normal = interrupt, worker = nothing
 - a failed job interrupts; a job test pass is a log line, a failed test a bell item
 - notify_user: attended = bell; background session or urgency=high = interrupt;
   the 4th push in an hour from one session is downgraded to bell
@@ -57,7 +57,7 @@ def _session(session_type: str) -> str:
 # --- timeout / stream error -------------------------------------------------
 
 
-@pytest.mark.parametrize("session_type,tier", [("normal", "interrupt"), ("cron", "bell"), ("canary", None)])
+@pytest.mark.parametrize("session_type,tier", [("normal", "interrupt"), ("cron", "bell"), ("worker", None)])
 def test_session_timeout_tier(wired, session_type, tier):
     from sessions.manager import _broadcast_session_timeout_notification
 
@@ -67,7 +67,7 @@ def test_session_timeout_tier(wired, session_type, tier):
     assert got == ([] if tier is None else [("sessions.timeout", tier)])
 
 
-@pytest.mark.parametrize("session_type,tier", [("normal", "interrupt"), ("worker", None), ("canary", None)])
+@pytest.mark.parametrize("session_type,tier", [("normal", "interrupt"), ("worker", None)])
 def test_stream_error_tier(wired, session_type, tier):
     from core.agent import _end_turn_on_stream_error
 
