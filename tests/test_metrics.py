@@ -124,18 +124,6 @@ def test_compute_reflect_latency_percentiles():
     assert r.reflect_latency_p95 >= r.reflect_latency_p50
 
 
-def test_compute_confidence_mean_by_verdict():
-    sid = db.create_session(title="metrics-conf")
-    _seed_pm(sid, verdict="pass", confidence=0.9)
-    _seed_pm(sid, verdict="pass", confidence=0.7)
-    _seed_pm(sid, verdict="retry", failure_cause="scout", confidence=0.5)
-    r = compute(days=1)
-    # Not guaranteed to isolate just our seeded rows from other tests,
-    # but confidence_mean_by_verdict should exist for pass + retry.
-    assert "pass" in r.confidence_mean_by_verdict
-    assert 0 <= r.confidence_mean_by_verdict["pass"] <= 1
-
-
 def test_compute_captures_signal_snapshot():
     # Seed a fresh signal and confirm it appears in the (non-windowed) snapshot.
     db.delete_signal("skill", "metrics-sig-fresh")

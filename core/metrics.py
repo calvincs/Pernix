@@ -18,7 +18,6 @@ from collections import Counter
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
 
-from db import models as db
 from db.database import connect_sessions
 
 
@@ -37,7 +36,6 @@ class MetricsReport:
     deliverables_status: dict = field(default_factory=dict)  # status -> count
     reflect_latency_p50: float = 0.0
     reflect_latency_p95: float = 0.0
-    confidence_mean_by_verdict: dict = field(default_factory=dict)
     signals_total: int = 0
     signals_by_type: dict = field(default_factory=dict)  # type -> count
     signals_failures: int = 0  # tools/skills with at least one failure
@@ -55,7 +53,6 @@ class MetricsReport:
             "deliverables_status": dict(self.deliverables_status),
             "reflect_latency_p50": self.reflect_latency_p50,
             "reflect_latency_p95": self.reflect_latency_p95,
-            "confidence_mean_by_verdict": dict(self.confidence_mean_by_verdict),
             "signals_total": self.signals_total,
             "signals_by_type": dict(self.signals_by_type),
             "signals_failures": self.signals_failures,
@@ -100,7 +97,6 @@ def compute(since_iso: str | None = None, until_iso: str | None = None, days: in
         deliv_status = Counter()
         deliv_total = 0
         latencies: list[int] = []
-        conf_by_verdict: dict[str, list[float]] = {}
 
         for r in rows:
             v = r["verdict"] or "unknown"
@@ -113,12 +109,6 @@ def compute(since_iso: str | None = None, until_iso: str | None = None, days: in
                 modes[r["execution_mode"]] += 1
             if r["reflect_latency_ms"] is not None:
                 latencies.append(int(r["reflect_latency_ms"]))
-            try:
-                conf = float(r["confidence"]) if r["confidence"] is not None else None
-            except (TypeError, ValueError):
-                conf = None
-            if conf is not None:
-                conf_by_verdict.setdefault(v, []).append(conf)
 
             # Deliverables from payload
             try:
@@ -139,9 +129,6 @@ def compute(since_iso: str | None = None, until_iso: str | None = None, days: in
         if latencies:
             report.reflect_latency_p50 = float(statistics.median(latencies))
             report.reflect_latency_p95 = float(_percentile(latencies, 95))
-        report.confidence_mean_by_verdict = {
-            v: round(statistics.mean(cs), 3) for v, cs in conf_by_verdict.items() if cs
-        }
 
         # --- Performance snapshot (tool/skill counters, not windowed) ---
         sig_rows = conn.execute("SELECT * FROM scout_signals WHERE signal_type IN ('tool', 'skill')").fetchall()
@@ -154,32 +141,6 @@ def compute(since_iso: str | None = None, until_iso: str | None = None, days: in
         report.signals_by_type = dict(by_type)
 
     return report
-
-
-def grader_agreement(since_iso: str | None = None) -> dict:
-    """How often the reflect grader and the user reached the same conclusion.
-
-    Over post-mortems carrying a user signal: `pass` agrees with a thumbs-up,
-    any non-pass verdict agrees with a thumbs-down. That is the grader's own
-    report card, and it is the number that decides whether self-grading can be
-    trusted at all — a loop whose verifier disagrees with the human half the
-    time is not measuring quality, it is generating noise.
-
-    Returns {"agreement": float, "n": int}. With no signals yet the answer is
-    an honest zero over n=0; read the share only once n is worth reading.
-    """
-    # An 'unchecked' row claimed no outcome, so it neither agrees nor disagrees.
-    rows = [r for r in db.post_mortems_with_user_signal(since_iso) if r.get("verdict") != "unchecked"]
-    n = len(rows)
-    if not n:
-        return {"agreement": 0.0, "n": 0}
-    agreed = 0
-    for r in rows:
-        verdict = str(r.get("verdict") or "")
-        signal = str(r.get("user_signal") or "")
-        if (verdict == "pass" and signal == "up") or (verdict != "pass" and signal == "down"):
-            agreed += 1
-    return {"agreement": round(agreed / n, 4), "n": n}
 
 
 def _percentile(values: list[int | float], p: int) -> float:
@@ -217,11 +178,8 @@ def format_report(report: MetricsReport) -> str:
             lines.append(
                 "  Failure causes: " + _fmt_dist(report.failure_causes, sum(report.failure_causes.values()), pad=1)
             )
-        if report.confidence_mean_by_verdict:
-            conf_str = ", ".join(f"{v}={c:.2f}" for v, c in sorted(report.confidence_mean_by_verdict.items()))
-            lines.append(f"  Mean confidence by verdict: {conf_str}")
         lines.append(
-            f"  Reflect latency: p50={report.reflect_latency_p50:.0f}ms " f"p95={report.reflect_latency_p95:.0f}ms"
+            f"  Reflect latency: p50={report.reflect_latency_p50:.0f}ms p95={report.reflect_latency_p95:.0f}ms"
         )
     lines.append("")
 
