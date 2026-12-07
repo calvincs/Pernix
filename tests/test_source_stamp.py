@@ -60,3 +60,10 @@ def test_other_shell_output_is_never_stamped():
     assert stamp("bash", {"command": "ls docs"}, "a.md\n", now=_NOW) == ""
     # a non-markdown file with a dated status header is a document
     assert "2026-11-30" in stamp("bash", {"command": "cat STATUS.txt"}, dated, now=_NOW)
+
+
+def test_month_only_date_is_the_fallback():
+    body = "# Plan\nStatus (after the 2026-11 overhaul; body from 2026-07):\n- item"
+    assert "written in 2026-11 or earlier" in stamp("bash", {"command": "head -40 docs/dev/plan.md"}, body, _NOW)
+    # A full date still wins over a month.
+    assert "on 2026-10-05" in stamp("file_read", {"path": "docs/x.md"}, "Updated 2026-10-05, 2026-11 rework", _NOW)

@@ -33,6 +33,9 @@ _HEADER_LINES = 30
 _SHELL_READ_RE = re.compile(r"^\s*(?:cat|head|tail|less|bat|sed\s+-n)\b(?P<rest>[^|;&<>`$()]*)$")
 _MD_OPERAND_RE = re.compile(r"(?:^|\s)['\"]?([^\s'\"]+\.md)['\"]?(?=\s|$)", re.IGNORECASE)
 _DATE_RE = re.compile(r"\b(20\d{2}-\d{2}-\d{2})\b")
+# Month-only dates ("after the 2026-12 overhaul"): the fallback when a
+# document carries no full date, so the note still names a time.
+_MONTH_RE = re.compile(r"\b(20\d{2})-(0[1-9]|1[0-2])\b(?!-\d)")
 _EPOCH_RE = re.compile(r"@(1\d{9})\b")
 
 
@@ -43,9 +46,17 @@ def _parse(d: str) -> date | None:
         return None
 
 
-def _when(d: date | None, today: date) -> str:
+def _month_fallback(text: str, today: date) -> date | None:
+    months = [date(int(y), int(m), 1) for y, m in _MONTH_RE.findall(text)]
+    months = [d for d in months if d <= today]
+    return max(months) if months else None
+
+
+def _when(d: date | None, today: date, month_only: bool = False) -> str:
     if d is None:
         return "at an earlier date"
+    if month_only:
+        return f"in {d.strftime('%Y-%m')} or earlier"
     days = (today - d).days
     if days <= 0:
         return f"on {d.isoformat()}"
@@ -72,7 +83,9 @@ def stamp(tool_name: str, args: dict | None, content: str, now: float | None = N
             return _line("document", _when(_parse(m.group(1)), today))
         if _DOC_PATH_RE.search(path):
             dates = [d for d in (_parse(x) for x in _DATE_RE.findall(head)) if d and d <= today]
-            return _line("document", _when(max(dates) if dates else None, today))
+            if dates:
+                return _line("document", _when(max(dates), today))
+            return _line("document", _when(_month_fallback(head, today), today, month_only=True))
         return ""
     if tool_name == "bash":
         command = str((args or {}).get("command") or "")
@@ -85,7 +98,9 @@ def stamp(tool_name: str, args: dict | None, content: str, now: float | None = N
             return _line("document", _when(_parse(h.group(1)), today))
         if _MD_OPERAND_RE.search(m.group("rest")):
             dates = [d for d in (_parse(x) for x in _DATE_RE.findall(head)) if d and d <= today]
-            return _line("document", _when(max(dates) if dates else None, today))
+            if dates:
+                return _line("document", _when(max(dates), today))
+            return _line("document", _when(_month_fallback(head, today), today, month_only=True))
         return ""
     if tool_name in _MEMORY_TOOLS:
         found: list[date] = [datetime.fromtimestamp(int(e), timezone.utc).date() for e in _EPOCH_RE.findall(content)]
