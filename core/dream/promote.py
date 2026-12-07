@@ -8,12 +8,10 @@ Mapping by kind:
                         nothing is deleted, the dream journal narrates it,
                         and the operator gets at most one notification per
                         day.
-  tool_pattern /
-  lesson_ineffective  → report only ("reported:report-only"). These used to
-                        mint adaptive routing hints and policies; the
-                        adaptive layer was retired in 3.2, so the finding
-                        reaches the dream report and nothing else.
-  open_question       → retired kind (historical rows only); never promoted.
+  anything else       → retired kinds (tool_pattern, lesson_ineffective,
+                        open_question): no longer generated or validated. A
+                        historical validated row leaves the queue as
+                        "reported:report-only" and nothing is written.
 
 Every promotion stamps status='promoted' + promoted_ref so a hypothesis is
 promoted exactly once, and terminal report-only rows leave the queue rather
@@ -41,13 +39,11 @@ _NO_EFFECTOR_REF = "reported:no-effector"
 # promoted_ref for a hypothesis whose evidence already produced a promotion.
 # Terminal for the same reason as _NO_EFFECTOR_REF: it must leave the queue.
 _DUPLICATE_EVIDENCE_REF = "reported:duplicate-evidence"
-# promoted_ref for a kind with no effector since the adaptive layer was
-# retired (tool_pattern, lesson_ineffective). The finding is real and stays
-# in the dream report; the marker only takes it out of the queue.
+# promoted_ref for a historical validated row of a retired kind; the marker
+# only takes it out of the queue.
 _REPORT_ONLY_REF = "reported:report-only"
 # Terminal markers do not count toward the step's promotion yield.
 _TERMINAL_NON_PROPOSAL = (_NO_EFFECTOR_REF, _DUPLICATE_EVIDENCE_REF, _REPORT_ONLY_REF)
-_REPORT_ONLY_KINDS = ("tool_pattern", "lesson_ineffective")
 
 
 async def promote_validated(limit: int = _PROMOTE_LIMIT_PER_STEP) -> int:
@@ -61,12 +57,10 @@ async def promote_validated(limit: int = _PROMOTE_LIMIT_PER_STEP) -> int:
             break
         kind = row.get("kind")
         try:
-            if kind in _REPORT_ONLY_KINDS:
-                ref = _REPORT_ONLY_REF
-            elif kind in ("contradiction", "memory_stale"):
+            if kind in ("contradiction", "memory_stale"):
                 ref = _promote_memory_review(row, applied)
             else:
-                continue  # open_question: retired kind, never promoted
+                ref = _REPORT_ONLY_REF
             if ref:
                 db.update_dream_hypothesis(row["id"], status="promoted", promoted_ref=ref)
                 # A row that reached a terminal non-proposal outcome has left

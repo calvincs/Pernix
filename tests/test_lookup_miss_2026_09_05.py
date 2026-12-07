@@ -130,28 +130,3 @@ def test_recent_tool_outcomes_reads_stamped_rows_and_skips_misses():
     assert db.recent_tool_outcomes("forget") == {"calls": 2, "failures": 1}
     assert db.recent_tool_outcomes("bash") == {"calls": 1, "failures": 1}
     assert db.recent_tool_outcomes("never") == {"calls": 0, "failures": 0}
-
-
-# ---------------------------------------------------------------------------
-# Dream replay needs a failure to replay against
-# ---------------------------------------------------------------------------
-
-
-async def test_replay_expires_when_the_cited_post_mortem_passed(monkeypatch):
-    from core.dream import validate
-
-    finished: list = []
-    monkeypatch.setattr(validate, "_evidence", lambda row: [{"type": "pm", "session_id": "s1", "id": "pm1"}])
-    monkeypatch.setattr(
-        validate.db, "get_post_mortem", lambda pid: {"id": pid, "verdict": "pass", "payload_json": "{}"}
-    )
-    monkeypatch.setattr(validate.db, "get_messages", lambda sid: [{"role": "user", "content": "do it"}])
-    monkeypatch.setattr(
-        validate, "_finish", lambda row, status, method, note: finished.append((status, method, note)) or status
-    )
-    monkeypatch.setattr(validate, "_debit_replay", lambda: pytest.fail("a replay must not be spent on a passing turn"))
-
-    out = await validate._validate_lesson_ineffective({"id": "h1"})
-
-    assert out == "expired"
-    assert finished == [("expired", "scout_replay", "cited post-mortem passed — nothing to replay against")]

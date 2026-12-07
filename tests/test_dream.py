@@ -11,7 +11,7 @@ from core.dream import run_step
 from core.dream.hypothesize import generate, is_banned_claim, is_duplicate, parse_hypotheses
 from core.dream.observe import build_pack, content_hash
 from core.dream.report import compose_report, maybe_write_report
-from core.dream.validate import parse_judge, replay_budget_left, validate_one
+from core.dream.validate import parse_judge, validate_one
 from core.llm.types import ChatResponse, TokenUsage
 from core.memory.store import MemoryStore
 from db import models as db
@@ -255,7 +255,8 @@ def _fake_pack_items():
     ]
 
 
-async def test_generate_lesson_ineffective_requires_pm_ref(store, dream_on, monkeypatch):
+async def test_generate_drops_lesson_ineffective(store, dream_on, monkeypatch):
+    """lesson_ineffective was validated by scout replay, which is removed."""
     from core.dream.observe import EvidencePack
 
     pack = EvidencePack(items=_fake_pack_items(), memory_file="pernix.config")
@@ -264,27 +265,17 @@ async def test_generate_lesson_ineffective_requires_pm_ref(store, dream_on, monk
         return pack
 
     monkeypatch.setattr("core.dream.observe.build_pack", fake_build_pack)
-    no_pm = {
-        "kind": "lesson_ineffective",
-        "statement": "The retry lesson is ignored by planning entirely, judging from memory alone.",
-        "evidence": ["M1"],
-        "confidence": 0.6,
-    }
-    with_pm = {
+    lesson = {
         "kind": "lesson_ineffective",
         "statement": "A recorded failure keeps recurring despite the stored lesson about summaries.",
         "evidence": ["P1", "M1"],
         "confidence": 0.6,
     }
-    fake = FakeLLMClient(responses=[_resp(json.dumps([no_pm, with_pm]))])
+    fake = FakeLLMClient(responses=[_resp(json.dumps([lesson]))])
     monkeypatch.setattr("core.llm.client.get_llm_client", lambda: fake)
 
-    saved = await generate(store, _never_cancelled)
-    assert saved == 1, "lesson_ineffective without a post-mortem ref is untestable and must be rejected"
-    rows = db.list_dream_hypotheses()
-    assert len(rows) == 1
-    ev = json.loads(rows[0]["evidence_json"])
-    assert any(e["type"] == "pm" and e.get("session_id") for e in ev)
+    assert await generate(store, _never_cancelled) == 0
+    assert db.list_dream_hypotheses() == []
 
 
 # ---------------------------------------------------------------------------
@@ -346,7 +337,7 @@ async def test_validate_tool_pattern_expires_now_candor_is_retired(store, dream_
     assert out == "expired" and expired == 1
     row = db.list_dream_hypotheses()[0]
     assert row["status"] == "expired"
-    assert json.loads(row["validation_json"])["method"] == "candor_retired"
+    assert json.loads(row["validation_json"])["method"] == "retired_kind"
 
 
 def test_contradiction_needs_two_memory_refs_at_parse():
@@ -484,16 +475,17 @@ async def test_tool_and_lesson_findings_are_report_only(monkeypatch):
     assert db.list_dream_hypotheses(status="validated", limit=10) == []
 
 
-async def test_replay_budget_zero_skips_lesson_hypotheses(store, dream_on, monkeypatch):
-    monkeypatch.setattr(config.settings, "dream_validation_replays_per_day", 0)
-    assert not replay_budget_left()
+async def test_pending_lesson_ineffective_expires_without_llm(store, dream_on, monkeypatch):
+    fake = FakeLLMClient()
+    monkeypatch.setattr("core.llm.client.get_llm_client", lambda: fake)
     db.add_dream_hypothesis(
         "lesson_ineffective",
         "The retry lesson does not change planning at all.",
         json.dumps([{"type": "pm", "id": "x", "session_id": "y"}]),
     )
     outcome, expired = await validate_one(store, db.list_dream_hypotheses(status="pending"), _never_cancelled)
-    assert outcome is None and expired == 0  # nothing actionable — caller falls through to generation
+    assert outcome == "expired" and expired == 1
+    assert fake.call_count == 0
 
 
 # ---------------------------------------------------------------------------

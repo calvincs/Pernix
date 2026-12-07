@@ -289,7 +289,6 @@ _SETTING_BOUNDS = {
     "kernel_max_concurrent": (1, 64),
     "large_result_bind_threshold": (1000, 10_000_000),
     "dream_hypotheses_per_cycle": (1, 20),
-    "dream_validation_replays_per_day": (0, 50),
     "dream_report_interval_days": (1, 90),
     "dream_journal_retention_days": (2, 365),
     "dream_rlm_probe_interval_days": (1, 90),

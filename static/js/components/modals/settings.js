@@ -338,11 +338,10 @@ const SECTIONS = [
     {
         title: 'Dream (Introspection)',
         tab: 'autonomy',
-        description: 'Idle-time introspection: during snooze the agent examines its own memory and post-mortems, generates typed hypotheses about itself (contradictions, stale memories, stale lessons), validates them against recorded outcomes, and writes a periodic dream report to workspace/dreams/. Hypotheses influence nothing until validated; replays/day bounds the counterfactual scout-replay spend (0 disables replay). All settings apply immediately.',
+        description: 'Idle-time introspection: during snooze the agent examines its own memory and post-mortems, generates typed hypotheses about itself (contradictions, stale memories), validates them against recorded outcomes, and writes a periodic dream report to workspace/dreams/. Hypotheses influence nothing until validated. All settings apply immediately.',
         fields: [
             { key: 'dream_enabled', label: 'Dreaming Enabled', type: 'bool' },
             { key: 'dream_hypotheses_per_cycle', label: 'Max Hypotheses / Step', type: 'number' },
-            { key: 'dream_validation_replays_per_day', label: 'Scout Replays / Day', type: 'number' },
             { key: 'dream_report_interval_days', label: 'Report Interval (days)', type: 'number' },
             { key: 'dream_journal_retention_days', label: 'Journal Retention (days)', type: 'number' },
             { key: 'dream_rlm_probe', label: 'Deep Probes (RLM)', type: 'bool' },

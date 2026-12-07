@@ -7,11 +7,9 @@ empty on failure). Two hard filters before anything is stored:
     it is exactly the conclusion class that validated poorly in production;
   - near-duplicates of ANY existing hypothesis (including refuted ones) are
     dropped, so the dreamer cannot resurrect an idea validation killed.
-Kind-specific gates on top: a contradiction must cite at least two memory
-refs (M#) — checked in parse_hypotheses — and lesson_ineffective must cite a post-mortem
-(replay validation is impossible without one). tool_pattern is no longer
-generated: it rested on Candor reliability evidence, which was retired in
-2026-10; the kind stays in db.DREAM_HYPOTHESIS_KINDS for historical rows.
+A kind-specific gate on top: a contradiction must cite at least two memory
+refs (M#), checked in parse_hypotheses. Retired kinds (RETIRED_KINDS) are
+dropped at parse; they stay in db.DREAM_HYPOTHESIS_KINDS for historical rows.
 """
 
 from __future__ import annotations
@@ -45,9 +43,10 @@ _BANNED_CLAIM_RE = re.compile(
 # Kinds still valid in the DB (historical rows) that generation no longer
 # produces. tool_pattern was evidenced by Candor's reliability ledger, which
 # is retired; a model that emits one anyway is dropped at the parse boundary.
+# lesson_ineffective was validated by scout replay, which is removed.
 # open_question was never validated or promoted: it only fed the report and
 # piled up in `pending`, so it is retired the same way.
-RETIRED_KINDS = frozenset({"tool_pattern", "open_question"})
+RETIRED_KINDS = frozenset({"tool_pattern", "open_question", "lesson_ineffective"})
 
 DREAM_PROMPT = """You are the Dream module of an agent system, examining the system's own \
 operational evidence during idle time. You generate HYPOTHESES about the system — not beliefs, \
@@ -57,15 +56,12 @@ hypotheses are cheap, missed patterns are expensive.
 Hypothesis kinds:
 - contradiction: two memory entries make incompatible claims (cite both)
 - memory_stale: a memory entry is contradicted by newer operational evidence
-- lesson_ineffective: a stored lesson exists but the failures it addresses keep happening
 
 Rules:
 - Cite evidence by ref id (e.g. ["M1", "P2"]). Cite ONLY ids present in the pack. Every \
 hypothesis needs at least one ref.
 - contradiction REQUIRES at least two distinct memory refs (M#): the two entries that \
 disagree. Post-mortems alone never make a contradiction.
-- lesson_ineffective REQUIRES at least one post-mortem ref (P#): it is tested by replaying \
-the recorded failure, so without one it is untestable — do not propose it.
 - statement must be self-contained (readable without the pack), 1-2 sentences.
 - NEVER hypothesize that something is "not configured", "missing", or "not set up" — absence \
 of configuration is not evidence of absence.
@@ -226,14 +222,6 @@ async def generate(store, is_cancelled) -> int:
             await journal(f"✗ rejected (duplicate of a seen hypothesis): {h['statement'][:160]}")
             continue
         evidence = [{**item.ref, "type": item.kind, "quote": item.render[:400]} for item in cited]
-        if h["kind"] == "lesson_ineffective" and not any(
-            e.get("type") == "pm" and e.get("session_id") for e in evidence
-        ):
-            # Untestable by construction: validation replays the recorded
-            # failure, so a lesson_ineffective claim without one only burns
-            # a validation slot before expiring.
-            await journal(f"✗ rejected (lesson_ineffective without post-mortem ref): {h['statement'][:160]}")
-            continue
         db.add_dream_hypothesis(
             kind=h["kind"],
             statement=h["statement"],
