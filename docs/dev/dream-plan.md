@@ -1,18 +1,28 @@
 # Dream integration plan — idle-time introspection over memory and post-mortems
 
-Status (current truth; the body below is the ORIGINAL 2026-07 proposal, kept for
-history — where it disagrees with this header, this header wins):
+Status (current truth, after the 2026-12 overhaul; the body below is the
+ORIGINAL 2026-07 proposal, kept for history — where it disagrees with this
+header, this header wins; the live description is docs/internals/dream.md):
 
 - LIVE as `core/dream/`, snooze Activity 14, gated on `dream_enabled`.
-- Candor is retired (2026-10): no Candor evidence, no `tool_pattern` generation
-  (the kind survives only for historical rows via `RETIRED_KINDS`).
-- The adaptive layer is retired (3.2): validated findings mint no routing hints
-  or policies. `lesson_ineffective` findings are report-only.
-- Corrections auto-apply: a validated contradiction / memory_stale finding is
-  applied at promotion (no veto window), narrated in the dream journal, with at
-  most one `dream.corrections_applied` notice per day.
-- Deep probes (`core/dream/probe.py`) and the weekly report exist but are
-  candidates for removal; see the overhaul notes when they land.
+- No Candor (retired 2026-10), no adaptive layer (retired 3.2), no scout
+  replay, no deep probe, no periodic report. Generated kinds: contradiction
+  (>= 2 memory refs) and memory_stale (>= 1). tool_pattern, lesson_ineffective
+  and open_question are retired (historical rows only).
+- Observe: seeds = entries changed since a cursor plus a backfill walk over
+  the corpus; each seed adds its top-5 recall neighbours from any file. No
+  memory items, no LLM call.
+- Dedup: evidence-key ledger (migration v49) — the sorted cited
+  file@epoch#hash set, any status; replaces statement similarity and the
+  kind+file week window.
+- Validate: structured judge (relation / verbatim quotes / loser / winner /
+  basis) with mechanical checks; only `incompatible` validates.
+- Corrections auto-apply by ARCHIVING the loser (hash-checked, restorable,
+  never in user.* files); a note only when the winner is not a memory entry.
+  One daily notice lists archived file@epoch with the restore command and a
+  metrics line.
+- Daily secret sweep: masks memory in place; workspace and sessions.db are
+  reported by path only. New memory writes are masked at the chokepoint.
 
 Every constraint cited below was verified against the working tree (file:line), not
 recalled from docs. Companion precedent: `docs/dev/candor-integration-plan.md`.

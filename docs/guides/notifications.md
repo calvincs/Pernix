@@ -67,7 +67,8 @@ Generated from `core/notices.py`. *Session types* lists where a category's tier 
 | `canary.sweep_result` | log | any other finished full sweep (all passed, or only timeouts/errors) |
 | `skills.rolled_back`, `skills.proposals_auto_applied` | log | |
 | `skills.saturated` | bell | Once per blocked proposal, one open row per skill. The skill is at its size cap, so its proposals cannot auto-apply. |
-| `dream.corrections_applied`, `dream.queue_stalled`, `dream.promotion_stalled` | log | |
+| `dream.corrections_applied`, `dream.queue_stalled`, `dream.promotion_stalled` | log | corrections: once a day, lists archived memory entries and how to restore them |
+| `dream.secrets_found` | bell | once a day at most; credential-shaped text in workspace files or chat history, by path or session id only |
 | `spaces.suggested` | log | the suggestion row in the sidebar is the surface |
 | `system.fallback_burn` | interrupt | the fallback model is carrying the load |
 | `system.embeddings_down`, `system.mcp_down` | bell | coalesce; resolve when the service is back |

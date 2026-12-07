@@ -198,18 +198,14 @@ Recursive Language Models (arXiv 2512.24601): the agent processes inputs far bey
 
 ## Dream (Introspection Add-on)
 
-Idle-time introspection: during snooze the agent examines its own memory and post-mortems; generates typed hypotheses about itself (contradictions, stale memory, ineffective lessons); validates them against recorded outcomes; and writes a periodic report to `workspace/dreams/`. Hypotheses influence nothing until validated. Each day of dreaming narrates itself into a read-only Dream journal session in the sidebar. Toggles live in Settings → Autonomy & idle work → Dream (Introspection); all apply hot. How it works: [internals/dream.md](internals/dream.md).
+Idle-time introspection: during snooze the agent looks for memory entries that contradict each other or have gone stale, and a structured judge checks each finding against the live entries. A confirmed finding archives the losing entry (restorable with `scripts/memory_restore.py`; never in `user.*` files), listed in one daily notice. A daily sweep also masks credential-shaped text in memory. Each day of dreaming narrates itself into a read-only Dream journal session in the sidebar. Toggles live in Settings → Autonomy & idle work → Dream (Introspection); all apply hot. How it works: [internals/dream.md](internals/dream.md).
 
 | Setting | Default | Description |
 |---|---|---|
 | `dream_enabled` | `false` | Master switch. Off removes the dream activity from the snooze cycle entirely. |
 | `dream_hypotheses_per_cycle` | `6` | Cap on new hypotheses per dream step. |
 | `dream_max_pending` | `200` | Validation backlog cap — above it, generation pauses until validation drains. |
-| `dream_validation_replays_per_day` | `8` | Budget for counterfactual scout replays (the most expensive validation). `0` disables replay validation. |
-| `dream_report_interval_days` | `7` | Cadence for `workspace/dreams/DREAM-<date>.md` reports. |
 | `dream_journal_retention_days` | `14` | Days of Dream journal sessions kept (one per day). |
-| `dream_rlm_probe` | `false` | Deep cross-file probes over the whole memory corpus via [RLM](internals/rlm.md) — also requires `rlm_enabled`. |
-| `dream_rlm_probe_interval_days` | `7` | Minimum days between deep probes. |
 
 ---
 
@@ -603,7 +599,7 @@ These settings are advanced and rarely need adjusting. Listed here for completen
 | `backup_keep_count` | `7` | Timestamped snapshots kept in `data/backups` by the 24h backup tier. Rotation is per-artifact (DB snapshots and memory corpora rotate independently), so a restore always has a matching pair, and it counts every database snapshot in the directory whatever naming scheme wrote it — see [Storage](#storage). Clamped to 0–90 at use time; `0` disables scheduled backups (and rotation then removes nothing, rather than reading the zero as "delete what I have"). Edit it under Settings → Storage → Backup schedule. |
 | `legacy_backups_auto_rotate` | `true` | Apply `backup_keep_count` to `data/.backups` in the daily tier as well. The deploy runbook copies a database and settings file there before every deploy. Only snapshots rotation recognizes are removed; hand-named folders and files are kept. |
 | `tool_executor_workers` | `32` | Threads in the tool-call pool. Tools run on their own pool so they can never occupy asyncio's default executor, which every API route needs for its DB reads. Occupants are blocked on IO, so raising it costs memory and PIDs rather than throughput. |
-| `background_executor_workers` | `8` | Threads for long-running idle-time background work (dream deep probes, synthesis, backups, memory dedup). Small on purpose: occupants are heavyweight and idle-time-only. |
+| `background_executor_workers` | `8` | Threads for long-running idle-time background work (synthesis, backups, memory dedup). Small on purpose: occupants are heavyweight and idle-time-only. |
 
 ---
 
