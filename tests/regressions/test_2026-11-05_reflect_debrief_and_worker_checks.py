@@ -78,8 +78,8 @@ async def _drain(predicate, tries=50):
 
 
 async def test_a_failing_gate_is_still_the_retry_trigger(mgr, mock_llm_client, monkeypatch):
-    from core.gates import GateResult
-    from sessions.hooks import _apply_gate_retry
+    from core.checks import CheckResult
+    from sessions.hooks import _apply_check_retry
     from sessions.state import AgentSession
 
     sid = db.create_session(title="W", session_type="worker")
@@ -87,9 +87,9 @@ async def test_a_failing_gate_is_still_the_retry_trigger(mgr, mock_llm_client, m
     db.add_message(sid, "assistant", "Done")
     db.add_message(sid, "tool", "output")
     s = AgentSession(session_id=sid, session_type="worker")
-    gate = GateResult(name="tests", command="pytest", passed=False, exit_code=1)
+    gate = CheckResult(name="tests", command="pytest", passed=False, exit_code=1)
 
-    await _apply_gate_retry(sid, db.get_session(sid), s, [gate])
+    await _apply_check_retry(sid, db.get_session(sid), s, [gate])
     assert mock_llm_client.call_count == 0
 
     assert s.turn.reflect_retry_requested is True

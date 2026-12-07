@@ -1,15 +1,14 @@
-"""Pernix — Deterministic gates: host-observable evidence Reflect cannot
-overrule (adaptation plan 3a).
+"""Pernix — deterministic shell checks and their result type.
 
-A gate is a user-authored shell command; its exit code is the verdict. Gates
-run in FINALIZING immediately before Reflect, re-running on every reflect
-retry attempt — that is what the unchanged-watch_paths reuse guard exists
-for. A passing gate verifies only what that gate checks.
+A check is a shell command whose exit code is the verdict. Canary runs
+register theirs as scope='canary' rows and score the final workspace with
+run_checks; worker checks (core/worker_checks.py) report through the same
+CheckResult so turn close and the retry path read one shape. A passing check
+verifies only what that check runs.
 """
 
 from __future__ import annotations
 
-import hashlib
 import logging
 import os
 import re
@@ -20,20 +19,19 @@ from pathlib import Path
 
 from config import settings
 
-logger = logging.getLogger("pernix.gates")
+logger = logging.getLogger("pernix.checks")
 
 GATE_TIMEOUT_S = 120
 GATE_OUTPUT_TAIL = 4096
 
 
 @dataclass
-class GateResult:
+class CheckResult:
     name: str
     command: str
     passed: bool
     exit_code: int | None = None
     output_tail: str = ""
-    reused: bool = False  # unchanged-watch_paths guard reused a prior failure
     error: str = ""  # runner-level problem (timeout, spawn failure)
     fingerprint: str = ""
     scope: str = "session"
@@ -41,9 +39,8 @@ class GateResult:
     # resolve on this host. That is a broken gate, not failing work, and it
     # must not be graded as if the agent's turn had failed a check.
     broken: bool = False
-    # Where it ran. Reported because a gate that verifies the wrong copy of a
-    # project is the one failure mode nothing downstream can detect: reflect
-    # treats a gate as host evidence it cannot overrule.
+    # Where it ran. Reported because a check that verifies the wrong copy of
+    # a project is the one failure mode nothing downstream can detect.
     cwd: str = ""
 
     @property
@@ -67,7 +64,6 @@ class GateResult:
             "state": self.state,
             "exit_code": self.exit_code,
             "output_tail": self.output_tail[-1500:],
-            "reused": self.reused,
             "error": self.error,
             "broken": self.broken,
             "cwd": self.cwd,
@@ -160,31 +156,6 @@ def _looks_unrunnable(exit_code: int | None, output_tail: str, command: str = ""
     return False
 
 
-def _fingerprint(watch_paths: list[str], base: Path) -> str:
-    """mtime/size scan over the gate's declared watch set. Empty watch set ->
-    empty fingerprint (no reuse guard: the gate always re-runs)."""
-    if not watch_paths:
-        return ""
-    h = hashlib.sha256()
-    for raw in sorted(watch_paths):
-        p = (base / raw).resolve() if not os.path.isabs(raw) else Path(raw)
-        entries: list[Path]
-        if p.is_dir():
-            entries = sorted(q for q in p.rglob("*") if q.is_file())
-        elif p.is_file():
-            entries = [p]
-        else:
-            h.update(f"missing:{raw}".encode())
-            continue
-        for q in entries:
-            try:
-                st = q.stat()
-                h.update(f"{q}:{st.st_mtime_ns}:{st.st_size}".encode())
-            except OSError:
-                h.update(f"unstat:{q}".encode())
-    return h.hexdigest()
-
-
 def _gate_env(venv_root: Path, home: Path) -> dict:
     """Split the same way build_shell_env splits it for bash and jobs: the
     toolchain is shared, so PATH keeps pointing at the containment root's venv,
@@ -208,8 +179,8 @@ def _gate_env(venv_root: Path, home: Path) -> dict:
 def check_gate_command(command: str) -> str | None:
     """Reject a gate command that the bash tool would also reject.
 
-    A gate is agent-registerable shell that then runs unattended at every turn
-    end, so it must not be a way around the policy `bash` is subject to. The
+    A check is shell that runs unattended, so it must not be a way around the
+    policy `bash` is subject to. The
     denylist scan is applied in every shell_security_mode, including "strict":
     strict mode's allowlist is a first-word check tuned for interactive
     commands and would reject ordinary gates (`pytest -q`, `make test`), while
@@ -225,7 +196,7 @@ def check_gate_command(command: str) -> str | None:
 def resolve_gate_cwd(cwd: str, base: Path, containment: Path | None = None) -> Path:
     """Resolve a gate's working directory.
 
-    add_gate takes cwd from the model, and gates run with shell=True, so an
+    A check row carries its own cwd, and checks run with shell=True, so an
     unconstrained cwd relocates the whole policy surface (`cwd="/"`). Mirrors
     safe_read_path's rule: a relative path is taken against the session's
     working root (not the server's process cwd, which is the source tree),
@@ -280,19 +251,8 @@ def _gate_child_setup() -> None:
         pass
 
 
-def run_gates(
-    session_id: str,
-    prior: dict[str, tuple[str, "GateResult"]],
-    attempt: int,
-    session_obj=None,
-) -> list[GateResult]:
-    """Run every enabled gate for the session. Blocking — call via to_thread.
-
-    prior: {gate_name: (fingerprint, GateResult)} from earlier attempts this
-    turn. A gate that FAILED on a previous attempt with an unchanged
-    fingerprint is reused, never on the first retry (attempt <= 2 always
-    re-runs) — turns whose deliverable isn't a watched file must be able to
-    clear a stale failure by actually changing something.
+def run_checks(session_id: str, session_obj=None) -> list[CheckResult]:
+    """Run every enabled check row for the session. Blocking — call via to_thread.
 
     session_obj: the live session, when the caller already holds it. The path
     contract comes off it directly then; the manager lookup is only a fallback
@@ -304,13 +264,9 @@ def run_gates(
     rows = db.get_gates(session_id)
     if not rows:
         return []
-    # Gates run from post-hooks, outside the per-tool-call ContextVar window
-    # that execute_sync sets, so both halves of the path contract have to be
-    # read off the session directly: the workspace override (plan 1g — canary
-    # runs execute in a temp workspace and their gates must too), and the space
-    # home. Only the override was restored before, so a space session's gate
-    # ran in the global tree while every edit and every foreground test landed
-    # in the space — the gate then certified a project nobody had touched.
+    # Both halves of the path contract are read off the session: the
+    # workspace override (canary runs execute in a temp workspace and their
+    # checks must too) and the space home.
     _s = session_obj
     if _s is None:
         try:
@@ -323,38 +279,10 @@ def run_gates(
     _home = getattr(_s, "workspace_home", None)
     ws, base = roots_for_context(_override, _home)
     base.mkdir(parents=True, exist_ok=True)
-    results: list[GateResult] = []
-    for row in rows:
-        name = row["name"]
-        fp = _fingerprint(row.get("watch_paths") or [], base)
-        if attempt > 2 and fp:
-            prev = prior.get(name)
-            if prev is not None and prev[0] == fp and not prev[1].passed:
-                # The full prior state, including broken/error: reusing the
-                # exit code and output but dropping the classification turned
-                # a gate that never ran back into a FAILING check on attempt
-                # 3, forcing exactly the retries the classification prevents.
-                reused = GateResult(
-                    name=name,
-                    command=row["command"],
-                    passed=False,
-                    exit_code=prev[1].exit_code,
-                    output_tail=prev[1].output_tail,
-                    reused=True,
-                    error=prev[1].error,
-                    fingerprint=fp,
-                    scope=row.get("scope", "session"),
-                    broken=prev[1].broken,
-                    cwd=prev[1].cwd,
-                )
-                results.append(reused)
-                logger.info("Gate '%s' not re-run: no changes under watch_paths since last failure", name)
-                continue
-        results.append(_run_one(row, ws, base, fp))
-    return results
+    return [_run_one(row, ws, base, "") for row in rows]
 
 
-def _refused(row: dict, fingerprint: str, reason: str) -> GateResult:
+def _refused(row: dict, fingerprint: str, reason: str) -> CheckResult:
     """A gate that policy will not run. Refusal is a FAILURE, not a skip: an
     unrunnable gate has verified nothing, and the same clamp that blocks a pass
     on a failing gate should block one here. Gates registered before command
@@ -362,7 +290,7 @@ def _refused(row: dict, fingerprint: str, reason: str) -> GateResult:
     rather than raising, so one legacy row cannot break the whole turn-end
     sweep for every other gate in the session."""
     logger.warning("Gate '%s' refused by shell policy: %s", row.get("name"), reason)
-    return GateResult(
+    return CheckResult(
         name=row["name"],
         command=row["command"],
         passed=False,
@@ -373,11 +301,10 @@ def _refused(row: dict, fingerprint: str, reason: str) -> GateResult:
     )
 
 
-def _run_one(row: dict, workspace: Path, base: Path, fingerprint: str) -> GateResult:
+def _run_one(row: dict, workspace: Path, base: Path, fingerprint: str) -> CheckResult:
     name, command = row["name"], row["command"]
-    # Re-validate at execution time, not only at add_gate: rows persist in the
-    # DB, so gates registered before validation existed (or written by any
-    # other path into the table) would otherwise still run unchecked.
+    # Validate at execution time: rows persist in the DB, so a row written by
+    # any path into the table would otherwise run unchecked.
     blocked = check_gate_command(command)
     if blocked:
         return _refused(row, fingerprint, blocked)
@@ -413,7 +340,7 @@ def _run_one(row: dict, workspace: Path, base: Path, fingerprint: str) -> GateRe
             stdout = _read_capture(out_f)
             stderr = _read_capture(err_f)
         tail = ((stdout or "") + ("\n" + stderr if stderr else ""))[-GATE_OUTPUT_TAIL:]
-        result = GateResult(
+        result = CheckResult(
             name=name,
             command=command,
             passed=proc.returncode == 0,
@@ -425,13 +352,13 @@ def _run_one(row: dict, workspace: Path, base: Path, fingerprint: str) -> GateRe
             cwd=cwd,
         )
     except subprocess.TimeoutExpired:
-        # Kill the group, not just the shell: gates run unattended every turn,
+        # Kill the group, not just the shell: checks run unattended,
         # so a leaked child here accumulates silently.
         if proc is not None:
             from core.tools.builtin.core_tools import _kill_process_tree
 
             _kill_process_tree(proc)
-        result = GateResult(
+        result = CheckResult(
             name=name,
             command=command,
             passed=False,
@@ -444,7 +371,7 @@ def _run_one(row: dict, workspace: Path, base: Path, fingerprint: str) -> GateRe
         # The spawn itself failed — a cwd that does not exist, a command that
         # is not executable. Structured launch evidence: no exit code, no
         # output, and nothing about the work was checked.
-        result = GateResult(
+        result = CheckResult(
             name=name,
             command=command,
             passed=False,
@@ -456,7 +383,7 @@ def _run_one(row: dict, workspace: Path, base: Path, fingerprint: str) -> GateRe
     except Exception as e:
         # Anything else is ours, not the gate's: leave it a failure so it is
         # not quietly excused as a gate the user has to fix.
-        result = GateResult(
+        result = CheckResult(
             name=name,
             command=command,
             passed=False,
@@ -476,7 +403,7 @@ def _run_one(row: dict, workspace: Path, base: Path, fingerprint: str) -> GateRe
     return result
 
 
-def failing(results: list[GateResult]) -> list[GateResult]:
+def failing(results: list[CheckResult]) -> list[CheckResult]:
     """Gates that RAN and reported a failure.
 
     Broken gates are excluded on purpose: they never executed, so they are
@@ -487,105 +414,21 @@ def failing(results: list[GateResult]) -> list[GateResult]:
     return [r for r in results if not r.passed and not r.broken]
 
 
-def broken(results: list[GateResult]) -> list[GateResult]:
+def broken(results: list[CheckResult]) -> list[CheckResult]:
     """Gates that could not run at all — a gate to fix, not work to redo."""
     return [r for r in results if r.broken]
 
 
-def format_broken_notice(results: list[GateResult]) -> str:
-    """Text carried to the next turn so the agent can fix or re-register.
-
-    A broken gate is silent otherwise: it stops clamping the verdict and stops
-    forcing retries, so without this the agent would never learn that the
-    check it registered has been verifying nothing.
-    """
-    bad = broken(results)
-    if not bad:
-        return ""
-    lines = [
-        "A deterministic gate you registered could NOT RUN — it has verified "
-        "nothing. Fix the command or re-register it with remove_gate + add_gate:"
-    ]
-    for r in bad:
-        detail = r.error or (f"exit {r.exit_code}" if r.exit_code is not None else "did not start")
-        lines.append(f"- `{r.name}` ({detail}): {r.command}")
-        if r.output_tail:
-            lines.append(f"  {r.output_tail[-300:]}")
-    return "\n".join(lines)
-
-
-def format_evidence(results: list[GateResult]) -> str:
-    """The GATE EVIDENCE block appended to Reflect's evidence. Deterministic
-    facts — Reflect quotes them; the clamp in reflect_on_session enforces
-    them regardless of what the model concludes."""
-    if not results:
-        return ""
-    lines = [
-        "GATE EVIDENCE (deterministic checks; a FAILing gate means the turn CANNOT pass):",
-        "A gate marked BROKEN never ran — its command or working directory does not "
-        "resolve. That is a defect in the gate, NOT a failure of this turn's work: do "
-        "not hold it against the agent, and do not treat it as an unmet deliverable "
-        "unless registering a working gate was itself the ask. Whatever it was meant "
-        "to check is UNVERIFIED — a BROKEN gate is never evidence that it passed.",
-    ]
-    for r in results:
-        status = "PASS" if r.passed else ("BROKEN" if r.broken else "FAIL")
-        detail = f"exit={r.exit_code}" if r.exit_code is not None else (r.error or "no result")
-        reused = " [reused prior failure — watch_paths unchanged]" if r.reused else ""
-        where = f"  [cwd: {r.cwd}]" if r.cwd else ""
-        lines.append(f"- {r.name}: {status} ({detail}){reused}  cmd: {r.command}{where}")
-        if not r.passed and r.output_tail:
-            lines.append(f"  output tail:\n  {r.output_tail[-800:]}")
-    return "\n".join(lines)
-
-
-def format_retry_guidance(results: list[GateResult]) -> str:
+def format_retry_guidance(results: list[CheckResult]) -> str:
     """Failure text carried to the retry attempt via turn.reflect_lessons — the
     only channel the next attempt's scout message actually reads."""
     bad = failing(results)
     if not bad:
         return ""
-    lines = ["Deterministic gates failed — the retry must make these pass:"]
+    lines = ["Deterministic checks failed — the retry must make these pass:"]
     for r in bad:
         detail = f"exit {r.exit_code}" if r.exit_code is not None else (r.error or "failed")
         lines.append(f"- `{r.name}` ({detail}): {r.command}")
         if r.output_tail:
             lines.append(f"  {r.output_tail[-400:]}")
     return "\n".join(lines)
-
-
-@dataclass
-class GateHistory:
-    """Per-turn gate memory living on AgentSession.turn: fingerprints + last
-    results per gate.
-
-    The turn_id check is belt-and-braces now that TurnState is replaced
-    wholesale at every turn boundary — it also covers a session object built
-    outside the manager (canary harness, tests) that never gets a fresh turn.
-    """
-
-    turn_id: int | None = None
-    prior: dict[str, tuple[str, GateResult]] = field(default_factory=dict)
-
-    def reset_if_new_turn(self, turn_id: int | None) -> None:
-        if turn_id != self.turn_id:
-            self.turn_id = turn_id
-            self.prior.clear()
-
-    def record(self, results: list[GateResult]) -> None:
-        for r in results:
-            if r.fingerprint:
-                self.prior[r.name] = (r.fingerprint, r)
-
-
-def run_gates_for_turn(session_id: str, session_obj, attempt: int) -> list[GateResult]:
-    """Entry point for hooks: history tracking + execution. Blocking."""
-    if not settings.gates_enabled:
-        return []
-    turn = session_obj.turn
-    history: GateHistory = turn.gate_history or GateHistory()
-    turn.gate_history = history
-    history.reset_if_new_turn(getattr(session_obj, "current_turn_user_msg_id", None))
-    results = run_gates(session_id, history.prior, attempt, session_obj=session_obj)
-    history.record(results)
-    return results

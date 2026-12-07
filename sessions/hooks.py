@@ -1,4 +1,4 @@
-"""Pernix — Post-task hooks: auto-title, memory distillation, gates, turn close.
+"""Pernix — Post-task hooks: auto-title, memory distillation, worker checks, turn close.
 
 Every DB read here runs off the event loop. Post-hooks fire at the tail of
 each turn while other sessions are mid-stream, and several of these load the
@@ -74,30 +74,22 @@ async def run_post_task_hooks(session_id: str, emit=None, session_obj=None) -> N
     # to ~100 s, and a user's next message waits for FINALIZING to end.
     _schedule_distill(session_id, session, session_obj)
 
-    # Deterministic gates (plan 3a): run in FINALIZING immediately before
-    # Reflect, once per attempt (they re-run on every reflect retry — the
-    # unchanged-watch_paths guard exists for exactly that). Results feed the
-    # clamp inside reflect; when reflect doesn't run, a failing gate
-    # requests the retry directly.
-    gate_results: list = []
-    if settings.gates_enabled and session_obj:
-        gate_results = await _run_turn_gates(session_id, session, session_obj, emit=emit)
-
+    checks_results: list = []
     # Deterministic worker checks: they fill the result header the parent
-    # reads, and a missing named deliverable joins the gates as a failure.
+    # reads, and a missing named deliverable becomes a failing check.
     checks: dict = {}
     if session_obj and settings.worker_checks_enabled and session.get("session_type") == "worker":
-        gate_results = await _run_worker_checks(session_id, session_obj, gate_results, out=checks)
+        checks_results = await _run_worker_checks(session_id, session_obj, checks_results, out=checks)
 
-    # Turn close: one post-mortem per attempt, derived from the gates, the
-    # worker checks and the termination reason. No model call.
+    # Turn close: one post-mortem per attempt, derived from the worker checks
+    # and the termination reason. No model call.
     if session_obj:
-        await _close_turn(session_id, session_obj, gate_results, checks)
+        await _close_turn(session_id, session_obj, checks_results, checks)
 
-    # Retry on a failing gate or worker check: the only retry trigger. No
-    # model grades the turn.
-    if gate_results and session_obj:
-        await _apply_gate_retry(session_id, session, session_obj, gate_results, emit=emit)
+    # Retry on a failing worker check: the only retry trigger. No model
+    # grades the turn.
+    if checks_results and session_obj:
+        await _apply_check_retry(session_id, session, session_obj, checks_results, emit=emit)
 
 
 async def _close_turn(session_id: str, session_obj, gate_results: list, checks: dict) -> None:
@@ -422,63 +414,6 @@ async def _maybe_distill(session_id: str, session: dict) -> None:
         logger.warning("Distillation failed for %s: %s", session_id, e)
 
 
-async def _run_turn_gates(session_id: str, session: dict, session_obj, emit=None) -> list:
-    """Execute this attempt's gates (blocking runner via to_thread), persist
-    a transcript-visible eval row, emit SSE, log the outcomes to the standing
-    ledgers. Never raises."""
-    import json as _json
-
-    from core.gates import run_gates_for_turn
-
-    try:
-        attempt = session_obj.turn.reflect_count + 1
-        results = await asyncio.to_thread(run_gates_for_turn, session_id, session_obj, attempt)
-    except Exception as e:
-        logger.warning("Gate execution failed for %s: %s", session_id, e)
-        return []
-    if not results:
-        return []
-    failed = [r for r in results if not r.passed]
-
-    # A gate that could not RUN is a defect in the gate, not a failure of the
-    # turn. It no longer clamps the verdict or forces a retry (core.gates
-    # .failing excludes it), so this is the only channel that tells the agent
-    # its check has been verifying nothing — carried to the next turn's scout
-    # via reflect_lessons, the same way retry guidance travels.
-    try:
-        from core.gates import format_broken_notice
-
-        notice = format_broken_notice(results)
-        if notice:
-            existing = session_obj.turn.reflect_lessons or ""
-            if notice not in existing:
-                session_obj.turn.reflect_lessons = (existing + "\n\n" + notice).strip()
-            logger.info("Gate(s) broken for %s — notice carried to the next turn", session_id)
-    except Exception as e:
-        logger.debug("Broken-gate notice skipped for %s: %s", session_id, e)
-    try:
-        await asyncio.to_thread(
-            db.add_message,
-            session_id,
-            "eval",
-            _json.dumps({"kind": "gate", "attempt": attempt, "gates": [r.to_payload() for r in results]}),
-        )
-    except Exception as e:
-        logger.debug("Gate eval-row insert skipped: %s", e)
-    if emit:
-        emit(
-            {
-                "type": "gates.done",
-                "attempt": attempt,
-                "total": len(results),
-                "failed": len(failed),
-                "names_failed": [r.name for r in failed],
-                "names_broken": [r.name for r in results if r.broken],
-            }
-        )
-    return results
-
-
 def _same_failure_repeating(session_id: str, turn_started_iso: str | None = None) -> str | None:
     """Cross-retry circuit breaker predicate (audit P1f).
 
@@ -527,24 +462,24 @@ def _same_failure_repeating(session_id: str, turn_started_iso: str | None = None
     return f"cause={a.get('failure_cause')}: {ta[:160]}"
 
 
-async def _apply_gate_retry(session_id: str, session: dict, session_obj, gate_results, emit=None) -> None:
-    """A failing gate or worker check requests a retry, up to the retry cap.
+async def _apply_check_retry(session_id: str, session: dict, session_obj, check_results, emit=None) -> None:
+    """A failing worker check requests a retry, up to the retry cap.
 
     AWAITING_USER and errored turns get none: waiting on a human is a
     legitimate block, and an errored turn lacks reliable evidence. When the
     last two attempts of this turn failed the same way, the third is not
     run (circuit breaker): it would repeat the failure, not correct it."""
-    from core.gates import failing, format_retry_guidance
+    from core.checks import failing, format_retry_guidance
     from sessions import state_v2 as sv2
 
-    bad = failing(gate_results)
+    bad = failing(check_results)
     if not bad:
         return
     try:
         if sv2._current_state(session_obj) is sv2.SessionStateV2.AWAITING_USER:
             return
     except Exception as e:
-        logger.debug("gate retry state probe failed for %s: %s", session_id, e)
+        logger.debug("check retry state probe failed for %s: %s", session_id, e)
     if getattr(session_obj, "error", None):
         return
     turn = session_obj.turn
@@ -552,7 +487,7 @@ async def _apply_gate_retry(session_id: str, session: dict, session_obj, gate_re
         settings.reflect_max_retries_worker if session.get("session_type") == "worker" else settings.reflect_max_retries
     )
     if turn.reflect_count >= max_retries:
-        logger.info("Gates failing for %s but retry cap reached (%d)", session_id, turn.reflect_count)
+        logger.info("Checks failing for %s but retry cap reached (%d)", session_id, turn.reflect_count)
         if emit:
             emit({"type": "reflect.exhausted", "attempts": turn.reflect_count, "max": max_retries, "last_result": ""})
         return
@@ -581,11 +516,11 @@ async def _apply_gate_retry(session_id: str, session: dict, session_obj, gate_re
                 logger.debug("Circuit-breaker notice insert skipped: %s", e)
             return
     turn.reflect_count += 1
-    guidance = format_retry_guidance(gate_results)
+    guidance = format_retry_guidance(check_results)
     turn.reflect_lessons = ((turn.reflect_lessons or "") + "\n\n" + guidance).strip()
     turn.reflect_retry_requested = True
     names = ", ".join(g.name for g in bad)
-    logger.info("Gate retry: requesting retry #%d for %s (%s failing)", turn.reflect_count, session_id, names)
+    logger.info("Check retry: requesting retry #%d for %s (%s failing)", turn.reflect_count, session_id, names)
     if emit:
         emit(
             {

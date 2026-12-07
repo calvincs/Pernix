@@ -5218,16 +5218,6 @@ function handleEvent(event) {
         updateStatus('');
     }
 
-    else if (type === 'gates.done') {
-        const failed = event.failed || 0;
-        if (failed) {
-            appendMessage('system',
-                `Gates: ${failed}/${event.total} failed — ${(event.names_failed || []).join(', ')}`);
-        } else if (event.total) {
-            updateStatus(`Gates: ${event.total} passed`);
-        }
-    }
-
     else if (type === 'goal.budget_exceeded') {
         appendMessage('system', `Goal budget exceeded (${event.reason || 'budget'}) — ending turn.`);
     }

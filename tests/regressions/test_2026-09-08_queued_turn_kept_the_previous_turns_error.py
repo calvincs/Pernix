@@ -120,11 +120,11 @@ async def test_a_queued_turn_after_a_failed_one_starts_clean(mgr, monkeypatch):
     # The real guards: both now reach past `if session_obj.error`.
     session_row = db.get_session(sid)
     session.turn = _TripTurn()
-    from core.gates import GateResult
+    from core.checks import CheckResult
 
-    failing = GateResult(name="t", command="false", passed=False, exit_code=1)
+    failing = CheckResult(name="t", command="false", passed=False, exit_code=1)
     with pytest.raises(_GuardPassed):
-        await hooks_mod._apply_gate_retry(sid, session_row, session, [failing])
+        await hooks_mod._apply_check_retry(sid, session_row, session, [failing])
 
 
 async def test_the_error_does_not_propagate_down_three_queued_turns(mgr):

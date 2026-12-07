@@ -83,11 +83,10 @@ const EVENT_TYPES = [
     'dialog.answered', 'dialog.dismissed', 'dialog.notification',
     // Browse (visible web-tool activity)
     'browse.start', 'browse.done',
-    // Deterministic retries (gates, worker checks)
+    // Deterministic retries (worker checks)
     'reflect.retry', 'reflect.exhausted', 'reflect.circuit_breaker',
-    // Eval (autonomous evaluation pass) + goal gates
+    // Eval (autonomous evaluation pass)
     'eval.start', 'eval.pass', 'eval.done', 'eval.retry', 'eval.exhausted',
-    'gates.done',
     // Snooze (idle-time consolidation)
     'snooze.start', 'snooze.activity', 'snooze.done',
     // Model switches (mid-turn override + scout-routed pill)

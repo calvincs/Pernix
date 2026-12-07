@@ -146,7 +146,6 @@ async def test_turn_end_does_not_wait_for_distill(monkeypatch):
         await release.wait()
 
     monkeypatch.setattr(hooks, "_maybe_distill", _slow)
-    monkeypatch.setattr("config.settings.gates_enabled", False)
     from db import models as db
 
     sid = db.create_session(title="Named")

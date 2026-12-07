@@ -52,7 +52,7 @@ def _emit_backend_alert(category: str, title: str, body: str) -> None:
 # is running. We run Playwright natively on the FastAPI loop using async_api,
 # and bridge from the executor's worker thread (where sync tool functions
 # execute) via asyncio.run_coroutine_threadsafe — the same pattern used by
-# the evaluation, model_mgmt, scheduling, and orchestration extensions.
+# the model_mgmt, scheduling, and orchestration extensions.
 # ---------------------------------------------------------------------------
 
 _browser = None  # Playwright async Browser instance (lives on _browser_loop)

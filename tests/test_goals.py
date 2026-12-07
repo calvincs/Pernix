@@ -61,7 +61,6 @@ def test_reconcile_orphan_goals():
 def test_goal_tools_lifecycle(monkeypatch):
     from core.tools.builtin.goal_tools import goal_complete, goal_create, goal_status, goal_update
 
-    monkeypatch.setattr("config.settings.gates_enabled", False)
     sid = db.create_session(title="tools")
     ctx = {"session_id": sid}
 
@@ -77,75 +76,6 @@ def test_goal_tools_lifecycle(monkeypatch):
 
     assert "completed" in goal_complete(summary="done", _context=ctx)
     assert "No live goal" in goal_status(_context=ctx)
-
-
-def test_goal_complete_refused_on_failing_gate(monkeypatch):
-    from core.tools.builtin.goal_tools import goal_complete, goal_create
-
-    monkeypatch.setattr("config.settings.gates_enabled", True)
-    from core.tools.paths import workspace
-
-    workspace().mkdir(parents=True, exist_ok=True)
-    sid = db.create_session(title="gated")
-    ctx = {"session_id": sid}
-    goal_create("goal guarded by a deterministic gate", _context=ctx)
-    db.add_gate(sid, "must-pass", "exit 1", scope="goal")
-
-    out = goal_complete(_context=ctx)
-    assert out.startswith("Error:") and "must-pass" in out
-    assert db.get_active_goal(sid) is not None  # still live
-
-    db.add_gate(sid, "must-pass", "true", scope="goal")  # upsert to passing
-    assert "completed" in goal_complete(_context=ctx)
-
-
-def test_goal_complete_gates_honor_workspace_override(monkeypatch, tmp_path):
-    """goal_complete must resolve the workspace the way core.gates does: a
-    session with a workspace_override (canary run, isolated task) runs its
-    gates there, not in the shared global workspace."""
-    import core.tools.builtin.goal_tools as gt
-    from core.tools.paths import workspace
-
-    monkeypatch.setattr("config.settings.gates_enabled", True)
-    workspace().mkdir(parents=True, exist_ok=True)
-    ws = tmp_path / "override-ws"
-    ws.mkdir()
-    (ws / "override-marker.txt").write_text("here")
-
-    sid = db.create_session(title="override")
-    ctx = {"session_id": sid}
-    gt.goal_create("goal whose gates must run in the overridden workspace", _context=ctx)
-    # Passes only when the gate's cwd is the override workspace.
-    db.add_gate(sid, "cwd-check", "test -f override-marker.txt", scope="goal")
-
-    # No override anywhere -> global workspace -> the gate fails.
-    monkeypatch.setattr(gt, "_session", lambda _c: None)
-    out = gt.goal_complete(_context=ctx)
-    assert out.startswith("Error:") and "cwd-check" in out
-
-    # Override carried on the tool context is honored.
-    assert "completed" in gt.goal_complete(_context={**ctx, "workspace_override": str(ws)})
-
-
-def test_goal_complete_prefers_live_session_workspace_override(monkeypatch, tmp_path):
-    import core.tools.builtin.goal_tools as gt
-    from core.tools.paths import workspace
-
-    monkeypatch.setattr("config.settings.gates_enabled", True)
-    workspace().mkdir(parents=True, exist_ok=True)
-    ws = tmp_path / "live-ws"
-    ws.mkdir()
-    (ws / "override-marker.txt").write_text("here")
-
-    sid = db.create_session(title="live-override")
-    ctx = {"session_id": sid}
-    gt.goal_create("goal completed from a session with a live override", _context=ctx)
-    db.add_gate(sid, "cwd-check", "test -f override-marker.txt", scope="goal")
-
-    live = SimpleNamespace(workspace_override=str(ws), active_goal_id=1)
-    monkeypatch.setattr(gt, "_session", lambda _c: live)
-    assert "completed" in gt.goal_complete(_context=ctx)
-    assert live.active_goal_id is None
 
 
 # ---------------------------------------------------------------------------
@@ -295,3 +225,15 @@ def test_goal_block_and_burn(monkeypatch):
 
     monkeypatch.setattr("config.settings.goals_enabled", False)
     assert _build_goal_block(sid) == ""
+
+
+def test_goal_complete_runs_no_shell_checks():
+    """Gates are gone: goal_complete is the only finish and runs nothing."""
+    from core.tools.builtin import goal_tools
+
+    sid = db.create_session(title="no gates")
+    ctx = {"session_id": sid}
+    goal_tools.goal_create("ship the release notes for this week", _context=ctx)
+    db.add_gate(sid, "leftover", "exit 1", scope="goal")  # a stale row is ignored
+    assert "completed" in goal_tools.goal_complete(_context=ctx)
+    assert not hasattr(goal_tools, "_gate_roots")

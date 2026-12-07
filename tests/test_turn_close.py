@@ -3,7 +3,7 @@ model call, and the readers that consume it."""
 
 import json
 
-from core.gates import GateResult
+from core.checks import CheckResult
 from db import models as db
 
 
@@ -16,8 +16,8 @@ def _turn():
     return sid, uid, aid
 
 
-def _gate(passed: bool) -> GateResult:
-    return GateResult(name="unit", command="pytest -q", passed=passed, exit_code=0 if passed else 1)
+def _gate(passed: bool) -> CheckResult:
+    return CheckResult(name="unit", command="pytest -q", passed=passed, exit_code=0 if passed else 1)
 
 
 def test_derive_outcome_from_code_checkable_evidence():
@@ -98,7 +98,6 @@ async def test_post_task_hooks_write_the_turn_close_row(monkeypatch):
     from sessions import hooks
     from sessions.state import AgentSession
 
-    monkeypatch.setattr("config.settings.gates_enabled", False)
     monkeypatch.setattr(hooks, "_schedule_distill", lambda *a, **k: None)
     sid, uid, _ = _turn()
     db.update_session(sid, title="Named")

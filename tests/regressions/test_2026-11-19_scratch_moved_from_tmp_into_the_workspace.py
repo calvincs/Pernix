@@ -63,7 +63,7 @@ def test_bash_runs_with_tmpdir_in_the_workspace_and_mktemp_lands_there(ws):
 
 
 def test_jobs_terminals_and_gates_get_the_same_scratch(ws):
-    from core.gates import _gate_env
+    from core.checks import _gate_env
 
     assert paths.build_shell_env(ws, ws)["TMPDIR"] == str(ws / "tmp")
     # A space session still shares the global scratch folder.

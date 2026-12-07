@@ -477,11 +477,7 @@ class Settings:
     # (a refusal) until the turn's grade confirms it.
     distill_cap_asserted_prohibitions: bool = True
 
-    # --- Gates / goals (long-running work, plan Phase 3) ---
-    # Deterministic gates: user-authored shell checks that run before
-    # Reflect; a failing gate mechanically clamps a pass verdict to retry.
-    # A passing gate verifies only what that gate checks.
-    gates_enabled: bool = False
+    # --- Goals (long-running work, plan Phase 3) ---
     # Persistent cross-turn goals with budgets; only goal_complete finishes
     # one. continuation defaults are opt-in per goal (plan 3b).
     goals_enabled: bool = False

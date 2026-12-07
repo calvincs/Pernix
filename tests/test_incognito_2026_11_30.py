@@ -168,7 +168,7 @@ def test_a_search_from_the_session_leaves_no_hit_count():
 
 def test_memory_write_tools_are_refused_and_other_tools_are_not():
     assert incognito.denied_tool_names() == ["forget", "ingest", "remember", "update_memory"]
-    for name in ("schedule_job", "install_package", "mcp_add_server", "add_gate"):
+    for name in ("schedule_job", "install_package", "mcp_add_server"):
         assert incognito.tool_policy(name) == "warn"
     assert incognito.tool_policy("bash") == "shell"
     assert incognito.tool_policy("http_get") == "egress"

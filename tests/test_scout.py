@@ -296,18 +296,11 @@ def test_cache_is_gone():
 # ---------------------------------------------------------------------------
 
 
-def test_scout_prompt_injects_gate_rule_when_gates_enabled(monkeypatch):
+def test_scout_prompt_has_no_gate_rule():
     from core.scout.runner import _scout_system_prompt
 
-    monkeypatch.setattr(settings, "gates_enabled", False)
-    monkeypatch.setattr(settings, "rlm_enabled", False)
-    assert "STRUCTURAL SPECS" not in _scout_system_prompt()
-    monkeypatch.setattr(settings, "gates_enabled", True)
     prompt = _scout_system_prompt()
-    assert "STRUCTURAL SPECS" in prompt
-    assert "add_gate" in prompt
-    assert prompt.rstrip().endswith("/no_think")
-    assert prompt.index("STRUCTURAL SPECS") < prompt.index("Do NOT use <think>")
+    assert "STRUCTURAL SPECS" not in prompt and "add_gate" not in prompt
 
 
 def test_scout_prompt_has_live_state_rule():
@@ -323,11 +316,9 @@ def test_scout_prompt_has_live_state_rule():
 def test_scout_prompt_stacks_conditional_rules(monkeypatch):
     from core.scout.runner import _scout_system_prompt
 
-    monkeypatch.setattr(settings, "gates_enabled", True)
     monkeypatch.setattr(settings, "rlm_enabled", True)
     prompt = _scout_system_prompt()
     assert "RECURSIVE ANALYSIS" in prompt
-    assert "STRUCTURAL SPECS" in prompt
     assert prompt.rstrip().endswith("/no_think")
 
 

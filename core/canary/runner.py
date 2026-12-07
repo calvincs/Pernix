@@ -54,11 +54,6 @@ _POLL_INTERVAL_S = 1.0
 #     a canary can look its own answer up. The scout's preload recall is
 #     fenced at the same time (scout.runner.memory_recall_denied); memory
 #     WRITES were already denied by the denied_session_types belt.
-#   list_gates — it prints each gate's command verbatim, and a canary gate
-#     command *is* the answer key (`grep -qx '13' answer.txt`). One tool call
-#     turned every scored task into an open-book exam. Generated fixtures
-#     make this decisive: the expected value exists only inside the gate
-#     command, so the command must not be readable from inside the run.
 CANARY_TOOL_ALLOWLIST = frozenset(
     {
         "bash",
@@ -271,7 +266,7 @@ async def run_canary(
     batch_id: str | None = None,
 ) -> CanaryRunResult:
     """Execute one canary end-to-end and record its canary_runs row."""
-    from core.gates import run_gates
+    from core.checks import run_checks
     from db import models as db
     from sessions.manager import get_manager
     from sessions.state import turn_state
@@ -298,7 +293,7 @@ async def run_canary(
         # seed files and the expected answer are all different from last
         # time. The seed is the only part that gets persisted — the expected
         # value lives solely inside the gate command, which the canary
-        # session cannot read (list_gates is off CANARY_TOOL_ALLOWLIST).
+        # session cannot read (no tool lists check rows).
         if canary.generated:
             from core.canary.fixtures import generate_variant, pick_seed
 
@@ -319,8 +314,8 @@ async def run_canary(
         if canary.model:
             session.model_override = canary.model
 
-        # Gates materialize as scope="canary" rows so the in-pipeline gate
-        # hook (and the reflect clamp) exercises them like real gates.
+        # Checks are stored as scope="canary" rows and scored by run_checks
+        # once the turn ends.
         for g in canary.gates:
             db.add_gate(sid, g["name"], g["command"], watch_paths=g.get("watch_paths") or [], scope="canary")
 
@@ -337,9 +332,9 @@ async def run_canary(
 
         # Score: the canary's gates against the FINAL workspace state. This
         # is by definition the final attempt's outcome — reflect retries all
-        # happened inside the turn we just waited out. run_gates resolves the
+        # happened inside the turn we just waited out. run_checks resolves the
         # session's workspace_override itself.
-        gate_results = await asyncio.to_thread(run_gates, sid, {}, 1)
+        gate_results = await asyncio.to_thread(run_checks, sid)
         result.gate_results = [g.to_payload() for g in gate_results]
         result.passed = bool(gate_results) and all(g.passed for g in gate_results) and not result.error
         if result.seed is not None:

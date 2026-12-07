@@ -28,7 +28,7 @@ from types import SimpleNamespace
 
 import pytest
 
-from core import gates
+from core import checks as gates
 from core.tools.registry import ToolRegistry
 from db import models as db
 
@@ -58,7 +58,6 @@ def space(tmp_path, monkeypatch):
 
     monkeypatch.setattr("config.settings.workspace_dir", str(ws))
     monkeypatch.setattr("config.settings.jobs_enabled", True)
-    monkeypatch.setattr("config.settings.gates_enabled", True)
     monkeypatch.setattr("config.settings.shell_security_mode", "permissive")
 
     sid = db.create_session(title="space session")
@@ -124,9 +123,9 @@ def _job_output(space, command: str, timeout: float = 20.0) -> str:
     return started + "\n" + _run(space, "job_tail", job_id=job_id)
 
 
-def _gate(space, command: str, name: str = "check") -> gates.GateResult:
+def _gate(space, command: str, name: str = "check") -> gates.CheckResult:
     db.add_gate(space.sid, name, command, watch_paths=[], cwd="")
-    return gates.run_gates(space.sid, {}, attempt=1)[0]
+    return gates.run_checks(space.sid)[0]
 
 
 def _which(text: str) -> str:
@@ -155,29 +154,6 @@ def test_the_gate_now_agrees_with_the_foreground_shell(space):
     assert gate.passed is False, gate
     assert gates.failing([gate]) == [gate], "a gate that ran the broken tree must block the turn"
     assert gate.cwd == str(space.home), "the gate must report where it ran"
-
-
-def test_the_turn_end_sweep_takes_the_session_it_was_handed(space, monkeypatch):
-    """run_gates_for_turn already holds the live session, so the contract comes
-    off it directly instead of through a manager lookup the caller has no
-    reason to depend on."""
-    from sessions.state import TurnState
-
-    _install_manager(monkeypatch, None)  # the lookup fallback finds nothing
-    db.add_gate(space.sid, "which-tree", "cat impl/app.py", watch_paths=[], cwd="")
-    session_obj = SimpleNamespace(
-        current_turn_user_msg_id=1,
-        turn=TurnState(),
-        workspace_home=str(space.home),
-        workspace_override=None,
-    )
-
-    result = gates.run_gates_for_turn(space.sid, session_obj, attempt=1)[0]
-    assert _which(result.output_tail) == "SPACE"
-    assert result.cwd == str(space.home)
-
-
-# ── one relative name, one project ───────────────────────────────────────────
 
 
 def test_every_tool_resolves_one_relative_name_to_the_same_project(space):

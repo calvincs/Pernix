@@ -1,9 +1,9 @@
 """Pernix — turn close: the deterministic outcome of a finished turn.
 
 Every finished turn writes one post-mortem row with no model call. Its
-verdict rests on what a program can check: the deterministic gates, the
-worker checks (named deliverables, stated size budgets) and the agent loop's
-termination reason. outcome_source is 'gate'; a thumb on the turn later
+verdict rests on what a program can check: the worker checks (named
+deliverables, stated size budgets) and the agent loop's termination reason.
+A turn with neither records 'unchecked'. outcome_source is 'gate'; a thumb on the turn later
 re-stamps it 'user'. Synthesis, scout, metrics and the trust surface read
 these rows as before.
 """
@@ -43,7 +43,7 @@ def derive_outcome(
     a gate or check passed             -> pass (1.0)
     otherwise                          -> unchecked (0.0): no outcome claimed
     """
-    from core.gates import failing
+    from core.checks import failing
     from core.reflect import Deliverable, ReflectResult
 
     gates = list(gate_results or [])

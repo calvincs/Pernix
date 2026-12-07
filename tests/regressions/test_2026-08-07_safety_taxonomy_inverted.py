@@ -57,14 +57,6 @@ def _registry_with(*register_fns) -> ToolRegistry:
 # ---------------------------------------------------------------------------
 
 
-def test_add_gate_is_dangerous(monkeypatch):
-    monkeypatch.setattr("config.settings.gates_enabled", True)
-    from core.extensions.evaluation import register as eval_register
-
-    reg = _registry_with(eval_register)
-    assert reg.get("add_gate").safety_level == "dangerous"
-
-
 def test_bash_stays_caution_by_design():
     """Not an oversight. bash is the product's core utility and every
     dangerous-gated action is reachable through it, so prompting on each call
@@ -78,26 +70,6 @@ def test_bash_stays_caution_by_design():
 # ---------------------------------------------------------------------------
 # 2. No model-supplied argument can self-authorize
 # ---------------------------------------------------------------------------
-
-
-async def test_dangerous_gate_blocks_add_gate_without_server_side_approval(monkeypatch):
-    """End-to-end through the executor: no approval state on the session, so
-    the call is refused before the tool function ever runs. (This used to be
-    pinned on create_skill, retired with the skillmaker in the 2026-10 prune.)"""
-    from core.extensions.evaluation import register as eval_register
-    from core.tools.executor import _execute_single
-
-    monkeypatch.setattr("config.settings.gates_enabled", True)
-    monkeypatch.setattr("config.settings.auto_approve_dangerous", False)
-    reg = _registry_with(eval_register)
-    result = await _execute_single(
-        "add_gate",
-        {"name": "x", "command": "true", "approved": True},
-        None,
-        reg,
-    )
-    assert result.was_error
-    assert "requires explicit user approval" in result.content
 
 
 # ---------------------------------------------------------------------------
@@ -134,34 +106,11 @@ def test_bash_child_env_excludes_secrets(monkeypatch, tmp_path):
 # ---------------------------------------------------------------------------
 
 
-def test_add_gate_refuses_a_denylisted_command(monkeypatch):
-    monkeypatch.setattr("config.settings.gates_enabled", True)
-    from core.extensions.evaluation import add_gate
-    from db import models as db
-
-    sid = db.create_session(title="gate-policy")
-    out = add_gate("nasty", "sudo rm -rf /", _context={"session_id": sid})
-    assert out.startswith("Error:")
-    assert "not registered" in out
-    assert db.get_gates(sid) == []
-
-
-def test_add_gate_refuses_cwd_outside_the_workspace(monkeypatch):
-    monkeypatch.setattr("config.settings.gates_enabled", True)
-    from core.extensions.evaluation import add_gate
-    from db import models as db
-
-    sid = db.create_session(title="gate-cwd")
-    out = add_gate("escape", "true", cwd="/", _context={"session_id": sid})
-    assert out.startswith("Error:") and "workspace" in out
-    assert db.get_gates(sid) == []
-
-
 def test_gate_cwd_is_workspace_relative_not_process_relative(tmp_path, monkeypatch):
     """A relative cwd resolves against the workspace — the server's own
     process cwd is the source tree, which is exactly what containment is
     protecting."""
-    from core.gates import resolve_gate_cwd
+    from core.checks import resolve_gate_cwd
 
     ws = tmp_path / "workspace"
     (ws / "proj").mkdir(parents=True)
@@ -177,8 +126,7 @@ def test_legacy_gate_rows_are_refused_at_run_time_not_crashed(monkeypatch):
     """Rows predating registration-time validation still exist in the DB.
     _run_one refuses them (a gate that cannot run has verified nothing) while
     every other gate in the sweep still runs."""
-    monkeypatch.setattr("config.settings.gates_enabled", True)
-    from core.gates import run_gates_for_turn
+    from core.checks import run_checks
     from core.tools.paths import workspace
     from db import models as db
 
@@ -193,7 +141,7 @@ def test_legacy_gate_rows_are_refused_at_run_time_not_crashed(monkeypatch):
 
     results = {
         r.name: r
-        for r in run_gates_for_turn(sid, SimpleNamespace(current_turn_user_msg_id=1, turn=TurnState()), attempt=1)
+        for r in run_checks(sid, SimpleNamespace(workspace_override=None, workspace_home=None))
     }
     assert not results["legacy"].passed and "security policy" in results["legacy"].error
     assert not results["escapee"].passed and "workspace" in results["escapee"].error
@@ -202,11 +150,10 @@ def test_legacy_gate_rows_are_refused_at_run_time_not_crashed(monkeypatch):
 
 def test_gate_children_get_their_own_process_group(monkeypatch):
     """setsid, like bash: a timeout must be able to kill the whole tree."""
-    monkeypatch.setattr("config.settings.gates_enabled", True)
     import os
     from types import SimpleNamespace
 
-    from core.gates import run_gates_for_turn
+    from core.checks import run_checks
     from core.tools.paths import workspace
     from db import models as db
 
@@ -214,7 +161,7 @@ def test_gate_children_get_their_own_process_group(monkeypatch):
     sid = db.create_session(title="gate-pgid")
     db.add_gate(sid, "pgid", 'python3 -c "import os;print(os.getpgid(0))"')
 
-    r = run_gates_for_turn(sid, SimpleNamespace(current_turn_user_msg_id=1, turn=TurnState()), attempt=1)[0]
+    r = run_checks(sid, SimpleNamespace(workspace_override=None, workspace_home=None))[0]
     assert r.passed, r.output_tail or r.error
     # Without setsid the child would share the server's process group, and a
     # killpg on timeout would either miss the tree or hit the server itself.

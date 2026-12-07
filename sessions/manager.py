@@ -1432,7 +1432,7 @@ class SessionManager:
                 f"{goal['objective']}\n\n"
                 f"Continue working toward it, or report blockage with host-observable "
                 f"evidence — do not end the goal yourself. Use goal_complete only when "
-                f"the objective is met and its gates pass."
+                f"the objective is met and you have checked the result."
             )
 
         row = await asyncio.to_thread(

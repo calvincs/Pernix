@@ -404,10 +404,6 @@ TOOL_POLICY: dict[str, str] = {
     "remove_scheduled_job": "warn",
     "set_job_state": "warn",
     "test_job": "warn",
-    # checks that run after every later turn of any session
-    "list_gates": "allow",
-    "add_gate": "warn",
-    "remove_gate": "warn",
     "canary_status": "allow",
     # server-wide configuration
     "mcp_list_servers": "allow",
@@ -445,8 +441,6 @@ KEPT_AFTER_DELETE: dict[str, str] = {
     "remove_scheduled_job": "the removal of a scheduled job",
     "set_job_state": "a change to a scheduled job",
     "test_job": "a test run of a scheduled job",
-    "add_gate": "a check that runs after later turns",
-    "remove_gate": "the removal of a check",
     "mcp_add_server": "a tool server in the server settings",
     "mcp_remove_server": "a change to the server settings",
     "mcp_reload_server": "a change to the server settings",

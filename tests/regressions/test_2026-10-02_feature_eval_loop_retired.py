@@ -12,15 +12,14 @@ from core.extensions import BUNDLED_EXTENSIONS, load_extensions
 from core.tools.registry import ToolRegistry
 
 
-def test_planning_and_evaluate_tools_are_gone_gate_tools_stay(monkeypatch):
-    monkeypatch.setattr("config.settings.gates_enabled", True)
+def test_planning_evaluate_and_gate_tools_are_gone(monkeypatch):
     assert "core.extensions.planning" not in BUNDLED_EXTENSIONS
     reg = ToolRegistry()
     load_extensions(reg)
     for name in ("add_feature", "mark_feature_passed", "list_features", "evaluate"):
         assert reg.get(name) is None, name
     for name in ("add_gate", "list_gates", "remove_gate"):
-        assert reg.get(name) is not None, name
+        assert reg.get(name) is None, name
 
 
 def test_eval_settings_and_hook_are_gone():

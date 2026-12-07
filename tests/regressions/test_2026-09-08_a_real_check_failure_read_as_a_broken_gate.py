@@ -27,7 +27,7 @@ import os
 
 import pytest
 
-from core import gates
+from core import checks as gates
 
 
 @pytest.fixture
@@ -161,74 +161,12 @@ def test_a_real_smoke_failure_runs_and_fails(workspace):
 
 
 def test_the_three_states_stay_apart():
-    passed = gates.GateResult(name="g", command="c", passed=True, exit_code=0)
-    failed = gates.GateResult(name="g", command="c", passed=False, exit_code=1)
-    unavailable = gates.GateResult(name="g", command="c", passed=False, exit_code=127, broken=True)
+    passed = gates.CheckResult(name="g", command="c", passed=True, exit_code=0)
+    failed = gates.CheckResult(name="g", command="c", passed=False, exit_code=1)
+    unavailable = gates.CheckResult(name="g", command="c", passed=False, exit_code=127, broken=True)
     assert [r.state for r in (passed, failed, unavailable)] == ["passed", "failed", "unavailable"]
     assert gates.failing([passed, failed, unavailable]) == [failed]
     assert gates.broken([passed, failed, unavailable]) == [unavailable]
     assert unavailable.to_payload()["state"] == "unavailable"
 
 
-def test_an_unavailable_check_is_never_read_as_success():
-    unavailable = gates.GateResult(name="required-suite", command="pytest -q", passed=False, broken=True, exit_code=127)
-    evidence = gates.format_evidence([unavailable])
-    assert "BROKEN" in evidence
-    assert "UNVERIFIED" in evidence
-    assert "NOT a failure of this turn's work" in evidence
-    assert unavailable.passed is False
-
-
-# ── the reuse path keeps the whole state ────────────────────────────────────
-
-
-def test_reuse_preserves_broken(monkeypatch, workspace):
-    """attempt >= 3 reuses an unchanged failure. Copying exit_code and output
-    but not `broken` flipped a broken gate back to FAILING — the retry storm
-    the classification exists to stop, arriving two attempts later."""
-    monkeypatch.setattr("config.settings.workspace_dir", str(workspace))
-    (workspace / "impl").mkdir(exist_ok=True)
-    (workspace / "impl" / "src.py").write_text("x = 1\n")
-
-    from db import models as db
-
-    sid = "gate-reuse-session"
-    db.add_gate(sid, "cd-broken", "cd /does/not/exist && pytest -q", watch_paths=["impl"], cwd="")
-
-    first = gates.run_gates(sid, {}, attempt=1)
-    assert [g.broken for g in first] == [True]
-
-    prior = {g.name: (g.fingerprint, g) for g in first if g.fingerprint}
-    second = gates.run_gates(sid, prior, attempt=3)
-    assert [g.reused for g in second] == [True]
-    assert [g.broken for g in second] == [True]
-    assert second[0].error == first[0].error
-    assert gates.failing(second) == []
-    assert [g.name for g in gates.broken(second)] == ["cd-broken"]
-
-
-def test_reuse_still_carries_a_real_failure(monkeypatch, workspace):
-    monkeypatch.setattr("config.settings.workspace_dir", str(workspace))
-    (workspace / "impl").mkdir(exist_ok=True)
-    (workspace / "impl" / "src.py").write_text("x = 1\n")
-
-    from db import models as db
-
-    sid = "gate-reuse-real-session"
-    db.add_gate(sid, "real-fail", "echo '1 failed'; exit 1", watch_paths=["impl"], cwd="")
-
-    first = gates.run_gates(sid, {}, attempt=1)
-    assert [g.broken for g in first] == [False]
-    prior = {g.name: (g.fingerprint, g) for g in first if g.fingerprint}
-    second = gates.run_gates(sid, prior, attempt=3)
-    assert [g.reused for g in second] == [True]
-    assert [g.name for g in gates.failing(second)] == ["real-fail"]
-    assert gates.broken(second) == []
-
-
-def test_a_broken_gate_still_reaches_the_agent(workspace):
-    r = gates._run_one(_row("definitely_not_a_binary_xyz", name="impl-suite"), workspace, workspace, "")
-    notice = gates.format_broken_notice([r])
-    assert "impl-suite" in notice
-    assert "could NOT RUN" in notice
-    assert "definitely_not_a_binary_xyz" in notice

@@ -25,6 +25,5 @@ def test_kernel_rule_present_when_kernel_enabled(monkeypatch):
 def test_kernel_rule_absent_when_kernel_disabled(monkeypatch):
     monkeypatch.setattr("config.settings.session_kernel_enabled", False)
     monkeypatch.setattr("config.settings.rlm_enabled", False)
-    monkeypatch.setattr("config.settings.gates_enabled", False)
     text = _scout_system_prompt()
     assert "STATEFUL ENVIRONMENTS" not in text

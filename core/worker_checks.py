@@ -13,7 +13,7 @@ were two shapes a program can see on its own:
     (614eee2726a3, 64b7ff916658) — the mechanical `_grounding_check`. Its
     findings are recorded, not flagged: too imprecise (see run_checks).
 
-Plus the deterministic gates that already ran for the turn. Nothing here calls
+Nothing here calls
 a model. The result is written as a `reflect` row with reflect_mode="checks",
 so every existing reader (finalize stamp, get_worker_result, the parent's
 resume manifest, sibling sharing) reads it through run_scoped_reflect.
@@ -193,7 +193,7 @@ def run_checks(
     A path that only `turn_task` (this turn's follow-up) names is held to
     `turn_started` instead: the follow-up asked for it, so this run owes it.
     """
-    from core.gates import failing
+    from core.checks import failing
 
     search = list(roots or []) or [workspace]
     found: dict[str, str] = {}
@@ -328,9 +328,9 @@ def _size_budget_failures(task: str, found: dict[str, str], stale: dict[str, str
 
 def size_budget_gate(over_budget: list[str]):
     """A synthetic failing gate for a deliverable over the stated budget."""
-    from core.gates import GateResult
+    from core.checks import CheckResult
 
-    return GateResult(
+    return CheckResult(
         name="deliverable_size",
         command="size budget check",
         passed=False,
@@ -381,11 +381,11 @@ def checks_row(checks: dict) -> dict:
 def missing_deliverable_gate(missing: list[str], stale: dict[str, str] | None = None):
     """A synthetic failing gate, so a missing named file rides the existing
     deterministic retry path (_apply_gate_retry_fallback)."""
-    from core.gates import GateResult
+    from core.checks import CheckResult
 
     named = ", ".join(_describe_missing(missing, stale or {}))
 
-    return GateResult(
+    return CheckResult(
         name="deliverable_exists",
         command="test -s " + " ".join(missing),
         passed=False,

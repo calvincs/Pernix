@@ -20,8 +20,8 @@ The runner picks a fresh random seed per run and takes prompt, files and
 gates from that one call. The expected value is computed inside the
 generator and written *into the gate command literally* — it exists nowhere
 the agent can reach: not in the workspace (input files only), not in the
-prompt, and not in a tool result (``list_gates`` is off the canary
-allowlist). Only the seed is persisted, in ``gate_results_json``, which is
+prompt, and not in a tool result (no tool reads check rows). Only
+the seed is persisted, in ``gate_results_json``, which is
 enough to reproduce a failed run by hand and useless to a model that has
 memorised last week's answer.
 

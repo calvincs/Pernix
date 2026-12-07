@@ -18,7 +18,6 @@ logger = logging.getLogger("pernix.extensions")
 BUNDLED_EXTENSIONS = [
     "core.extensions.web",
     "core.extensions.orchestration",
-    "core.extensions.evaluation",
     "core.extensions.scheduling",
     "core.extensions.packages",
     "core.extensions.model_mgmt",

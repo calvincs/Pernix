@@ -890,7 +890,7 @@ def check_shell_command(command: str) -> str | None:
     agent already knows, so a refusal reads the same whichever tool it used.
 
     The two modes differ deliberately: permissive runs the denylist scan,
-    strict is a first-word allowlist. `core.gates.check_gate_command` is the
+    strict is a first-word allowlist. `core.checks.check_gate_command` is the
     third launcher and takes only the denylist half, for the reason documented
     there.
     """
@@ -1346,10 +1346,8 @@ def _prepend_acquisition_notes(output: str, metas: list[dict]) -> str:
 def _read_capture(f) -> str:
     """Preview text for one capture, with no artifact written.
 
-    core/gates.py runs its own capture pairs through this and reports a short
-    excerpt; a gate does not need a durable evidence copy of every check's
-    output, and writing one would put a file in the tool-output dir for every
-    gate run in every turn.
+    core/checks.py runs its own capture pairs through this and reports a short
+    excerpt; a check does not need a durable evidence copy of its output.
     """
     return _capture_evidence(f, "output", persist=False)[0]
 

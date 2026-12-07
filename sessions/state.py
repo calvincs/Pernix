@@ -83,7 +83,7 @@ class TurnState:
     a turn boundary and forced a spurious retry despite reflect=pass. Now a
     turn boundary is one assignment: `session.turn = TurnState()`.
 
-    Four of these fields were not fields at all: core/gates.py, sessions/hooks.py
+    Four of these fields were not fields at all: the retired gates module, sessions/hooks.py
     and the (since retired) telos anomaly hook monkey-patched them onto the AgentSession dataclass
     from outside its class body, so the object's real shape was invisible from
     its definition. tests/test_state_machine_invariants.py pins that shut.
@@ -129,10 +129,6 @@ class TurnState:
     tool_summary_attempts: list = field(default_factory=list)
 
     # --- Owned by other subsystems, declared here so the shape is visible ---
-    # core.gates.GateHistory — deterministic-gate fingerprints for this turn, so
-    # a retry can reuse a prior failure when watch_paths are unchanged. Typed
-    # Any to keep sessions/ from importing core.gates.
-    gate_history: Any = None
 
     # --- Late edits to this turn's user row ---
     # Bumped by the manager's rapid-fire combiner every time it rewrites the

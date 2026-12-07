@@ -13,13 +13,13 @@ deployment" into the project's own TASKS.md — a false claim, now in the docs.
 
 from __future__ import annotations
 
-from core import gates
+from core import checks as gates
 
 
 def _result(**kw):
     base = {"name": "impl-suite", "command": "cd impl && pytest -q", "passed": False}
     base.update(kw)
-    return gates.GateResult(**base)
+    return gates.CheckResult(**base)
 
 
 # ── a gate that could not run ────────────────────────────────────────────────
@@ -76,41 +76,3 @@ def test_a_refused_gate_is_broken_not_failing():
 # ── the agent still has to hear about it ─────────────────────────────────────
 
 
-def test_the_broken_notice_names_the_gate_and_how_to_fix_it():
-    notice = gates.format_broken_notice([_result(exit_code=2, broken=True, output_tail="can't cd to /x")])
-    assert "impl-suite" in notice
-    assert "could NOT RUN" in notice
-    assert "add_gate" in notice
-
-
-def test_no_notice_when_every_gate_ran():
-    assert gates.format_broken_notice([_result(passed=True, exit_code=0)]) == ""
-
-
-def test_reflect_evidence_tells_the_grader_not_to_blame_the_turn():
-    evidence = gates.format_evidence([_result(exit_code=2, broken=True)])
-    assert "BROKEN" in evidence
-    assert "NOT a failure of this turn's work" in evidence
-
-
-# ── the mechanism is findable ────────────────────────────────────────────────
-
-
-def test_the_empty_gate_list_points_at_add_gate_and_says_gates_are_per_session():
-    """The successor session wrote a false claim into TASKS.md because nothing
-    told it gates exist or that they do not carry across sessions."""
-    from core.extensions.evaluation import list_gates
-
-    text = list_gates(_context={"session_id": "no-such-session"})
-    assert "add_gate" in text
-    assert "per-session" in text
-
-
-def test_list_gates_is_forced_into_the_tool_surface():
-    import inspect
-
-    from core import agent
-
-    src = inspect.getsource(agent._resolve_tool_surface)
-    assert 'active.add("list_gates")' in src
-    assert "settings.gates_enabled" in src
