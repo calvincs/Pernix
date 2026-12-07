@@ -63,7 +63,7 @@ class Category:
 
 
 # Canary runs are synthetic (the Canary tab records each outcome) and a worker
-# reports to its orchestrator, so their reflect/timeout/stream-error alerts are
+# reports to its orchestrator, so their timeout/stream-error alerts are
 # not recorded at all; a background (snooze) session's go to the activity log.
 _NOT_FOR_SYNTHETIC = {"canary": "drop", "worker": "drop", "snooze": "log"}
 
@@ -74,10 +74,6 @@ CATEGORIES: dict[str, Category] = {
     "external.message": Category("bell", legacy_emit="push"),
     "external.message_urgent": Category("interrupt", legacy_urgency="high", legacy_emit="push"),
     # --- sessions: the turn stopped, or ended badly ------------------------
-    "sessions.reflect_attention": Category(
-        "interrupt", {**_NOT_FOR_SYNTHETIC, "cron": "bell"}, legacy_urgency="high", legacy_emit="push"
-    ),
-    "sessions.reflect_followup": Category("bell", _NOT_FOR_SYNTHETIC, legacy_urgency="high", legacy_emit="push"),
     "sessions.timeout": Category(
         "interrupt", {**_NOT_FOR_SYNTHETIC, "cron": "bell"}, legacy_urgency="high", legacy_emit="push"
     ),

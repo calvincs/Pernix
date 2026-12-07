@@ -38,12 +38,17 @@ def wires(monkeypatch):
 
 
 def test_default_tier_and_session_type_map():
-    assert notices.resolve_tier("sessions.reflect_attention") == "interrupt"
-    assert notices.resolve_tier("sessions.reflect_attention", "normal") == "interrupt"
-    assert notices.resolve_tier("sessions.reflect_attention", "cron") == "bell"
-    assert notices.resolve_tier("sessions.reflect_attention", "canary") == "drop"
-    assert notices.resolve_tier("sessions.reflect_attention", "worker") == "drop"
-    assert notices.resolve_tier("sessions.reflect_attention", "snooze") == "log"
+    assert notices.resolve_tier("sessions.timeout") == "interrupt"
+    assert notices.resolve_tier("sessions.timeout", "normal") == "interrupt"
+    assert notices.resolve_tier("sessions.timeout", "cron") == "bell"
+    assert notices.resolve_tier("sessions.timeout", "canary") == "drop"
+    assert notices.resolve_tier("sessions.timeout", "worker") == "drop"
+    assert notices.resolve_tier("sessions.timeout", "snooze") == "log"
+
+
+def test_reflect_notice_categories_are_gone():
+    assert "sessions.reflect_attention" not in notices.CATEGORIES
+    assert "sessions.reflect_followup" not in notices.CATEGORIES
 
 
 def test_category_override_beats_area_override_and_bad_values_are_ignored(monkeypatch):
@@ -90,7 +95,7 @@ def test_interrupt_tier_reaches_sse_and_the_bus(wires):
 
 def test_canary_session_reflect_is_recorded_nowhere(wires):
     sse, bus = wires
-    assert notices.notify("sessions.reflect_attention", "Canary: x: Needs attention", session_type="canary") == ""
+    assert notices.notify("sessions.timeout", "Canary: x: timed out", session_type="canary") == ""
     assert sse.events == [] and bus.events == []
     assert db.list_notifications("log") == []
 
