@@ -57,6 +57,8 @@ Generated from `core/notices.py`. *Session types* lists where a category's tier 
 | `sessions.timeout` | interrupt | cron → bell, snooze → log, worker → drop |
 | `sessions.goal_budget` | interrupt | cron → bell |
 | `sessions.stream_error` | interrupt | snooze → log, worker → drop |
+| `sessions.long_active`, `sessions.long_active_stale` | bell | a session busy for more than 24 hours: still working (something moved in the last 2 hours), or stale (nothing did). One open row per session, announced once per level, closed when the session comes to rest |
+| `sessions.long_active_days` | interrupt | the same session once it has been busy for 3 days or more, working or stale. Nothing is cancelled for you |
 | `jobs.failed` | interrupt | |
 | `jobs.uncertain_after_restart` | bell | |
 | `jobs.test_passed` / `jobs.test_failed` | log / bell | the Jobs tab already shows a test's result |

@@ -680,6 +680,12 @@ class SnoozeRunner:
             _announce(bus, "skill_change_sweep", "Checking skills for content changes")
             await self._rung("sweep_skill_content_changes", self._sweep_skill_content_changes())
 
+        # Activity 13b: Dream's long-session check (no LLM, so not behind the
+        # model gate below). Hourly by its own watermark; maintenance calls
+        # the same function for the hours in which no cycle runs.
+        if not self._is_cancelled() and settings.dream_enabled:
+            await self._rung("dream_long_sessions", self._dream_long_sessions())
+
         # Activity 14: Dream step — idle-time introspection (core/dream).
         # Runs independent of did_llm like refine: one bounded unit per cycle
         # (a validation OR a hypothesis-generation call), watermarked in
@@ -1743,6 +1749,14 @@ Output valid JSON only. No markdown fences. /no_think"""
 
         result = await scan()
         self._bump("space_suggestions", len(result.get("kept") or []))
+
+    async def _dream_long_sessions(self) -> None:
+        """Sessions busy for more than a day: working or stale. Read-only."""
+        from core.dream.long_sessions import check_long_sessions, live_activity_from_server
+
+        live = live_activity_from_server()
+        out = await asyncio.to_thread(check_long_sessions, live_activity=live)
+        self._bump("long_sessions_alerted", out.get("alerted", 0))
 
     async def _dream_step(self) -> None:
         """One bounded dream unit: validate a pending hypothesis or generate

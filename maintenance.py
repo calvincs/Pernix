@@ -655,6 +655,19 @@ class MaintenanceRunner:
             # name-encoded timestamp, which survives restarts.
             await self._ensure_recent_backup()
 
+            # Dream's long-session check. Snooze runs it too, but a snooze
+            # cycle is skipped while a session is busy, which is exactly
+            # when a session that has been busy for days needs reporting.
+            # The function keeps its own hourly watermark.
+            if settings.dream_enabled:
+                try:
+                    from core.dream.long_sessions import check_long_sessions, live_activity_from_server
+
+                    live = live_activity_from_server()
+                    await asyncio.to_thread(check_long_sessions, live_activity=live)
+                except Exception as e:
+                    logger.warning("Long-session check failed: %s", e)
+
         # The 24h tier is NOT here any more. It ran inside this coroutine,
         # under wait_for(TICK_TIMEOUT), with exactly one await in it — so the
         # timeout could only fire at the memory health check, and firing

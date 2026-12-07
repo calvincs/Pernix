@@ -79,6 +79,12 @@ CATEGORIES: dict[str, Category] = {
     ),
     "sessions.goal_budget": Category("interrupt", {"cron": "bell"}, legacy_urgency="high", legacy_emit="sse"),
     "sessions.stream_error": Category("interrupt", _NOT_FOR_SYNTHETIC, legacy_urgency="high"),
+    # A session busy for more than a day (core/dream/long_sessions.py): still
+    # working, or stale; an interrupt once it has been several days. One open
+    # row per session, closed when the session comes to rest.
+    "sessions.long_active": Category("bell", coalesce=True),
+    "sessions.long_active_stale": Category("bell", coalesce=True),
+    "sessions.long_active_days": Category("interrupt", coalesce=True, legacy_urgency="high"),
     # --- scheduled jobs -----------------------------------------------------
     "jobs.failed": Category("interrupt", legacy_urgency="high", legacy_emit="push"),
     "jobs.uncertain_after_restart": Category("bell", legacy_urgency="high"),

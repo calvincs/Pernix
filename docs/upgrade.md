@@ -56,6 +56,14 @@ Migrations **v50**, **v51** and **v52** run on startup. Update and restart.
   most 7 days past `worker_session_retention_days`. After that a worker is
   judged on its own (at rest and read, or past
   `worker_abandoned_after_days`). The cap is fixed, not a setting.
+- **Long-active session alert.** Dream checks once an hour, without a model
+  call, for sessions busy for more than 24 hours (or driven by a goal for
+  that long). Each gets one notice: still working (a message, tool result,
+  model call, state change, job output or worker activity in the last 2
+  hours) or stale (none). At 3 days it becomes an interrupt. Categories:
+  `sessions.long_active`, `sessions.long_active_stale`,
+  `sessions.long_active_days`. Nothing is cancelled. Off with
+  `dream_enabled`.
 - **Own workspace pages over http/https.** `http_get`, `browse_web` and the
   `browser` tool answer `/workspace/...` and `/wsview/...` URLs on Pernix's
   own address from the files the server serves for that URL, never from a
