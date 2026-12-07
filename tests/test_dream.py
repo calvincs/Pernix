@@ -175,7 +175,7 @@ async def test_build_pack_labels_and_cursors(store, dream_on):
     pack = await build_pack(store)
     ids = [i.ref_id for i in pack.items]
     assert "P1" in ids and "M1" in ids and "M2" in ids
-    assert pack.memory_file == "pernix.config"
+    assert pack.seed_cursor and pack.backfill_cursor
     assert pack.pm_high_water
     mem_ref = pack.refs_by_id()["M1"].ref
     assert mem_ref["file"] == "pernix.config" and mem_ref["hash"]
@@ -221,7 +221,7 @@ async def test_generate_saves_filters_and_advances_cursors(store, dream_on, monk
     assert {e["type"] for e in evidence} == {"memory"}
     assert all(e.get("quote") for e in evidence)
     assert db.get_snooze_state("dream_pm_cursor")
-    assert db.get_snooze_state("dream_mem_cursor") == "pernix.config"
+    assert db.get_snooze_state("dream_seed_cursor")
 
     # Second run with identical output: dedup blocks it.
     saved2 = await generate(store, _never_cancelled)
@@ -252,7 +252,7 @@ async def test_generate_drops_lesson_ineffective(store, dream_on, monkeypatch):
     """lesson_ineffective was validated by scout replay, which is removed."""
     from core.dream.observe import EvidencePack
 
-    pack = EvidencePack(items=_fake_pack_items(), memory_file="pernix.config")
+    pack = EvidencePack(items=_fake_pack_items())
 
     async def fake_build_pack(_store):
         return pack
@@ -925,3 +925,50 @@ def test_evidence_keys_backfill_for_old_rows():
     assert db.backfill_dream_evidence_keys(evidence_key_from_json) == 1
     assert db.dream_evidence_key_exists("f@1#h")
     assert db.list_dream_hypotheses()[0]["id"] == hid
+
+
+# ---------------------------------------------------------------------------
+# Observe: seeds + recall neighbours
+# ---------------------------------------------------------------------------
+
+
+def _mem_files(pack):
+    return {(i.ref["file"], i.ref["epoch"]) for i in pack.items if i.kind == "memory"}
+
+
+async def test_observe_reaches_entries_past_the_twelfth_and_across_files(store, dream_on):
+    """The old pack showed the first 12 entries of one file. Backfill now
+    walks every entry, and each seed brings neighbours from other files."""
+    for i in range(1, 21):
+        store.add_entry(f"Filler note number {i} about gardening chores and tools.", file_name="demo.big", epoch=i)
+    store.add_entry("The nightly sync job uploads the archive at three.", file_name="demo.other", epoch=500)
+    seen: set = set()
+    for _ in range(15):
+        pack = await build_pack(store)
+        seen |= _mem_files(pack)
+        pack.advance_cursors()
+        if pack.backfill_done:
+            break
+    assert ("demo.big", 1) in seen and ("demo.big", 20) in seen
+    assert db.get_snooze_state("dream_backfill_done") == "1"
+
+    # A new entry becomes a seed and pulls its neighbour from another file.
+    store.add_entry("The nightly sync job uploads the archive at four now.", file_name="demo.big", epoch=900)
+    pack = await build_pack(store)
+    assert ("demo.big", 900) in _mem_files(pack)
+    assert ("demo.other", 500) in _mem_files(pack)
+
+
+async def test_unchanged_corpus_after_backfill_makes_no_llm_call(store, dream_on, monkeypatch):
+    for i in range(1, 4):
+        store.add_entry(f"Short fact {i} about the demo service configuration.", file_name="demo.small", epoch=i)
+    fake = FakeLLMClient(responses=[_resp("[]")] * 10)
+    monkeypatch.setattr("core.llm.client.get_llm_client", lambda: fake)
+    for _ in range(5):
+        await generate(store, _never_cancelled)
+        if db.get_snooze_state("dream_backfill_done"):
+            break
+    assert db.get_snooze_state("dream_backfill_done") == "1"
+    calls = fake.call_count
+    assert await generate(store, _never_cancelled) == 0
+    assert fake.call_count == calls

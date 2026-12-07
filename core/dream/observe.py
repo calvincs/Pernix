@@ -1,8 +1,15 @@
 """Pernix — Dream observe: assemble a small, labeled evidence pack.
 
 Sources, each behind its own cursor so steps stay incremental:
-  - post_mortems newer than snooze_state[dream_pm_cursor]
-  - one memory file per step, rotated via snooze_state[dream_mem_cursor]
+  - post_mortems newer than snooze_state[dream_pm_cursor] (optional context)
+  - memory SEEDS: entries added or changed (stamp = max(epoch, updated))
+    since snooze_state[dream_seed_cursor], plus up to _BACKFILL_SEEDS older
+    entries per step walked down by snooze_state[dream_backfill_cursor]
+    until the whole corpus has been examined once (dream_backfill_done).
+    Each seed brings its top recall neighbours from ANY file
+    (store.search, hits not tracked), so contradictions across files are
+    reachable. An unchanged corpus with a finished backfill yields no memory
+    items and generation makes no LLM call.
 
 Every item gets a short ref id ([P1], [M1]...). The hypothesizer may
 cite only these ids — fabricated references die at the parse boundary.
@@ -31,7 +38,9 @@ from db import models as db
 logger = logging.getLogger("pernix.dream.observe")
 
 _PM_LIMIT = 6
-_MEMORY_ENTRY_LIMIT = 12
+_NEW_SEEDS = 3
+_BACKFILL_SEEDS = 2
+_NEIGHBOURS = 5
 _RENDER_CHAR_CAP = 300
 
 
@@ -63,8 +72,24 @@ class EvidenceItem:
 @dataclass
 class EvidencePack:
     items: list[EvidenceItem] = field(default_factory=list)
-    memory_file: str | None = None  # file sampled this step (cursor advance)
     pm_high_water: str | None = None  # max post-mortem created_at seen
+    seed_cursor: str | None = None  # next dream_seed_cursor ("stamp|file|epoch")
+    backfill_cursor: str | None = None  # next dream_backfill_cursor
+    backfill_done: bool = False
+
+    def has_memory(self) -> bool:
+        return any(i.kind == "memory" for i in self.items)
+
+    def advance_cursors(self) -> None:
+        """Persist the cursors once the step that used this pack finished."""
+        if self.pm_high_water:
+            db.set_snooze_state("dream_pm_cursor", self.pm_high_water)
+        if self.seed_cursor:
+            db.set_snooze_state("dream_seed_cursor", self.seed_cursor)
+        if self.backfill_cursor:
+            db.set_snooze_state("dream_backfill_cursor", self.backfill_cursor)
+        if self.backfill_done:
+            db.set_snooze_state("dream_backfill_done", "1")
 
     def refs_by_id(self) -> dict[str, EvidenceItem]:
         return {i.ref_id: i for i in self.items}
@@ -124,34 +149,127 @@ async def build_pack(store) -> EvidencePack:
     except Exception as e:
         logger.debug("dream observe: post-mortem gather failed: %s", e)
 
-    # --- One memory file, rotated ----------------------------------------
+    # --- Memory seeds + recall neighbours --------------------------------
     try:
-        from core.memory.format import parse_entries_from_markdown
-
-        files = sorted(f.name for f in await asyncio.to_thread(store.list_files) if f.entry_count > 0)
-        if files:
-            cursor = db.get_snooze_state("dream_mem_cursor") or ""
-            mem_file = next((n for n in files if n > cursor), files[0])
-            md = await asyncio.to_thread(store.read_file, mem_file)
-            if md:
-                entries = [e for e in parse_entries_from_markdown(mem_file, md) if not is_dream_authored(e)]
-                now = time.time()
-                for i, e in enumerate(entries[:_MEMORY_ENTRY_LIMIT], 1):
-                    age_days = max(0, int((now - e.epoch) // 86400))
-                    origin_tag = ", web-derived" if e.origin == "external" else ""
-                    pack.items.append(
-                        EvidenceItem(
-                            ref_id=f"M{i}",
-                            kind="memory",
-                            render=(
-                                f"[M{i}] (memory {mem_file}@{e.epoch}, {e.entry_type}, "
-                                f"{age_days}d old{origin_tag}) {e.content[:_RENDER_CHAR_CAP]}"
-                            ),
-                            ref={"file": mem_file, "epoch": e.epoch, "hash": content_hash(e.content)},
-                        )
-                    )
-            pack.memory_file = mem_file
+        await asyncio.to_thread(_gather_memory, store, pack)
     except Exception as e:
         logger.debug("dream observe: memory gather failed: %s", e)
 
     return pack
+
+
+def _cursor_key(stamp: int, file_name: str, epoch: int) -> str:
+    return f"{stamp:012d}|{file_name}|{epoch}"
+
+
+def _seed_rows(store) -> tuple[list[dict], list[dict], str | None, str | None, bool]:
+    """Pick this step's seeds from the index.
+
+    Returns (new_seeds, backfill_seeds, next_seed_cursor, next_backfill_cursor,
+    backfill_done). Cursors are "stamp|file|epoch" strings (zero-padded
+    stamp), compared as tuples so entries sharing a stamp are not skipped.
+    """
+    conn = store._connect()
+    try:
+        rows = conn.execute("SELECT file_name, epoch, updated, source FROM memory_fts").fetchall()
+    finally:
+        conn.close()
+    keyed = []
+    for r in rows:
+        if str(r["source"] or "").startswith("dream"):
+            continue
+        try:
+            epoch = int(r["epoch"])
+            stamp = max(epoch, int(r["updated"] or 0))
+        except (TypeError, ValueError):
+            continue
+        keyed.append((_cursor_key(stamp, r["file_name"], epoch), {"file": r["file_name"], "epoch": epoch}))
+    keyed.sort(key=lambda kv: kv[0])
+
+    seed_cursor = db.get_snooze_state("dream_seed_cursor")
+    backfill_cursor = db.get_snooze_state("dream_backfill_cursor")
+    done = bool(db.get_snooze_state("dream_backfill_done"))
+    if seed_cursor is None:
+        # First run: nothing counts as new; the whole corpus is backfill,
+        # walked from the newest end down.
+        top = keyed[-1][0] if keyed else _cursor_key(0, "", 0)
+        seed_cursor = top
+        backfill_cursor = backfill_cursor or (top + "~")  # "~" sorts after every key char
+
+    new = [(k, v) for k, v in keyed if k > seed_cursor][:_NEW_SEEDS]
+    next_seed = new[-1][0] if new else seed_cursor
+
+    back: list = []
+    next_back = backfill_cursor
+    if not done and backfill_cursor is not None:
+        older = [(k, v) for k, v in keyed if k < backfill_cursor]
+        back = older[-_BACKFILL_SEEDS:][::-1] if older else []
+        if back:
+            next_back = back[-1][0]
+        done = len(older) <= _BACKFILL_SEEDS
+    return [v for _, v in new], [v for _, v in back], next_seed, next_back, done
+
+
+def _gather_memory(store, pack: EvidencePack) -> None:
+    """Seeds plus their recall neighbours, as M# items (sync; to_thread)."""
+    from core.memory.format import parse_entries_from_markdown
+
+    new, back, next_seed, next_back, done = _seed_rows(store)
+    pack.seed_cursor, pack.backfill_cursor, pack.backfill_done = next_seed, next_back, done
+    seeds = new + back
+    if not seeds:
+        return
+
+    live_cache: dict[str, dict[int, object]] = {}
+
+    def _live(file_name: str, epoch: int):
+        if file_name not in live_cache:
+            md = store.read_file(file_name) or ""
+            live_cache[file_name] = {e.epoch: e for e in parse_entries_from_markdown(file_name, md)}
+        return live_cache[file_name].get(epoch)
+
+    seen: set[tuple[str, int]] = set()
+    now = time.time()
+
+    def _add(entry) -> None:
+        key = (entry.file_name, entry.epoch)
+        if key in seen or is_dream_authored(entry):
+            return
+        seen.add(key)
+        i = sum(1 for it in pack.items if it.kind == "memory") + 1
+        age_days = max(0, int((now - entry.epoch) // 86400))
+        origin_tag = ", web-derived" if getattr(entry, "origin", "") == "external" else ""
+        pack.items.append(
+            EvidenceItem(
+                ref_id=f"M{i}",
+                kind="memory",
+                render=(
+                    f"[M{i}] (memory {entry.file_name}@{entry.epoch}, {entry.entry_type}, "
+                    f"{age_days}d old{origin_tag}) {entry.content[:_RENDER_CHAR_CAP]}"
+                ),
+                ref={"file": entry.file_name, "epoch": entry.epoch, "hash": content_hash(entry.content)},
+            )
+        )
+
+    for seed in seeds:
+        entry = _live(seed["file"], seed["epoch"])
+        if entry is None:
+            continue
+        _add(entry)
+        try:
+            results = store.search(entry.content[:400], limit=_NEIGHBOURS + 1, _track_hits=False)
+        except Exception as e:
+            logger.debug("dream observe: neighbour search failed: %s", e)
+            continue
+        n = 0
+        for r in results:
+            if n >= _NEIGHBOURS:
+                break
+            if (r.entry.file_name, r.entry.epoch) == (entry.file_name, entry.epoch) or is_dream_authored(r.entry):
+                continue
+            # Re-read from the file so the hash and origin match what the
+            # validator will resolve.
+            live = _live(r.entry.file_name, r.entry.epoch)
+            if live is not None:
+                _add(live)
+                n += 1

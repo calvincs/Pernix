@@ -163,11 +163,13 @@ async def generate(store, is_cancelled) -> int:
     from core.dream.observe import build_pack
 
     pack = await build_pack(store)
-    if not pack.items:
-        # Nothing to dream about; still advance the memory rotation so an
-        # empty file doesn't pin the cursor forever.
-        if pack.memory_file:
-            db.set_snooze_state("dream_mem_cursor", pack.memory_file)
+    if not pack.has_memory():
+        # Every hypothesis kind needs a memory ref, so a pack without memory
+        # items cannot yield anything: no LLM call. Seed cursors still move
+        # (a seed whose entry vanished must not pin them); the post-mortem
+        # cursor stays so those post-mortems join a later pack.
+        pack.pm_high_water = None
+        pack.advance_cursors()
         return 0
     if is_cancelled():
         return 0
@@ -188,8 +190,7 @@ async def generate(store, is_cancelled) -> int:
     for item in pack.items:
         kind_counts[item.kind] = kind_counts.get(item.kind, 0) + 1
     await journal(
-        f"🌘 Dreaming over {kind_counts.get('pm', 0)} post-mortems and "
-        f"{kind_counts.get('memory', 0)} entries from '{pack.memory_file or '—'}'"
+        f"🌘 Dreaming over {kind_counts.get('pm', 0)} post-mortems and {kind_counts.get('memory', 0)} memory entries"
     )
 
     # One retry on an unparseable response: the background model's MTP tag
@@ -246,10 +247,7 @@ async def generate(store, is_cancelled) -> int:
         saved += 1
 
     # LLM call completed — advance cursors.
-    if pack.pm_high_water:
-        db.set_snooze_state("dream_pm_cursor", pack.pm_high_water)
-    if pack.memory_file:
-        db.set_snooze_state("dream_mem_cursor", pack.memory_file)
+    pack.advance_cursors()
 
     if saved:
         logger.info("dream: saved %d hypotheses (of %d candidates)", saved, len(candidates))
