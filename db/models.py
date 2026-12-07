@@ -4420,10 +4420,11 @@ def mark_post_mortems_synthesized(pm_ids: list[str]) -> int:
 # Tool/skill performance counters (observed from post-mortems)
 # ---------------------------------------------------------------------------
 #
-# One row per (signal_type, subject). Snooze upserts these based on
-# post_mortems aggregation. Displayed in Skills and Tools UI sections.
+# One row per (signal_type, subject). Snooze upserts the "tool" rows from the
+# per-call tool summary on each post-mortem; the Tools panel displays them.
 #
-# Active signal_types: "tool" and "skill".
+# Active signal_types: "tool" (plus the aggregate "forced_followup" row).
+# "skill" rows were counted from turn verdicts and went in migration v52.
 # "execution_mode" rows may exist from prior runs — ignored going forward.
 
 

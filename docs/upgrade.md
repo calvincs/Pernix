@@ -8,7 +8,7 @@ For the full list of changes by date, see [changelog.md](changelog.md). For DB s
 
 ## Upcoming: reflect grade and canaries removed (unreleased)
 
-Migrations **v50** and **v51** run on startup. Update and restart.
+Migrations **v50**, **v51** and **v52** run on startup. Update and restart.
 
 - **No model grades turns any more.** Every finished turn writes one
   post-mortem from worker checks and how the agent loop ended
@@ -29,6 +29,11 @@ Migrations **v50** and **v51** run on startup. Update and restart.
   categories, per-model and skill win/loss counting from post-mortems (and
   scout's `[MODEL ROUTING INTEL]` brief), and the Trust tab's grader-agreement
   and outcome-source figures.
+- **The Skills panel shows no use or failure counts.** They were counted from
+  turn verdicts and stopped changing when the grade was removed. Migration
+  v52 deletes the stored skill counters, and `GET /api/skills` no longer
+  returns `performance`. Tool counts in the Tools panel are measured per call
+  and are unchanged.
 - **Per-session gates are gone:** the `add_gate`, `list_gates` and
   `remove_gate` tools, the turn-end gate hook, the `gates.done` event, the
   gate check in `goal_complete`, the gate runner and

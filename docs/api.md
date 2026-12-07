@@ -895,7 +895,7 @@ POST /api/storage/optimize
 ```
 GET /api/skills
 ```
-Returns metadata for all installed skills (name, description, tags, version, enabled state).
+Returns metadata for all installed skills (name, description, tags, version, enabled state). There is no `performance` field any more: skill use and failure counts were counted from turn verdicts and were removed with them.
 
 ### Get a Skill
 ```

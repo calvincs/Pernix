@@ -35,19 +35,18 @@ async def list_skills():
 
 
 def _list_skills():
-    """List all installed skills with metadata, enabled state, and performance."""
-    from core.signals import from_row
+    """List all installed skills with metadata and enabled state.
+
+    No use or failure counts: they were counted from turn verdicts, which no
+    longer exist, and nothing else records which skill a turn loaded. A frozen
+    number shown as live is worse than none (the rows went in migration v52).
+    """
     from core.skills.registry import get_skill_registry
     from db import models as db
 
     reg = get_skill_registry()
     reg.rescan(Path(settings.skills_dir))
     skills = reg.all_skills()
-
-    # Batch-load performance counters for all skills
-    skill_names = [s.name for s in skills]
-    perf_rows = db.get_signals_by_subjects([("skill", n) for n in skill_names])
-    perf_map = {r["subject"]: from_row(r).to_display() for r in perf_rows}
 
     # Batch-load pending-proposal counts so the UI can flag rows without
     # an N+1 query. Skills with no pending proposals are simply absent
@@ -72,7 +71,6 @@ def _list_skills():
                 "has_references": "references" in resources,
                 "has_assets": "assets" in resources,
                 "resources": resources,
-                "performance": perf_map.get(s.name),  # None if no observations yet
                 "pending_proposals_count": pending_counts.get(s.name, 0),
             }
         )

@@ -1448,6 +1448,16 @@ MIGRATIONS: list[tuple[int, str, list[str]]] = [
                  AND json_extract(content, '$.kind') = 'gate'""",
         ],
     ),
+    (
+        52,
+        "delete the skill use and failure counters nothing updates any more",
+        [
+            # Counted from turn verdicts until the model grade was removed.
+            # The Skills panel showed them as live. Tool counters are still
+            # measured per call and stay.
+            "DELETE FROM scout_signals WHERE signal_type = 'skill'",
+        ],
+    ),
 ]
 
 

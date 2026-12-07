@@ -1,8 +1,9 @@
-"""Pernix — Tool/skill performance dataclass.
+"""Pernix — Tool performance dataclass.
 
-Snooze writes success/failure counters via db.upsert_signal; the Skills and
-Tools UI sections read them for display. No longer fed to scout as PREFER/AVOID
-guidance — counters are purely observational.
+Snooze writes per-tool success/failure counters via db.upsert_signal; the
+Tools panel reads them for display. Not fed to scout: the counters are
+purely observational. Skills have no such counter any more (it was counted
+from turn verdicts).
 """
 
 from __future__ import annotations

@@ -3379,16 +3379,6 @@ function _renderSkillsFiltered() {
             item.appendChild(tagsEl);
         }
 
-        if (skill.performance && skill.performance.uses > 0) {
-            const p = skill.performance;
-            const perfText = p.failures > 0
-                ? `${p.uses} uses · ⚠ ${p.failures} failure${p.failures !== 1 ? 's' : ''}`
-                : `${p.uses} uses`;
-            item.appendChild(el('div', {
-                class: `fp-perf-line${p.failures > 0 ? ' fp-perf-warn' : ''}`,
-            }, [text(perfText)]));
-        }
-
         item.addEventListener('click', () => viewSkill(skill.name));
         listEl.appendChild(item);
     }
