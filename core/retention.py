@@ -353,7 +353,8 @@ _TERMINAL_HYPOTHESIS_STATUSES = ("refuted", "expired", "archived", "promoted")
 def prune_dream_hypotheses(retention_days: int | None = None) -> int:
     """Dream hypotheses in a terminal status older than
     dream_hypothesis_retention_days. Pending and validated rows are never
-    touched — they are work, not residue."""
+    touched — they are work, not residue. Refuted and promoted rows with an
+    evidence key are kept too: they are the settled-evidence ledger."""
     days = max(int(retention_days if retention_days is not None else settings.dream_hypothesis_retention_days), 1)
     cutoff = (datetime.now(timezone.utc) - timedelta(days=days)).isoformat()
     try:

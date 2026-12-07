@@ -535,6 +535,8 @@ class Settings:
     # live box held 36, eleven older than a month, with 7 MB of messages.
     # This is the TRANSCRIPT window, and it only starts once the work has
     # reached a resting place: the result was read, or the task was abandoned.
+    # A parent that is mid-turn, paused, waiting, or was active inside this
+    # window holds its workers whatever their age.
     worker_session_retention_days: int = 30
     # The abandonment horizon. Protecting unread and non-terminal workers
     # would otherwise retain every worker forever, which is its own defect —
@@ -549,6 +551,8 @@ class Settings:
     # them; the readers cap their scans at 500 rows, so old rows also fell
     # out of dedup/evidence silently. Terminal statuses only (refuted,
     # expired, archived, promoted) — pending and validated rows are work.
+    # Refuted and promoted rows that carry an evidence key are kept at any
+    # age: the generator reads them to skip evidence it has already judged.
     dream_hypothesis_retention_days: int = 90
 
     # --- MCP (Model Context Protocol client) ---

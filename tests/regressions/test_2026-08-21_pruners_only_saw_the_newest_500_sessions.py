@@ -61,9 +61,13 @@ async def test_worker_sessions_prune_once_their_work_is_done_with_unless_referen
     _crowd()
     with connect_sessions() as conn:
         conn.execute(
-            "UPDATE sessions SET state_v2 = 'awaiting_workers', watched_worker_ids = ? WHERE id = ?",
+            "UPDATE sessions SET state_v2 = 'idle_ready', watched_worker_ids = ? WHERE id = ?",
             (f'["{watched}"]', parent),
         )
+    # A parent at rest and quiet past the window: a live or recently active
+    # parent now holds all of its workers (2026-12-07), which would hide the
+    # per-worker cases this test is about.
+    _backdate_session(parent, 60)
 
     assert await prune_worker_sessions() == 1
     assert db.get_session(stale) is None, "consumed, aged and unreferenced — still residue"

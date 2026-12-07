@@ -3864,20 +3864,33 @@ def list_prunable_worker_ids(cutoff_iso: str, horizon_iso: str) -> list[str]:
 
     A referenced worker is exempt from both: a live reference is a statement
     that the work is still wanted.
+
+    So is a worker whose parent is still in use: a parent that is mid-turn,
+    paused or waiting (any state but at rest), or one that was active inside
+    the transcript window. Such a parent can still resume the worker or point
+    the user at its transcript, and the sweep runs on every snooze cycle, so
+    the worker's own age is not enough. The window for these workers opens
+    once the parent has gone quiet too.
     """
     referenced = referenced_worker_ids()
     placeholders = ",".join("?" * len(_WORKER_STATES_AT_REST))
     with connect_sessions() as conn:
         rows = conn.execute(
-            f"""SELECT id FROM sessions
-                 WHERE session_type = 'worker' AND incognito_root IS NULL AND updated_at < ?
+            f"""SELECT w.id FROM sessions w
+                 WHERE w.session_type = 'worker' AND w.incognito_root IS NULL AND w.updated_at < ?
                    AND (
-                        updated_at < ?
-                        OR (COALESCE(state_v2, '') IN ({placeholders}, '')
-                            AND (result_consumed_at IS NOT NULL OR abandoned_at IS NOT NULL))
+                        w.updated_at < ?
+                        OR (COALESCE(w.state_v2, '') IN ({placeholders}, '')
+                            AND (w.result_consumed_at IS NOT NULL OR w.abandoned_at IS NOT NULL))
                    )
-                 ORDER BY updated_at""",
-            (cutoff_iso, horizon_iso, *_WORKER_STATES_AT_REST),
+                   AND NOT EXISTS (
+                        SELECT 1 FROM sessions p
+                         WHERE p.id = w.parent_session_id
+                           AND (p.updated_at >= ?
+                                OR COALESCE(p.state_v2, '') NOT IN ({placeholders}, ''))
+                   )
+                 ORDER BY w.updated_at""",
+            (cutoff_iso, horizon_iso, *_WORKER_STATES_AT_REST, cutoff_iso, *_WORKER_STATES_AT_REST),
         ).fetchall()
     return [r["id"] for r in rows if r["id"] not in referenced]
 
@@ -3938,13 +3951,22 @@ def delete_worker_manifests_before(cutoff_iso: str) -> int:
 
 def delete_old_dream_hypotheses(cutoff_iso: str, statuses: tuple[str, ...]) -> int:
     """Delete hypotheses in the given (terminal) statuses created before the
-    cutoff. Returns the row count."""
+    cutoff. Returns the row count.
+
+    Refuted and promoted rows that carry an evidence key are kept at any age:
+    they are the settled-evidence ledger (dream_settled_evidence_keys,
+    dream_evidence_key_exists). Deleting one lets the generator raise the
+    same judged evidence set again. The ledger stops duplicates, so these
+    rows grow only with distinct evidence sets.
+    """
     if not statuses:
         return 0
     placeholders = ",".join("?" * len(statuses))
     with connect_sessions() as conn:
         cur = conn.execute(
-            f"DELETE FROM dream_hypotheses WHERE status IN ({placeholders}) AND created_at < ?",
+            f"""DELETE FROM dream_hypotheses
+                 WHERE status IN ({placeholders}) AND created_at < ?
+                   AND NOT (status IN ('refuted', 'promoted') AND COALESCE(evidence_key, '') != '')""",
             (*statuses, cutoff_iso),
         )
         return cur.rowcount

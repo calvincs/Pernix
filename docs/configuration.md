@@ -178,8 +178,10 @@ Recursive Language Models (arXiv 2512.24601): the agent processes inputs far bey
 | `rlm_max_concurrent_subcalls` | `3` | Parallel sub-calls (the global LLM scheduler still applies underneath). |
 | `rlm_timeout_seconds` | `900` | Wall clock per run; the child process group is killed at the deadline. |
 | `rlm_run_retention_days` | `30` | Age after which snooze purges `data/workspace/rlm/<run_id>/` dirs and their DB rows. |
-| `worker_session_retention_days` | `30` | Worker sessions (spawn_worker) not updated within this window are deleted, except any a parent is still waiting on. The worker's result already lives in the parent transcript. Previously never pruned. |
-| `dream_hypothesis_retention_days` | `90` | Dream hypotheses in a terminal status (refuted, expired, archived, promoted) older than this are deleted; pending and validated rows are never touched. Previously never pruned (~57 rows/day on the live box). |
+| `worker_session_retention_days` | `30` | Transcript window for worker sessions (spawn_worker). A worker's transcript is deleted once it has been idle this long, is at rest, and its result was read or the task abandoned. A worker is kept while a session still references it, while a sub-worker of its own is kept, and while its parent is mid-turn, paused, waiting, or was active inside this window. Before the transcript goes, the result is saved as a manifest that `get_worker_result` still serves. The sweep runs on every snooze cycle. |
+| `worker_abandoned_after_days` | `180` | A worker idle this long is treated as abandoned and its transcript becomes prunable even if its result was never read. The result manifest is still written first, and the reference and parent holds above still apply. |
+| `worker_result_manifest_retention_days` | `365` | Age after which a pruned worker's saved result manifest is deleted. |
+| `dream_hypothesis_retention_days` | `90` | Dream hypotheses in a terminal status (refuted, expired, archived, promoted) older than this are deleted on every snooze cycle. Pending and validated rows are never touched. Refuted and promoted rows that carry an evidence key are also kept at any age, because the generator reads them to skip evidence it has already judged. |
 
 ---
 

@@ -64,8 +64,12 @@ def windows(monkeypatch):
 
 @pytest.fixture
 def parent():
+    # At rest and quiet for longer than every window here: since 2026-12-07 a
+    # parent that is live or recently active holds its workers (see
+    # test_2026-12-07_retention_sweeps_run_every_cycle.py).
     pid = db.create_session(title="Parent research task")
     db.update_session(pid, state_v2="idle_ready")
+    _backdate(pid, 400)
     return pid
 
 
