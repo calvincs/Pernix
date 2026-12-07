@@ -229,8 +229,7 @@ def _reply(writer: asyncio.StreamWriter, status: int, reason: str) -> None:
         "Content-Type: text/plain; charset=utf-8\r\n"
         "X-Pernix-Egress: refused\r\n"
         f"Content-Length: {len(body)}\r\n"
-        "Connection: close\r\n\r\n".encode()
-        + body
+        "Connection: close\r\n\r\n".encode() + body
     )
 
 

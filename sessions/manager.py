@@ -2406,9 +2406,7 @@ class SessionManager:
             start_reason = (
                 "answer-received"
                 if start_state is sv2.SessionStateV2.AWAITING_USER
-                else "workers-complete"
-                if start_state is sv2.SessionStateV2.AWAITING_WORKERS
-                else "prompt-arrived"
+                else "workers-complete" if start_state is sv2.SessionStateV2.AWAITING_WORKERS else "prompt-arrived"
             )
 
             # Persist the user message immediately so it's visible in the DB

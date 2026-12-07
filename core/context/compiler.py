@@ -2305,9 +2305,7 @@ def _build_trim_notice(dropped_groups: list[dict]) -> str:
                 tools_label = (
                     f"{tool_names[0]} ×{len(tool_names)}"
                     if len(tool_names) > 1 and len(set(tool_names)) == 1
-                    else "+".join(tool_names)
-                    if len(tool_names) <= 4
-                    else f"{len(tool_names)} tool calls"
+                    else "+".join(tool_names) if len(tool_names) <= 4 else f"{len(tool_names)} tool calls"
                 )
             else:
                 tools_label = "tool call"
