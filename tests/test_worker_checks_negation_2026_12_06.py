@@ -21,7 +21,7 @@ def test_lean_tex_ipynb_are_deliverables():
     assert deliverable_paths("Create paper.tex and save the notebook as nb.ipynb") == ["paper.tex", "nb.ipynb"]
 
 
-def test_pre_existing_file_counts_as_missing(tmp_path):
+def test_pre_existing_file_is_never_missing(tmp_path):
     f = tmp_path / "report.md"
     f.write_text("old")
     old = time.time() - 3600
@@ -29,12 +29,12 @@ def test_pre_existing_file_counts_as_missing(tmp_path):
     checks = run_checks(
         "w", task="Write report.md", final_reply="done", attempt_msgs=[], workspace=tmp_path, run_started=time.time()
     )
-    assert checks["deliverables_missing"] == ["report.md"]
+    assert checks["deliverables_missing"] == []
     assert "report.md" in checks["deliverables_stale"]
+    assert "report.md" in checks["deliverables_found"]
     row = checks_row(checks)
-    assert row["verdict"] == "flagged"
-    assert "pre-existing, not written by this run" in row["reasoning"]
-    gate = missing_deliverable_gate(checks["deliverables_missing"], checks["deliverables_stale"])
+    assert row["verdict"] == "pass"
+    gate = missing_deliverable_gate(["other.md"], {"other.md": "x"})
     assert "pre-existing" in gate.output_tail
 
 
@@ -133,5 +133,39 @@ def test_follow_up_run_keeps_run_one_deliverable_and_holds_new_one_to_the_turn(t
         turn_started=turn_started,
     )
     assert "report.md" in checks["deliverables_found"]
-    assert checks["deliverables_missing"] == ["extra.md"]
+    assert checks["deliverables_missing"] == []
     assert "extra.md" in checks["deliverables_stale"]
+
+
+def test_review_dump_then_write_report_names_only_the_output(tmp_path):
+    """The file to review is input; only the report is a deliverable, and a
+    pre-existing input never triggers a retry."""
+    task = "Review the memory dump file `in/a.md` and list problems. WRITE the report to `out/a.md`."
+    assert deliverable_paths(task) == ["out/a.md"]
+    (tmp_path / "in").mkdir()
+    (tmp_path / "in" / "a.md").write_text("old input")
+    old = time.time() - 3600
+    os.utime(tmp_path / "in" / "a.md", (old, old))
+    start = time.time()
+    (tmp_path / "out").mkdir()
+    (tmp_path / "out" / "a.md").write_text("report")
+    checks = run_checks("w", task=task, final_reply="done", attempt_msgs=[], workspace=tmp_path, run_started=start)
+    assert list(checks["deliverables_found"]) == ["out/a.md"]
+    assert checks["deliverables_missing"] == [] and checks["flags"] == []
+
+
+def test_stated_word_budget_flags_an_oversized_deliverable(tmp_path):
+    from core.worker_checks import size_budget_gate, stated_budgets
+
+    assert stated_budgets("Keep it under 300 words and at most 2 pages") == [(300.0, "words")]
+    assert stated_budgets("no more than 4 KB") == [(4096.0, "bytes")]
+    start = time.time()
+    (tmp_path / "s.md").write_text("word " * 400)
+    task = "Write a summary to s.md, under 300 words."
+    checks = run_checks("w", task=task, final_reply="", attempt_msgs=[], workspace=tmp_path, run_started=start)
+    assert checks["over_budget"] == ["s.md has 400 words, budget 300"]
+    assert checks_row(checks)["verdict"] == "flagged"
+    assert size_budget_gate(checks["over_budget"]).passed is False
+    (tmp_path / "s.md").write_text("word " * 310)
+    checks = run_checks("w", task=task, final_reply="", attempt_msgs=[], workspace=tmp_path, run_started=start)
+    assert checks["over_budget"] == []

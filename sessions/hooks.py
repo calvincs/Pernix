@@ -187,6 +187,8 @@ async def _run_worker_checks(session_id: str, session_obj, gate_results: list) -
     gates = list(gate_results or [])
     if checks["deliverables_missing"] and settings.worker_deliverable_retry and session_obj.turn.reflect_count == 0:
         gates.append(wc.missing_deliverable_gate(checks["deliverables_missing"], checks.get("deliverables_stale")))
+    if checks.get("over_budget") and settings.worker_deliverable_retry and session_obj.turn.reflect_count == 0:
+        gates.append(wc.size_budget_gate(checks["over_budget"]))
     row = wc.checks_row(checks)
     try:
         await asyncio.to_thread(db.add_message, session_id, "reflect", wc.dumps(row))

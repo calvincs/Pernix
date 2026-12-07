@@ -41,7 +41,7 @@ _PATH_RE = re.compile(
 _WRITE_CUE = re.compile(
     r"\bleave\b[^.;\n]{0,60}?\b(?:in|at|to|into)\b|"
     r"\b(?:write|writes|writing|written|save|saves|saving|saved|create|creates|creating|produce|output|"
-    r"outputs|deliverable|deliverables|destination|generate|export|store|persist|dump)\b",
+    r"outputs|deliverable|deliverables|destination|generate|export|store|persist)\b",
     re.IGNORECASE,
 )
 _READ_CUE = re.compile(
@@ -205,10 +205,14 @@ def run_checks(
         where, old = _find_ex(path, search, since)
         if where:
             found[path] = where
+        elif old:
+            # The file was there before this run. It is never a missing
+            # deliverable: the task may have named an existing file to
+            # review, or the old copy may already be right.
+            found[path] = old
+            stale[path] = old
         else:
             missing.append(path)
-            if old:
-                stale[path] = old
 
     ungrounded: list[str] = []
     unverified_rows: list[str] = []
@@ -220,6 +224,8 @@ def run_checks(
         unverified_rows = list(g.get("unverified_rows") or [])
     except Exception as e:
         logger.debug("grounding check failed for %s: %s", session_id, e)
+
+    over_budget = _size_budget_failures(task, found, stale)
 
     gates = list(gate_results or [])
     gates_failed = [g.name for g in failing(gates)]
@@ -233,6 +239,8 @@ def run_checks(
     flags: list[str] = []
     if missing:
         flags.append("missing deliverable: " + ", ".join(_describe_missing(missing, stale)))
+    if over_budget:
+        flags.append("over stated size budget: " + "; ".join(over_budget))
     if gates_failed:
         flags.append("gate failed: " + ", ".join(gates_failed))
 
@@ -241,6 +249,7 @@ def run_checks(
         "deliverables_found": found,
         "deliverables_missing": missing,
         "deliverables_stale": stale,
+        "over_budget": over_budget,
         "gates_failed": gates_failed,
         "gates_passed": gates_passed,
         "ungrounded": ungrounded[:12],
@@ -248,6 +257,90 @@ def run_checks(
         "flags": flags,
         "checked": checked,
     }
+
+
+# A length or size budget the task states: "under 500 words", "at most 40
+# lines", "no more than 2000 characters", "max 8 KB". Pages and other
+# units a program cannot count are ignored.
+_BUDGET_RE = re.compile(
+    r"\b(?:under|below|less\s+than|fewer\s+than|at\s+most|no\s+more\s+than|not\s+more\s+than|"
+    r"max(?:imum)?(?:\s+of)?|up\s+to|within|<=?)\s*(?P<n>\d[\d,]*(?:\.\d+)?)\s*"
+    r"(?P<unit>words?|lines?|char(?:acter)?s?|bytes?|kb|kib|mb|mib)\b",
+    re.IGNORECASE,
+)
+# A budget is a target, not a hard wall: allow a little over before flagging.
+_BUDGET_SLACK = 1.10
+
+
+def stated_budgets(task: str) -> list[tuple[float, str]]:
+    """(limit, unit) pairs the task states; unit is words|lines|chars|bytes."""
+    out: list[tuple[float, str]] = []
+    for m in _BUDGET_RE.finditer(task or ""):
+        try:
+            n = float(m.group("n").replace(",", ""))
+        except ValueError:
+            continue
+        unit = m.group("unit").lower()
+        if unit.startswith("word"):
+            out.append((n, "words"))
+        elif unit.startswith("line"):
+            out.append((n, "lines"))
+        elif unit.startswith("char"):
+            out.append((n, "chars"))
+        elif unit.startswith("byte"):
+            out.append((n, "bytes"))
+        elif unit in ("kb", "kib"):
+            out.append((n * 1024, "bytes"))
+        else:
+            out.append((n * 1024 * 1024, "bytes"))
+    return out
+
+
+def _measure(path: str, unit: str) -> int | None:
+    try:
+        if unit == "bytes":
+            return Path(path).stat().st_size
+        text = Path(path).read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return None
+    if unit == "words":
+        return len(text.split())
+    if unit == "lines":
+        return len(text.splitlines())
+    return len(text)
+
+
+def _size_budget_failures(task: str, found: dict[str, str], stale: dict[str, str]) -> list[str]:
+    """Deliverables this run wrote that exceed a budget the task states."""
+    budgets = stated_budgets(task)
+    if not budgets:
+        return []
+    out: list[str] = []
+    for path, where in found.items():
+        if path in stale:
+            continue
+        for limit, unit in budgets:
+            size = _measure(where, unit)
+            if size is not None and size > limit * _BUDGET_SLACK:
+                out.append(f"{path} has {size} {unit}, budget {int(limit)}")
+    return out
+
+
+def size_budget_gate(over_budget: list[str]):
+    """A synthetic failing gate for a deliverable over the stated budget."""
+    from core.gates import GateResult
+
+    return GateResult(
+        name="deliverable_size",
+        command="size budget check",
+        passed=False,
+        exit_code=1,
+        output_tail=(
+            "The task stated a size budget and the file(s) exceed it: " + "; ".join(over_budget) + ". "
+            "Trim them to the budget, or say plainly in your final reply why they cannot be."
+        ),
+        scope="turn",
+    )
 
 
 def _describe_missing(missing: list[str], stale: dict[str, str]) -> list[str]:
