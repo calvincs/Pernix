@@ -68,7 +68,7 @@ For the full reaper rules and timeouts, see [internals/state-machine.md §0.7](i
 Two safety nets:
 
 - **`max_tool_rounds`** (default 50) caps the number of tool-call cycles per turn. The loop ends with a `round_ceiling` outcome instead of looping forever. It is a backstop against a runaway loop, not a spending limit — goal token/time budgets and the stuck detector are what actually bound cost. (It defaulted to 10 before the 2026-08 refactor, which was low enough that ordinary long tasks tripped it and had to be papered over by goal continuations.)
-- **Reflect** runs after every turn as a debrief. It compares the request with what the agent produced and records lessons for next time. It does not re-run the turn (`reflect_llm_retry`, default off). Gates you add with `add_gate` are what force a retry.
+- **Turn close** runs after every turn with no model call. It records an outcome from deterministic gates, worker checks and how the agent loop ended. No model grades the answer. Gates you add with `add_gate` are what force a retry. Lessons come from memory distillation, one per tool failure the transcript shows.
 
 If the agent is doing something destructive, press **Stop** — the send button becomes it while a turn is running — which triggers a `CANCELLING → IDLE_READY` transition and tears down the loop within ~30 seconds.
 

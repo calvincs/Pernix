@@ -73,11 +73,11 @@ a warning and are skipped; one bad canary never sinks a sweep.
 ### How a run works
 
 Each canary runs as a headless `session_type="canary"` session through the
-**full pipeline** — scout → agent → gates → reflect — because a canary that
+**full pipeline** — scout → agent → gates → turn close — because a canary that
 skips what real turns exercise measures nothing. The workspace is a temp
 directory per run (seeded from `files:`), the gates materialize as
 canary-scoped rows for the run and are deleted after, and the score is the
-gates re-run against the final workspace state. A run that triggered reflect
+gates re-run against the final workspace state. A run that triggered gate
 retries scores the final attempt; the retry count is recorded.
 
 Every run records an **outcome**: `pass`, `gate_fail` (the agent ran and
@@ -339,16 +339,12 @@ question underneath it — how much of the grading is grounded in something
 that happened, and how much is the model agreeing with itself. It reads
 `GET /api/trust` and renders counts only, no charts:
 
-- **Grader agreement** — how often reflect's verdict matches the user's thumbs
-  on the same turn, over the number of turns that carry both; plus the
-  grader's hold-out accuracy on graded cases, whole-suite success (correct /
-  total) and grading completion (graded / total). Counts include ungradable
-  cases, including rejected factual corrections. For example, seven correct,
-  one wrong and one ungradable means 87.5% conditional accuracy but 77.8%
-  whole-suite success; the ninth case does not disappear.
-- **Where outcomes come from** — turns whose outcome came from a thumbs, from
-  the user's next message, and from reflect alone, in that precedence order,
-  plus turns graded against turns sent in the last 7 days.
+- **Grader agreement** — how often the turn's recorded verdict matches the
+  user's thumbs on the same turn, over the number of turns that carry both.
+- **Where outcomes come from** — turns whose outcome came from a thumbs
+  (`user`) and from deterministic turn close (`gate`); `llm` and `next_turn`
+  appear only on rows written before the 2026-12 reflect removal. Plus turns
+  graded against turns sent in the last 7 days.
 - **Self-checks (14 days)** — runs, failures, and runs marked contaminated
   (one that reached memory or a file outside its own workspace, and is
   therefore excluded from every measurement).

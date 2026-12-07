@@ -280,7 +280,7 @@ MCP servers are third-party software the agent calls as tools ([mcp.md](mcp.md))
 
 ## Deterministic Gates
 
-`add_gate` registers a shell command that runs automatically before Reflect at **every turn end**, for the life of the session. That persistence — one approval buying repeated unattended execution the user never sees again — is what separates it from a one-shot `bash` call, and it is why `add_gate` is `dangerous`.
+`add_gate` registers a shell command that runs automatically at **every turn end**, for the life of the session. That persistence — one approval buying repeated unattended execution the user never sees again — is what separates it from a one-shot `bash` call, and it is why `add_gate` is `dangerous`.
 
 Gate commands are held to the same policy as `bash`:
 
@@ -324,7 +324,7 @@ An incognito session is a chat that leaves nothing behind. Start one with the ey
 
 What it does:
 
-- **Memory is read-only.** The session reads existing memory. `remember`, `ingest`, `update_memory` and `forget` are refused. No distill, reflect, refine, dream or snooze pass reads the session. Search hit counts, lesson counters and tool statistics are not updated.
+- **Memory is read-only.** The session reads existing memory. `remember`, `ingest`, `update_memory` and `forget` are refused. No distill, refine, dream or snooze pass reads the session. Search hit counts, lesson counters and tool statistics are not updated.
 - **One folder.** Files, uploads, large tool output, kernel state and worker reports live in `data/incognito/<id>/`. `/tmp` and the shared workspace are not write roots for its file tools. Other sessions' tools cannot read the folder or the transcript.
 - **Not listed anywhere but the sidebar.** Transcript search, session tools, background selectors and backups skip it. Its messages are not put in the full-text index.
 - **Delete removes all of it.** Every row keyed to the session or its workers, in every table, and the folder. Freed database space is overwritten with zeros. A delete that a crash interrupts is finished at the next start. There is no archive, no pin and no space for an incognito session.

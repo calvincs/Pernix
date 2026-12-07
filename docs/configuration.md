@@ -32,9 +32,9 @@ These are the most important settings to configure before first use.
 | Setting | Default | Description |
 |---|---|---|
 | `llm_base_url` | `http://localhost:11434/v1` | Base URL for the primary LLM provider. Points to Ollama by default. Change to any OpenAI-compatible endpoint. |
-| `llm_model` | *(empty)* | **Required. Primary** role — agent turns, plus every quality-critical call: compaction summaries, reflect verdicts, eval, and the RLM root. Set this before your first session. |
+| `llm_model` | *(empty)* | **Required. Primary** role — agent turns, plus every quality-critical call: compaction summaries, eval, and the RLM root. Set this before your first session. |
 | `fallback_model` | *(empty)* | **Backup** role — used whenever a Primary *or* Background call fails: provider failover, agent-loop stream failover, scout's last resort, and the one-shot retry wrapped around every non-streaming call. A different model on the **same** provider counts, so an all-Ollama setup still gets failover. Empty disables failover entirely. |
-| `background_model` | *(empty)* | **Background** role — the fast/offline tier: scout planning, session auto-titling, memory distillation and ingest, refine input prep, LLM-backed Snooze activities, Dream, and RLM sub-calls. Quality-critical calls (compaction, reflect, eval) run on Primary instead. Empty falls back to `llm_model`. |
+| `background_model` | *(empty)* | **Background** role — the fast/offline tier: scout planning, session auto-titling, memory distillation and ingest, refine input prep, LLM-backed Snooze activities, Dream, and RLM sub-calls. Quality-critical calls (compaction, eval) run on Primary instead. Empty falls back to `llm_model`. |
 | `llm_max_concurrent` | `1` | Maximum simultaneous requests to Ollama. Increase only if your hardware supports parallel inference. |
 | `llm_session_timeout` | `0` | Wall-clock cap, in seconds, on one turn's LLM use. `0` (the default) means unlimited; long jobs are bounded by the stuck detector, `max_tool_rounds` and the Stop button instead. Set a number to cap every turn. |
 | `provider_quota_cooldown_s` | `600` | When a model 403s on an exhausted quota, failover *to* that model is refused for this many seconds — so a dead key can't mask the real error. |
@@ -95,7 +95,7 @@ Context is **auto-managed by default** (`context_auto`): the harness reads each 
 | `compaction_keep_tokens` | `51000` | How many tokens to preserve verbatim after compaction. Recent messages and tool results are kept. |
 | `context_critical_threshold` | `0.85` | Show a visual warning in the UI when context fills to this fraction. |
 | `max_inline_attach_bytes` | `33554432` (32 MB) | Ceiling on the total base64 attachment bytes inlined into a single compile. Past it, the oldest attachments fall back to text markers. 32 MB fits audio (a 19 MB WAV expands to ~25 MB base64). |
-| `turn_ledger_enabled` | `true` | The `[SINCE YOUR LAST TURN]` block in the volatile tail: a delta of what changed since the agent's previous turn — finished workers/jobs/RLM runs, its last reflect verdict + lesson, open questions, canary regressions, platform restarts/updates. Normal and cron sessions only (canaries excluded by isolation, workers stay lean). Renders nothing when nothing changed; `false` makes the tail byte-identical to the pre-ledger shape. |
+| `turn_ledger_enabled` | `true` | The `[SINCE YOUR LAST TURN]` block in the volatile tail: a delta of what changed since the agent's previous turn — finished workers/jobs/RLM runs, its previous turn's failed check, if any, open questions, canary regressions, platform restarts/updates. Normal and cron sessions only (canaries excluded by isolation, workers stay lean). Renders nothing when nothing changed; `false` makes the tail byte-identical to the pre-ledger shape. |
 
 ### View pruning
 
@@ -139,29 +139,16 @@ The scout is a fast sub-agent that plans the approach: it reads the preloaded me
 
 ---
 
-## Reflect (Quality Gate)
+## Retries
 
-After each agent turn, a reflect pass reviews whether the agent fulfilled the user's intent. By default it is a debrief: it records lessons and observations and never re-runs the turn. With `reflect_llm_retry` on, it can trigger a bounded retry.
+Every finished turn writes one post-mortem with no model call: its verdict comes from deterministic gates, worker checks and how the agent loop ended (see [internals/reflect-and-snooze.md](internals/reflect-and-snooze.md)). The only automatic retry is a failing gate or worker check. In Settings this card is **Retries**.
 
 | Setting | Default | Description |
 |---|---|---|
-| `reflect_enabled` | `true` | Enable/disable the reflect quality gate. |
-| `reflect_llm_retry` | `false` | Off: reflect is a debrief everywhere and never re-runs a turn; gates stay the automatic retry. On: the old grade-and-retry for cron, worker and canary turns. |
-| `reflect_notify` | `false` | Bell notifications from reflect (non-pass verdicts, retries exhausted, circuit breaker). |
-| `reflect_json_mode` | `true` | Ask the provider for JSON-constrained output on reflect calls. |
-| `reflect_max_lessons` | `3` | Debrief lessons written to memory per turn (type `lesson`, through the store's duplicate gate). `0` disables. |
-| `worker_checks_enabled` | `true` | Deterministic worker checks (named output files exist, gate results, cited ids) fill the worker result header in place of an LLM verdict. |
-| `worker_deliverable_retry` | `true` | A worker whose task names an output file it never wrote gets one automatic retry. |
-| `reflect_max_retries` | `2` | Maximum number of automatic retries reflect can trigger per turn (only with `reflect_llm_retry` on). |
-| `reflect_min_messages` | `3` | Minimum messages in a conversation before reflect runs. Short exchanges (e.g., a simple one-liner) skip it. |
-| `reflect_deferred_normal` | `true` | Interactive sessions finalize immediately and get their grade later, observe-only — lessons, post-mortems, and experience records are written exactly as before, but no verdict can retry the turn. Off restores synchronous, retry-capable reflect on interactive turns. Cron/worker/canary sessions always keep the synchronous, retry-capable path, and deterministic gates still run (and clamp) in-line. |
-| `reflect_next_turn_grading` | `true` | Grade a turn even when the user replies before its quiet window is up, using their next message as evidence ("did they correct us, or move on?") and the turn's captured message-id range so the evidence cannot drift into the newer turn. Every real turn gets a grade; cost stays bounded by one in-flight deferred grade per session. Off restores the latest-turn-only rule, which left roughly a quarter of interactive turns ungraded. |
-| `reflect_defer_idle_s` | `300` | Quiet seconds before a deferred grade runs — the wait for a turn the user never answers. With `reflect_next_turn_grading` on, a reply inside this window triggers the grade early instead of cancelling it. |
-| `reflect_nonpass_confidence_floor` | `0.5` | Materiality floor (2026-08-27 calibration audit): a `retry`/`escalate` verdict the grader itself rates below this confidence (0–1) is downgraded to pass-with-lessons — the prompt defines <0.5 as "evidence is ambiguous," and ambiguity should not burn a retry or fire an escalation. Coerced/malformed grades are exempt and stay conservative. `0` disables. |
-| `reflect_experience` | `true` | Parse reflect's per-turn experience read (sentiment, friction, user observations) and feed it to post-mortems and user-profile memory. |
-| `reflect_next_turn_grading` | `true` | A turn whose deferred grade is still pending when the user's next message arrives is graded *then*, with that message as evidence ("USER'S NEXT MESSAGE"): a correction, a repeat of the request or a complaint reads as a missed intent (non-pass, cause `agent`); moving on or thanking reads as a pass. A deterministic `next_msg_correction` pre-check is stored in the payload whatever the grader concludes. Off, the grade is dropped and the turn has no outcome at all. The 300 s idle grade still covers turns with no reply. |
-| `grader_holdout_enabled` | `true` | Nightly run of the reflect grader over the fixtures in `data/eval/grader/` — cases with a known verdict and failure cause, covering clean pass, phantom deliverable, refusal-as-completion, correct escalate and the over-strict trap. Fixtures are never written to memory or the workspace. The result in `trust.grader_holdout` includes total, attempted, graded, correct, failed and ungradable counts. Trust displays accuracy among graded cases separately from whole-suite success and grading completion; unavailable grades never count as successes. |
-| `grader_holdout_schedule` | `30 3 * * *` | Cron for that run. |
+| `reflect_max_retries` | `2` | Automatic retries per turn when a gate or worker check fails. A circuit breaker stops earlier when the last two attempts failed the same way. The name keeps its old prefix so saved settings carry over. |
+| `reflect_max_retries_worker` | `2` | The same cap for worker sessions (bounds fan-out cost). |
+| `worker_checks_enabled` | `true` | Deterministic worker checks (named output files exist, a size budget the task states holds, gate results) fill the worker result header the parent reads. |
+| `worker_deliverable_retry` | `true` | A worker whose task names an output file it never wrote, or whose file exceeds a size budget the task states, gets one automatic retry. |
 
 ---
 
@@ -226,11 +213,11 @@ Idle-time filing: during Snooze, Pernix reads the last few weeks of ordinary cha
 
 ## Autonomy (Gates, Goals, Session Kernel)
 
-The long-running-autonomy substrate: deterministic gates Reflect cannot overrule, persistent cross-turn goals with budgets, and a persistent per-session Python REPL. All off by default; a goal + gates compose into an autonomous task. Toggles live in Settings → Autonomy & idle work → Autonomy. How it works: [internals/autonomy.md](internals/autonomy.md).
+The long-running-autonomy substrate: deterministic gates that decide retries, persistent cross-turn goals with budgets, and a persistent per-session Python REPL. All off by default; a goal + gates compose into an autonomous task. Toggles live in Settings → Autonomy & idle work → Autonomy. How it works: [internals/autonomy.md](internals/autonomy.md).
 
 | Setting | Default | Description |
 |---|---|---|
-| `gates_enabled` | `false` | Deterministic gates: user-authored shell checks that run before Reflect; a failing gate mechanically clamps a `pass` verdict to `retry`. Registers the `add_gate` / `list_gates` / `remove_gate` tools (restart). |
+| `gates_enabled` | `false` | Deterministic gates: user-authored shell checks that run at turn end; a failing gate makes the turn's verdict `retry` and re-runs it, up to `reflect_max_retries`. Registers the `add_gate` / `list_gates` / `remove_gate` tools (restart). |
 | `goals_enabled` | `false` | Persistent cross-turn goals with token/time/continuation budgets; only `goal_complete` finishes one. Registers the `goal_create` / `goal_status` / `goal_update` / `goal_complete` tools (restart). |
 | `session_kernel_enabled` | `false` | Persistent per-session Python REPL (the `repl` tool, registered at startup): variables survive tool rounds, turns, compaction, and — via snapshots — restarts. |
 | `kernel_idle_seconds` | `1500` | Idle seconds before a kernel is snapshotted and reaped. Deliberately below the 1800 s session reap so a kernel never outlives its session as an orphan process. |
@@ -243,7 +230,7 @@ The long-running-autonomy substrate: deterministic gates Reflect cannot overrule
 
 ## Canary Suite
 
-Golden-task canaries: canned tasks with deterministic gates, run headlessly through the full pipeline (scout → agent → gates → reflect) in isolated, tool-allowlisted temp workspaces. **Change-driven**: the whole suite runs after a deploy or a model swap, and any canary runs when you press Run — never on a schedule. Zero rows, zero behavior change while off. Toggles live in Settings → Autonomy & idle work → Canary Suite; runs and full CRUD (create, edit, retire) surface in the Explorer's Self-tuning → Self-checks tab. How it works: [internals/canary.md](internals/canary.md).
+Golden-task canaries: canned tasks with deterministic gates, run headlessly through the full pipeline (scout → agent → gates → turn close) in isolated, tool-allowlisted temp workspaces. **Change-driven**: the whole suite runs after a deploy or a model swap, and any canary runs when you press Run — never on a schedule. Zero rows, zero behavior change while off. Toggles live in Settings → Autonomy & idle work → Canary Suite; runs and full CRUD (create, edit, retire) surface in the Explorer's Self-tuning → Self-checks tab. How it works: [internals/canary.md](internals/canary.md).
 
 | Setting | Default | Description |
 |---|---|---|
@@ -367,7 +354,7 @@ Settings → Integrations → MCP Servers. Full guide: [mcp.md](mcp.md).
 | `lesson_hints_enabled` | `true` | Add a past lesson to a tool error that matches it. |
 | `lesson_pitfalls_enabled` | `true` | Add a `[KNOWN PITFALLS]` block to the scout report. |
 | `capability_map_enabled` | `true` | Track missing commands and blocked hosts seen in tool results. |
-| `profile_daily_cap` | `15` | Automatic user-profile facts written per 24 h (reflect and snooze). |
+| `profile_daily_cap` | `15` | Automatic user-profile facts written per 24 h (snooze). |
 | `profile_gate_cosine` | `0.92` | Skip a new profile fact this close to a stored one. |
 | `profile_cluster_cosine` | `0.89` | Near-duplicate profile facts above this are merged by the snooze pass. |
 | `profile_consolidation_enabled` | `true` | Run that merge pass. |
@@ -580,10 +567,6 @@ These settings are advanced and rarely need adjusting. Listed here for completen
 |---|---|---|
 | `max_fetch_size` | `100000` | Maximum bytes the `http_get` tool will fetch (100KB). |
 | `browser_timeout` | `30` | Page load timeout for `browse_web` (seconds). |
-| `reflect_max_retries_worker` | `2` | Separate retry cap for worker sub-agents (bounds fan-out cost). |
-| `reflect_emit_digest_on_pass` | `false` | Have reflect emit a turn digest even on `pass` verdicts. Default off; the digest is always emitted on `retry`/`escalate` so the next scout can plan around real evidence. |
-| `reflect_digest_max_chars_per_excerpt` | `2000` | Per-call cap on each tool result excerpt inside the turn digest. Enforced at parse time. |
-| `reflect_full_transcript` | `false` | **Deprecated.** Reflect now always sees the per-attempt transcript; this flag is a no-op kept for back-compat. |
 | `post_mortem_retention_days` | `90` | Days to keep synthesized post-mortem records before snooze cleans them. |
 | `notify_webhook_timeout` | `10` | HTTP timeout for `notify_webhook_url` POST (seconds). |
 | `snooze_max_cycle_seconds` | `900` | Hang backstop per Snooze cycle — runaway protection, not a budget. Cycles run until the activity ladder completes; user activity cancels them instantly. Local (Ollama) background models get 4x headroom. |
@@ -591,7 +574,6 @@ These settings are advanced and rarely need adjusting. Listed here for completen
 | `snooze_dedup_interval_days` | `7` | Days between memory-dedup sweeps per file. |
 | `snooze_consolidation_interval_hours` | `24` | Hours between memory-consolidation scans. |
 | `snooze_consolidation_cluster_threshold` | `0.55` | Minimum pair-similarity score for two memory entries to be clustered during consolidation. |
-| `reflect_retry_budget_cap_s` | `600` | Ceiling on the computed minimum-budget-for-retry threshold (seconds); prevents high `scout_timeout` values from blocking retries. |
 | `shell_fsize_limit_bytes` | `2147483648` | Per-shell-process file-size write cap (2 GB) via `RLIMIT_FSIZE`. `0` disables. |
 | `max_file_write_size` | `104857600` | Max bytes per `file_write` / `file_edit` / `multiedit` call (100 MB). `0` disables. |
 | `max_edit_read_size` | `5242880` | Max file size for `file_edit`'s whole-file fuzzy-match path (5 MB). `0` disables. |
@@ -605,7 +587,7 @@ These settings are advanced and rarely need adjusting. Listed here for completen
 
 ## Architecture Reference
 
-For a deep dive into the session state machine, agent turn loop, compaction algorithm, worker orchestration, and reflect/snooze internals, see:
+For a deep dive into the session state machine, agent turn loop, compaction algorithm, worker orchestration, and turn close/snooze internals, see:
 
 - **[internals/state-machine.md](internals/state-machine.md)** — detailed architectural walkthrough
 - **[api.md](api.md)** — REST API and SSE event reference

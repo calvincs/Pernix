@@ -10,18 +10,18 @@ When you send a message to Pernix, it goes through five distinct phases:
 
 ```
   ┌──────────┐   ┌──────────┐   ┌─────────────┐   ┌──────────┐   ┌──────────┐
-  │ Session  │──▶│  Scout   │──▶│ Agent Loop  │──▶│ Reflect  │──▶│Post-hooks│
-  │ accepts  │   │ (plan)   │   │ (act)       │   │ (verify) │   │(cleanup) │
+  │ Session  │──▶│  Scout   │──▶│ Agent Loop  │──▶│Turn close│──▶│Post-hooks│
+  │ accepts  │   │ (plan)   │   │ (act)       │   │ (check)  │   │(cleanup) │
   └──────────┘   └──────────┘   └─────────────┘   └──────────┘   └──────────┘
                        ↓               ↓                ↓
-                  fast model    main model        background
-                  fresh ctx     full context      model
+                  fast model    main model        no model
+                  fresh ctx     full context      call
 ```
 
 1. **Session** — your message is queued onto a session (a persistent conversation thread)
 2. **Scout** — a fast planning agent reads the first request, finds memory and the right skill, drafts an approach (once per session by default)
 3. **Agent Loop** — the main model executes the plan, calling tools and streaming responses
-4. **Reflect** — a verification pass checks whether the user's intent was actually fulfilled
+4. **Turn close** — deterministic gates and checks record the turn's outcome; a failing gate can retry the turn
 5. **Post-hooks** — auto-titling, memory distillation, worker cleanup happen in the background
 
 The agent is also doing things you don't see: **compaction** trims old messages when context fills up, **workers** can run sub-agents in parallel on different models, and **Snooze** runs maintenance during idle time.
@@ -66,7 +66,7 @@ Why this matters:
 - If you have 30 skills installed, scout names the one to load, rather than the agent paying for all of them. The agent loads it with `load_skill`, so the full text stays in the conversation for later turns.
 - Scout's text goes after the turn's message, not in the system prompt, so a long chat keeps reusing its cached history.
 
-By default scout gets **one round** (`scout_max_rounds = 1`): everything it needs is preloaded and it is offered only `submit_report`, because the turn waits on it — on the reference box a one-round scout ran at a p50 of about 9 s, against about 30 s when it was allowed six rounds of searching. Raise `scout_max_rounds` (up to 6) and scout becomes a multi-round LLM agent again: it can call its own read-only tools (`search_memory`, `search_skills`, `read_skill_instructions`, `search_post_mortems`, …) and a self-check can send its report back for revision before it submits. Either way, if scout produces nothing usable the turn runs on a deterministic fallback report, and the `scout.done` event records why (`fallback_reason`: `bypass` or `degraded`). It's defined in `core/scout/runner.py`.
+By default scout gets **one round** (`scout_max_rounds = 1`): everything it needs is preloaded and it is offered only `submit_report`, because the turn waits on it — on the reference box a one-round scout ran at a p50 of about 9 s, against about 30 s when it was allowed six rounds of searching. Raise `scout_max_rounds` (up to 6) and scout becomes a multi-round LLM agent again: it can call its own read-only tools (`search_memory`, `search_skills`, `read_skill_instructions`, …) and a self-check can send its report back for revision before it submits. Either way, if scout produces nothing usable the turn runs on a deterministic fallback report, and the `scout.done` event records why (`fallback_reason`: `bypass` or `degraded`). It's defined in `core/scout/runner.py`.
 
 The tool list scout curates isn't limited to Pernix's own extensions: Pernix ships a native **MCP** (Model Context Protocol) client, on by default (`mcp_enabled=true`) but inert with zero servers configured — connect one under Settings → Integrations → MCP Servers and its tools register as ordinary entries (`mcp_<server>_<tool>`) that scout picks from and the safety gate governs exactly like a builtin. See `core/extensions/mcp/` and [mcp.md](mcp.md).
 
@@ -88,25 +88,23 @@ While running, the loop emits SSE events: every token, every tool call, every to
 
 The main agent is defined in `core/agent.py`.
 
-### 4. Reflect — the quality gate
+### 4. Turn close — the outcome record
 
-After the main agent loop ends, **Reflect** checks whether the user's intent was actually fulfilled. For normal interactive sessions the check is deferred (`reflect_deferred_normal`, default true): the session finalizes immediately and the grade runs observe-only in the background, `reflect_defer_idle_s` (default 300s) after the session reaches `IDLE_READY`; cron, worker, and canary sessions keep the in-turn gate. It's a separate LLM call that sees the **current attempt's transcript** with verbatim tool result bodies — sliced from the most recent `scout` role marker forward — alongside the user's original ask, scout's plan, and a tool-execution summary. Tool result bodies are kept verbatim up to 40,000 chars each (tighter only when the transcript would not fit the grading budget) so reflect can verify factual claims against what the tools actually returned, not against its own training-data priors.
+After the main agent loop ends, **turn close** writes one post-mortem for the turn. It makes no model call. The verdict comes from what a program can check: the deterministic gates, the worker checks (a named deliverable is missing, or exceeds a size budget the task states) and the agent loop's `termination_reason`.
 
-By default (`reflect_llm_retry = false`) reflect runs as a **debrief** in every session type: it records the outcome, up to `reflect_max_lessons` lessons and user observations, and no verdict re-runs a turn. Gates, and one retry for a worker's missing named output file (`worker_deliverable_retry`), are the only automatic retries. The verdicts and retry flow below apply when `reflect_llm_retry` is on.
-
-It produces a verdict — one of three values:
-
-| Verdict | Meaning |
+| Verdict | When |
 |---|---|
-| `pass` | The agent fulfilled the request. Done. |
-| `retry` | The agent missed the intent. Cron/worker/canary sessions try again with these lessons; a normal session's deferred grade is observe-only — no verdict re-runs the turn, a non-pass raises a notification only with `reflect_notify` on. |
-| `escalate` | Cannot fix automatically — surface this to the user. |
+| `pass` | Nothing failed. `verification` is `verified` if a gate or check passed, `unknown` if there was nothing to check. |
+| `retry` | A gate or worker check failed, or the turn hit a hard wall (stuck loop, round ceiling, reasoning cap). |
+| `escalate` | The turn errored, ran out of budget, or compaction failed. |
 
-On `retry` or `escalate`, Reflect also emits a structured **turn digest** alongside the verdict (scout plan summary, tool calls with verbatim `result_excerpt` per call, key findings, what was tried). The digest is persisted inside the post-mortem and carried forward to the *next* Scout invocation as `PRIOR ATTEMPT DIGEST` — so Scout-N+1 plans against real evidence from the previous attempt, not just a free-form summary. Reflect-N never sees attempt-(N-1)'s transcript directly; only the digest crosses the boundary. This is bounded by `reflect_max_retries` (default 2), so a single cron/worker/canary request can result in up to three Scout/Agent/Reflect cycles before giving up; a normal session gets one cycle plus a later observe-only grade.
+The row is stamped `outcome_source='gate'`; a thumb on the turn re-stamps it `user`. A turn suspended on `ask_user` or cancelled writes no row.
 
-Reflect also classifies the *cause* of any failure (scout / agent / skill / task / env). This data feeds into Snooze for offline analysis.
+The only automatic retry is a failing gate or worker check. It re-runs scout and the agent with the failure text, capped by `reflect_max_retries` (default 2; `reflect_max_retries_worker` for workers), and a circuit breaker stops when the last two attempts failed the same way.
 
-Reflect is defined in `core/reflect.py`. Disable it with `reflect_enabled = false` in settings.
+No model grades whether the reply was right. Lessons come from memory distillation instead: one `lesson` entry per tool failure whose evidence is verbatim in the transcript.
+
+Turn close is defined in `core/turn_close.py`. See [internals/reflect-and-snooze.md](internals/reflect-and-snooze.md).
 
 ### 5. Snooze — idle housekeeping
 
@@ -151,14 +149,14 @@ IDLE_READY → SCOUTING → PROCESSING → FINALIZING → IDLE_READY
               (plan)      (act)        (cleanup)
 ```
 
-### A turn with reflection-driven retry
+### A turn with a gate retry
 
-Only with `reflect_llm_retry` on, or when a gate fails:
+When a gate or worker check fails:
 
 ```
 IDLE_READY → SCOUTING → PROCESSING → FINALIZING → SCOUTING → PROCESSING → FINALIZING → IDLE_READY
                                        ↑
-                               Reflect said "retry"
+                               a gate failed
 ```
 
 The retry has the same `turn_id` as the original attempt but `retry_index = 1`. Both runs are visible in the **State timeline**, which the state badge in the status bar opens.
@@ -214,7 +212,7 @@ The maintenance heartbeat runs every 60 seconds; the reaper fires every 5 ticks 
 | `AWAITING_WORKERS` | Empty watch-set: force-unstick → `IDLE_READY`. Non-empty watch-set stalled too long: force → `IDLE_READY` via `worker-timeout`, with a note queued for the next turn | 1800s / 3600s idle |
 | `IDLE_READY` | Reap from memory | 1800s idle, no subscribers |
 
-The `FINALIZING` and `PROCESSING` checks both guard with `not session.has_background_tasks` — post-hooks (reflect, distillation, auto-title) hold a background reference while running, so the reaper never cuts them short.
+The `FINALIZING` and `PROCESSING` checks both guard with `not session.has_background_tasks` — post-hooks (turn close, distillation, auto-title) hold a background reference while running, so the reaper never cuts them short.
 
 ---
 
@@ -296,7 +294,7 @@ Pernix supports multiple providers simultaneously. The router (`core/llm/router.
 2. **Registry** — a runtime catalog populated from all three providers' model lists (Ollama, OpenRouter, and the OpenAI-compatible provider)
 3. **Conflict policy** — when two providers have a model with the same name, Ollama wins (local, free, lower latency) unless you've explicitly added the model to `openrouter_models` or `openai_models`
 
-If a cloud provider returns a rate-limit, quota, or overload error, the router falls back to your configured `fallback_model` (the **Backup** role) on Ollama. Above the router, the agent loop can also switch a whole turn to the Backup model once its retry budget is spent — and there a *different model on the same provider* counts, so an all-Ollama setup has real failover too. Every non-streaming call (compaction, reflect, titles, eval, distill) gets a one-shot Backup retry as well. All of this is automatic — the user doesn't see the failure. Context overflow deliberately does **not** fail over; it triggers a compaction retry instead.
+If a cloud provider returns a rate-limit, quota, or overload error, the router falls back to your configured `fallback_model` (the **Backup** role) on Ollama. Above the router, the agent loop can also switch a whole turn to the Backup model once its retry budget is spent — and there a *different model on the same provider* counts, so an all-Ollama setup has real failover too. Every non-streaming call (compaction, titles, eval, distill) gets a one-shot Backup retry as well. All of this is automatic — the user doesn't see the failure. Context overflow deliberately does **not** fail over; it triggers a compaction retry instead.
 
 Concurrency is controlled per-provider via semaphores: `llm_max_concurrent` for Ollama, `openrouter_max_concurrent` for OpenRouter, `openai_max_concurrent` (default 4) for the OpenAI-compatible provider. Workers and the main session all share these slots fairly.
 
@@ -370,7 +368,7 @@ If you want to read the code:
 | Spaces (grouped sessions) | `core/spaces.py`, `core/space_suggest.py` |
 | Scout | `core/scout/runner.py` |
 | Main agent loop | `core/agent.py` |
-| Reflect | `core/reflect.py` |
+| Turn close | `core/turn_close.py`, `sessions/hooks.py` |
 | Compaction | `core/context/compaction.py`, `core/context/compiler.py` |
 | LLM routing | `core/llm/router.py`, `core/llm/registry.py` |
 | Workers | `core/extensions/orchestration/__init__.py` |

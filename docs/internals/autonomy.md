@@ -1,8 +1,8 @@
 # Autonomy — Gates, Goals, and the Session Kernel
 
 Three subsystems that together let Pernix run long, unattended tasks without
-lying to itself about progress: **gates** (deterministic checks Reflect cannot
-overrule), **goals** (persistent cross-turn objectives with budgets), and the
+lying to itself about progress: **gates** (deterministic checks that decide
+retries), **goals** (persistent cross-turn objectives with budgets), and the
 **session kernel** (a persistent per-session Python REPL whose state survives
 everything shorter than the task itself).
 
@@ -11,11 +11,11 @@ Autonomy (Gates, Goals, Kernel); each flag registers its tools at
 startup, so flipping one takes a restart. Each is useful alone; the last
 section explains how they compose into an autonomous task.
 
-## Gates — a finish line Reflect can't argue with
+## Gates — a finish line the agent can't argue with
 
-[Reflect](reflect-and-snooze.md) is an LLM judging an LLM — good at catching
-missed intent, but persuadable. A **gate** is not persuadable: it is a
-user-authored shell command whose exit code is the verdict. `pytest -q`
+No model grades a turn ([turn close](reflect-and-snooze.md) records what
+programs can check). A **gate** is one such check: a user-authored shell
+command whose exit code is the verdict. `pytest -q`
 either passes or it doesn't.
 
 With `gates_enabled`, the agent (or a canary, or a worker) registers
@@ -27,14 +27,11 @@ gates via three tools:
   (default) or `goal`; a goal-scoped gate additionally blocks `goal_complete`.
 - `list_gates` / `remove_gate` — inspect and retire them.
 
-Gates run in the post-turn hook chain, immediately before Reflect, and their
-results are fed into Reflect's evidence. The critical mechanic is the
-**clamp**: if any gate fails, a `pass` verdict from the reflect model is
-mechanically clamped to `retry` before the post-mortem is written — so the
-recorded history shows the clamped truth, and no amount of confident prose
-from the agent can close a turn whose tests are red. Gate output also reaches
-the retrying attempt (via reflect's lessons channel), so the next attempt
-knows *which* check failed and how.
+Gates run in the post-turn hook chain, just before turn close. If any gate
+fails, the turn's post-mortem records `retry` and the turn re-runs, up to
+`reflect_max_retries` — no amount of confident prose from the agent can close
+a turn whose tests are red. Gate output reaches the retrying attempt through
+the retry directive, so the next attempt knows *which* check failed and how.
 
 Two guardrails keep this honest and cheap:
 
@@ -145,8 +142,8 @@ and a trailing question or a courtesy closer ("let me know if…", "happy to
 help") means the model handed the turn back deliberately, so neither fires
 it. When it does, the agent gets one bounded in-turn nudge naming the
 unfinished item — the active goal's objective if one is running, otherwise
-the model's own announced intent — instead of the turn ending and paying for
-a Reflect retry later. Gated on `forced_followup_enabled` (default `true`),
+the model's own announced intent — instead of the turn ending on an
+unfinished promise. Gated on `forced_followup_enabled` (default `true`),
 capped per turn by `forced_followup_max_per_turn` (default 1, 0–5), and
 emitted as `turn.forced_followup`. Whether the nudge actually produced tool
 calls or the agent re-idled anyway is recorded as one aggregate
@@ -156,26 +153,15 @@ whether the feature is earning its keep with one query.
 
 ### Retry discipline for unattended runs
 
-Two mechanisms stop an unattended goal from burning its budget re-running the
-same failure. Both live in the post-turn [Reflect](reflect-and-snooze.md)
-hook:
-
-- **The cross-retry circuit breaker.** When Reflect asks for yet another
-  retry, the last two attempts of this turn are compared: same
-  `failure_cause`, and reasoning text ≥ 0.7 similar. If they match, the retry
-  is *refused* — `reflect.circuit_breaker {attempts, signature, reasoning}`
-  is emitted, a notice row lands in the transcript, and you get a
-  notification ("Retry stopped — same failure repeating"). A loop that has
-  failed identically twice will not become correct on the third identical
-  attempt; it needs a different approach or a human.
-- **`retry_without_tools`.** Reflect can name up to five tools (validated
-  against the registry, so hallucinated names are dropped) to withhold from
-  the retry attempt. They are removed from the schema slice the model sees —
-  overriding both the builtin set and the monotonic allowlist — and the
-  executor refuses them as a second layer if the model calls one anyway. This
-  is how "you kept reaching for the wrong tool" becomes a mechanical
-  constraint instead of a suggestion. Both the exclusion set and the retry
-  counter reset on every genuine user turn.
+Retries come only from a failing gate or worker check, capped per turn by
+`reflect_max_retries`. On top of the cap, a **cross-retry circuit breaker**
+in the post-turn hook ([turn close](reflect-and-snooze.md)) compares the last
+two attempts of this turn: both `retry`, same `failure_cause`, and reasoning
+text ≥ 0.7 similar. If they match, the next retry is *refused* —
+`reflect.circuit_breaker {attempts, signature}` is emitted and a notice row
+lands in the transcript. A loop that has failed identically twice will not
+become correct on the third identical attempt; it needs a different approach
+or a human. The retry counter resets on every genuine user turn.
 
 Heartbeats (recurring instructions steered into running work) were removed
 in 3.2; leftover heartbeat entries in `data/cron_jobs.json` are dropped on
@@ -281,7 +267,7 @@ they die.
 `spawn_worker(kind=...)` (`core/extensions/orchestration/kinds.py`) selects a
 named bundle instead of a hand-written charter: role instructions, an
 *exclusive* tool allowlist, a default model, and verification criteria
-Reflect grades against. The allowlist rides the same two-point enforcement
+appended to the worker's charter. The allowlist rides the same two-point enforcement
 scheduled-job charters use — schema intersection at the tool-schema builder,
 refusal at the executor — so there is no new enforcement path to audit. Five
 built-ins ship: `research`, `code`, `explore`, `debug`, `transform`;
@@ -320,9 +306,7 @@ Every turn on a `normal` or `cron` session opens with a
 `[SINCE YOUR LAST TURN]` block (`_build_turn_ledger` in
 `core/context/compiler.py`, gated on `turn_ledger_enabled`, on by default):
 workers and background jobs that finished since the agent last looked, the
-Reflect verdict on the agent's *own* previous turn (which otherwise lands
-about five minutes after the turn ends, so without the ledger the agent
-learns its own grade a turn late or never), questions it asked that are
+failed check on the agent's *own* previous turn, if it had one, questions it asked that are
 still open, canary regressions, platform restarts. It is delta-based and
 silent when nothing changed — a quiet system renders nothing, and the block
 is the empty string when the setting is off. Canary sessions never see it
@@ -332,7 +316,7 @@ it); worker sessions stay lean by design; Dream and RLM views take no turns.
 The `agent_state` tool (`core/extensions/session_tools/__init__.py`) is the
 on-demand companion for everything the ledger doesn't push automatically:
 one call answers what used to take several separate lookups — work in
-flight (sessions, background jobs, RLM runs), this session's recent Reflect
+flight (sessions, background jobs, RLM runs), this session's recent turn
 verdicts, recent notifications, recent canary gate-fails, cron health and memory-store size.
 `data/workspace/SYSTEM-MAP.md` (`core/context/system_map.py`, regenerated at
 every boot) goes deeper still: the real schema of the tables the agent is
@@ -347,7 +331,7 @@ A long-running autonomous task is not one feature — it is:
 
 The goal carries intent and budgets across turns; continuations drive
 re-entry when a turn runs out of rounds or clock; gates are the deterministic
-finish line Reflect cannot overrule and `goal_complete` cannot bypass; and the
+finish line that decides retries and `goal_complete` cannot bypass; and the
 kernel carries working state across every compaction and restart in between.
 
 `AWAITING_USER` blocks continuations *by design* — a question to the human is

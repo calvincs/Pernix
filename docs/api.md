@@ -116,7 +116,7 @@ One record per turn, newest first, holding everything the agent produced inside 
     "tool_calls": [ {"message_id","call_id","name","args_summary","latency_ms","was_error","started_at"} ],
     "scout":  {"approach","tools","tool_rationale","memory","model","scout_model",
                "latency_ms","from_cache","from_fallback","reused_prior", …} | null,
-    "reflect": [ {"attempt","verdict","reasoning","diagnostic","what_worked"} ],
+    "reflect": [ {"attempt","verdict","reasoning","diagnostic","what_worked"} ],  // worker-check rows; older turns: LLM grades
     "eval":    [ {"attempt","gates":[{"name","command","passed","exit_code","output_tail"}]} ],
     "compactions": [ {"summary","compacted_up_to","original_count","at"} ],
     "notices": [ {"text","at"} ],
@@ -468,7 +468,7 @@ for (const type of ["stream.token", "tool.call", "session.state_changed", "turn.
 
 ### Event Catalog
 
-Every event includes `seq` (sequence number), `session_id`, and `timestamp`. The catalog below covers the primary events; the complete list the UI consumes — including `session.title`, `stream.retry`, `stream.length_continuation`, `stream.budget_exhausted`, `message.injected`, `model.override`, `partial.saved`, `reflect.deferred`, `browse.start`/`browse.done`, `job.started`/`job.completed`/`job.error`, and the `snooze.*` family — is enumerated in `static/js/sse.js` (`EVENT_TYPES`).
+Every event includes `seq` (sequence number), `session_id`, and `timestamp`. The catalog below covers the primary events; the complete list the UI consumes — including `session.title`, `stream.retry`, `stream.length_continuation`, `stream.budget_exhausted`, `message.injected`, `model.override`, `partial.saved`, `browse.start`/`browse.done`, `job.started`/`job.completed`/`job.error`, and the `snooze.*` family — is enumerated in `static/js/sse.js` (`EVENT_TYPES`).
 
 #### Session Lifecycle
 | Event | Description |
@@ -514,16 +514,14 @@ Every event includes `seq` (sequence number), `session_id`, and `timestamp`. The
 | `context.view_pruned` | Budget-gated view pruning stubbed oversized tool results out of the compiled view for this turn. Stored messages are untouched. Fields: `stubbed` (count). |
 | `context.reset` | The conversation context was cleared. |
 
-#### Reflect, Eval, and Gates
+#### Retries, Eval, and Gates
 | Event | Description |
 |---|---|
-| `reflect.start` / `reflect.done` | The post-turn quality gate ran. The verdict rides on `reflect.done`. |
-| `reflect.skipped` | The gate was skipped (disabled, or the turn was shorter than `reflect_min_messages`). |
-| `reflect.retry` | A retry attempt is starting. Fields: `attempt`, `max`, `reasoning`. |
-| `reflect.exhausted` | `reflect_max_retries` was reached. Fields: `reasoning`. |
-| `reflect.escalate` | Reflect cannot fix this automatically. Fields: `missing`, `reasoning`. |
-| `reflect.budget_exhausted` | Reflect was skipped for lack of LLM time headroom. Fields: `remaining_s`, `needed_s`. |
-| `reflect.circuit_breaker` | A further retry was refused because the last two attempts failed identically. Fields: `attempts`, `signature`, `reasoning`. |
+| `reflect.retry` | A failing gate or worker check started a retry. Fields: `attempt`, `max`, `reasoning`. |
+| `reflect.exhausted` | The retry cap (`reflect_max_retries`, or `reflect_max_retries_worker`) was reached. Fields: `attempts`, `max`. |
+| `reflect.circuit_breaker` | A further retry was refused because the last two attempts failed identically. Fields: `attempts`, `signature`. |
+
+The event names keep their `reflect.` prefix; no model grades the turn. `reflect.start`, `reflect.done`, `reflect.skipped`, `reflect.escalate`, `reflect.budget_exhausted` and the deferred-grade events are no longer emitted.
 | `eval.start` / `eval.pass` / `eval.done` / `eval.retry` / `eval.exhausted` | The optional autonomous evaluation pass. |
 | `gates.done` | Deterministic goal gates finished. Fields: `attempt`, `total`, `failed`, `names_failed`. |
 
@@ -908,7 +906,7 @@ Returns the skill's metadata, rendered `instructions`, the raw `raw_content` of 
 
 ### Skill Improvement Proposals
 
-Written by reflect and refine when a skill visibly under-performs. With
+Written by refine when a skill visibly under-performs (older rows may come from the removed reflect pass). With
 `skill_proposal_auto_apply` on (default), snooze applies a pending proposal
 that passes the machine checks after `skill_proposal_auto_apply_after_hours`
 (status `auto_applied`); otherwise it waits for `/apply` (status `applied`).
@@ -932,7 +930,7 @@ POST   /api/skills/proposals/{id}/rollback   Restore the backup taken when it wa
 ```
 
 Filter with `?skill_name=`, `?status=` (`pending` | `approved` | `rejected` |
-`applied` | `auto_applied` | `applying` | `archived` | `rolled_back`), `?source_origin=` (`session` for post-turn
+`applied` | `auto_applied` | `applying` | `archived` | `rolled_back`), `?source_origin=` (`session` on older rows from the removed post-turn
 reflect, `refine` for the authoring pass).
 
 > These lived under `/api/workflows/proposals` before the workflow engine was
@@ -1105,17 +1103,14 @@ The adaptive layer's `/api/adaptive/*` endpoints were removed in 3.2 with the la
 
 ---
 
-## Trust and grader hold-outs
+## Trust
 
 `GET /api/trust` returns `grader`, `outcomes` and `canaries` diagnostic sections.
-`grader.holdout` is null before a report exists. New reports preserve `accuracy`
-and `n` (graded cases) and add `total`, `attempted`, `graded`, `correct`, `failed`
-(wrong graded cases), `ungradable`, `success_rate` and `completion_rate`.
-`accuracy = correct / graded`; `success_rate = correct / total`;
-`completion_rate = graded / total`. An empty denominator produces null.
-`by_case` retains each expected answer, actual answer or error. An unsupported
-factual correction is ungradable, not a successful pass. Older saved reports
-remain readable and acquire the extra fields on the next hold-out run.
+`grader` holds `agreement` and `n`: how often a turn's recorded verdict matches
+the user's thumb, over turns that carry both. `outcomes.by_source` counts
+post-mortems by `outcome_source` (`gate`, `user`; `llm` and `next_turn` only on
+rows from before the 2026-12 reflect removal). The nightly grader hold-out and
+its `grader.holdout` field were removed.
 
 ## MCP Servers
 

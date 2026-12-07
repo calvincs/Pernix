@@ -120,7 +120,7 @@ Pernix uses **three chat-model roles**. You can assign a different model to each
 
 | Role | Setting | What it does | Typical choice |
 |---|---|---|---|
-| Primary | `llm_model` | Main agent turns, streaming, tool calls — plus every quality-critical call: compaction summaries, reflect verdicts, eval, and the RLM root | Your strongest model — `qwen3:32b` locally, `anthropic/claude-sonnet-4.6` on OpenRouter |
+| Primary | `llm_model` | Main agent turns, streaming, tool calls — plus every quality-critical call: compaction summaries, eval, and the RLM root | Your strongest model — `qwen3:32b` locally, `anthropic/claude-sonnet-4.6` on OpenRouter |
 | Background | `background_model` | Fast/offline tier: scout planning, session auto-titling, memory distillation and ingest, Snooze activities, Dream, RLM sub-calls | A fast smaller model — `qwen3:8b`, `anthropic/claude-haiku-4.5` |
 | Backup | `fallback_model` | Used whenever a Primary **or** Background call fails (rate limits, provider errors, stream failures, scout's last resort). Any provider works — same-provider different-model failover is supported | Any reliable model — a local `qwen3:8b`, or a second cloud model |
 
@@ -173,7 +173,7 @@ Router-level failover also covers a provider that's down entirely: a connection 
 
 **2. Agent-loop model failover.** Above the router, the streaming agent loop retries with backoff and then switches to `fallback_model` outright, emitting a `stream.fallback` event. The only requirement is that the backup differs from the model currently in flight — **a different model on the same provider counts**, so an Ollama-primary / Ollama-backup setup has real failover. (Requiring a *different provider* used to mean such a configuration silently had none.)
 
-**3. One-shot Backup retry.** Every non-streaming call site — compaction, reflect, titles, eval, distill — goes through `chat_with_backup()`: try the role's model, and on any exception retry exactly once on `fallback_model`. Because that retry is re-routed by the model registry, it can land on a different provider or the same one.
+**3. One-shot Backup retry.** Every non-streaming call site — compaction, titles, eval, distill — goes through `chat_with_backup()`: try the role's model, and on any exception retry exactly once on `fallback_model`. Because that retry is re-routed by the model registry, it can land on a different provider or the same one.
 
 If `fallback_model` is empty, all three layers are skipped and the caller sees the original error.
 

@@ -26,7 +26,7 @@ Some items close themselves when their cause goes away — the embeddings outage
 
 ## Sessions that are not your conversation
 
-- **Canary and worker sessions** raise no reflect, timeout, stream-error or `notify_user` alert at all. A canary run is synthetic and the Canary tab records its result; a worker reports to the session that spawned it.
+- **Canary and worker sessions** raise no timeout, stream-error or `notify_user` alert at all. A canary run is synthetic and the Canary tab records its result; a worker reports to the session that spawned it.
 - **Cron sessions** fall one step: a stopped turn or a timeout in a scheduled job is a bell item, because a failed *job* already interrupts (`jobs.failed`).
 - **`notify_user`** from the agent is quiet while you are in the session. From a cron or background session — or when the agent marks it `high` — it interrupts, at most three times per session per hour; further ones that hour are delivered quietly.
 
@@ -54,8 +54,6 @@ Generated from `core/notices.py`. *Session types* lists where a category's tier 
 | `agent.notify_user_urgent` | interrupt | canary → drop |
 | `external.message` | bell | `POST /api/notify` with normal urgency |
 | `external.message_urgent` | interrupt | `POST /api/notify` with `high`/`urgent` |
-| `sessions.reflect_attention` | interrupt | cron → bell, snooze → log, canary/worker → drop |
-| `sessions.reflect_followup` | bell | the answer was already delivered; snooze → log, canary/worker → drop |
 | `sessions.timeout` | interrupt | cron → bell, snooze → log, canary/worker → drop |
 | `sessions.goal_budget` | interrupt | cron → bell |
 | `sessions.stream_error` | interrupt | snooze → log, canary/worker → drop |

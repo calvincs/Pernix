@@ -37,7 +37,7 @@ Read the [change summary](docs/changelog.md#v351--2026-12-05),
 - **Native OpenAI & OpenAI-compatible servers** — point `openai_base_url` at api.openai.com, vLLM, LM Studio, or a llama.cpp server; key via `OPENAI_API_KEY`
 - **Automatic fallback** — if a call fails or a cloud provider hits a rate limit, Pernix retries on your backup model; it can cross providers (OpenRouter → local Ollama) or just swap models within the same provider
 - **Prompt caching** — cache breakpoints for Anthropic models via OpenRouter (on by default); cache hit rates show in the session cost tooltip
-- **Three model roles** — **Primary** (`llm_model`) handles your conversation and every quality-critical call (compaction, reflect, eval); **Background** (`background_model`) runs the cheap/offline tier (scout, auto-titling, memory distillation, idle work); **Backup** (`fallback_model`) catches failures from either. Plus an optional embedding model for semantic recall, and per-request overrides for workers
+- **Three model roles** — **Primary** (`llm_model`) handles your conversation and every quality-critical call (compaction, eval); **Background** (`background_model`) runs the cheap/offline tier (scout, auto-titling, memory distillation, idle work); **Backup** (`fallback_model`) catches failures from either. Plus an optional embedding model for semantic recall, and per-request overrides for workers
 
 ### Agent Capabilities
 - **Persistent memory** — the agent remembers facts, decisions, and lessons across sessions using a full-text-searchable collection of markdown files
@@ -49,13 +49,13 @@ Read the [change summary](docs/changelog.md#v351--2026-12-05),
 - **Skills system** — installable capability packs that teach the agent domain-specific procedures
 - **MCP client** ([docs](docs/mcp.md)) — plug in any Model Context Protocol server, local (stdio) or remote (Streamable HTTP); its tools register as first-class Pernix tools, found with `lookup` and run with `use_tool`, with the safety gate, and health metrics, managed from the Explorer → Capabilities → Servers (MCP) tab with paste-compatible Claude Code / Cursor configs
 - **Cron scheduling** — run agents on a schedule for recurring tasks
-- **Reflect debrief** — after each turn a model reviews the work against the tool evidence and records lessons and observations; it does not re-run the turn. Deterministic gates are the automatic retry, and a worker that skipped a named output file gets one more try. Model review is not proof of correctness
+- **Turn close** — each finished turn records its outcome from deterministic gates, worker checks and how the loop ended, with no model call; nothing grades whether an answer is right. A failing gate is the automatic retry, and a worker that skipped a named output file gets one more try
 - **Session kernel** — an optional persistent per-session Python REPL (`repl` tool) whose variables survive turns, compaction, and restarts; huge tool results auto-bind as variables instead of flooding context
 - **Spaces** ([guide](docs/guides/spaces.md)) — named, colored groups of long-lived sessions that share directives, memory, workspace, and kernel; Pernix can also *suggest* one for work you keep coming back to (off by default) — a suggestion is a row you accept or decline, nothing is created without your click
 - **Background jobs** — detached long-running compute via `job_start` / `job_status` / `job_tail` / `job_kill`: output captured to a log, completion durable across server restarts, wall-clock caps, whole-group kill
 - **Interactive terminal and browser** — `terminal` holds a program open on a real pseudo-terminal (ssh, REPLs, installers, full-screen text UIs) and returns its screen as text; `browser` holds a web page open to click, type, take screenshots and run script, including pages drawn on a canvas
 - **Vision on demand** — `view_image` lets the agent look at images it has rendered or downloaded (vision models), instead of reasoning blind about its own plots and screenshots
-- **Long-running autonomy** — deterministic gates (shell checks Reflect can't overrule), and persistent goals with budgets and auto-continuations — composing into unattended multi-hour tasks ([docs](docs/internals/autonomy.md))
+- **Long-running autonomy** — deterministic gates (shell checks that decide retries), and persistent goals with budgets and auto-continuations — composing into unattended multi-hour tasks ([docs](docs/internals/autonomy.md))
 
 ### Experimental Add-ons (all off by default)
 - **RLM — recursive processing** ([docs](docs/internals/rlm.md)) — analyze inputs far larger than any model's context window: a root model writes code in a sandboxed REPL that holds the input as a variable, delegating chunks to budgeted sub-model calls. No new model roles — the root runs on Primary and sub-calls on Background, sharing one concurrency limiter across every recursion depth. Each run gets a live chip above the composer, a read-only trace session nested in the sidebar, and a row in the Explorer's Automation → Jobs tab
@@ -227,7 +227,7 @@ Pernix is built to be tinkered with. Some things to try once you have it running
 - **Edit `data/agent/RULES.md`** to add operational guardrails specific to your workflow — for example, "always run tests before committing," or "never edit files in `/etc`."
 - **Write a skill** for any repetitive task — calling an internal API, formatting output a particular way, walking through a multi-step procedure. See [docs/authoring/writing-skills.md](docs/authoring/writing-skills.md) for the format. Skills are just markdown files; the agent discovers them automatically on the next turn.
 - **Browse the API at [`/docs`](http://localhost:8090/docs)** — every endpoint is documented and try-it-able right from the browser. This is the fastest way to learn the system.
-- **Understand how it works.** Start with [docs/architecture.md](docs/architecture.md) — a guided walkthrough of Sessions, Scout, the agent loop, Reflect, Snooze, and the 10-state session state machine, written from concepts down to implementation.
+- **Understand how it works.** Start with [docs/architecture.md](docs/architecture.md) — a guided walkthrough of Sessions, Scout, the agent loop, turn close, Snooze, and the 10-state session state machine, written from concepts down to implementation.
 - **Read the code.** It's a single Python codebase that fits in your head. The session state machine, agent loop, scout phase, compaction, and worker orchestration all live in `core/` and `sessions/`. Read [docs/internals/state-machine.md](docs/internals/state-machine.md) for the formal spec with file:line citations once you've got the concepts.
 - **Schedule recurring agents** for jobs you do daily — morning news brief, weekly summary of activity logs, watchdog scripts. Pernix has a built-in cron scheduler.
 - **Connect from your phone** — enable network mode, set up TLS with mkcert, scan the QR code, and you have a personal AI assistant in your pocket.
@@ -256,7 +256,7 @@ Most-visited entry points:
 | [docs/installation.md](docs/installation.md) | Full setup, environment variables, optional dependencies, isolated deployment |
 | [docs/configuration.md](docs/configuration.md) | Every setting explained with defaults |
 | [docs/security.md](docs/security.md) | Security model, network mode, TLS, auth tokens |
-| [docs/architecture.md](docs/architecture.md) | How Pernix works: sessions, scout, agent loop, reflect, snooze |
+| [docs/architecture.md](docs/architecture.md) | How Pernix works: sessions, scout, agent loop, turn close, snooze |
 | [docs/api.md](docs/api.md) | REST API + SSE event reference (live Swagger at `/docs` when running) |
 | [docs/authoring/writing-skills.md](docs/authoring/writing-skills.md) | Skills system, SKILL.md schema, writing your own |
 | [docs/guides/recipes.md](docs/guides/recipes.md) | Runnable end-to-end examples |

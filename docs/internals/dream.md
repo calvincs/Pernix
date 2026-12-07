@@ -18,7 +18,7 @@ Off by default. Enable in Settings → Autonomy & idle work → Dream
 - **contradiction** — two memory entries make incompatible claims. Must cite
   at least two memory refs (`M#`); anything else is dropped at parse.
 - **memory_stale** — a memory entry is overtaken by newer operational
-  evidence (a post-mortem, or a skill change). Must cite a memory ref.
+  evidence (a skill change). Must cite a memory ref.
 
 Retired kinds stay valid for historical rows only and are dropped at parse:
 `tool_pattern` (rested on Candor), `lesson_ineffective` (validated by scout
@@ -36,7 +36,7 @@ promotion:
    once. Each seed brings its top 5 recall neighbours from **any** file
    (`store.search(..., _track_hits=False)`), so cross-file conflicts are
    reachable. Dream-authored entries (`source` starting with `dream`) are
-   excluded. New post-mortems ride along as optional context. A pack with no
+   excluded. Evidence is memory only; post-mortems are not read. A pack with no
    memory items makes **no LLM call** — an unchanged corpus with a finished
    backfill costs nothing.
 2. **Hypothesize** — one background-model call for at most
@@ -83,7 +83,7 @@ Promotion (`core/dream/promote.py` → `apply_memory_correction()` in
 the markdown plus removal from the search index and vectors. It is skipped
 if the loser's content no longer matches the hash the judge saw
 (`reported:evidence-moved`). No note is written when the winner is a memory
-entry; when the winner is a post-mortem or skill change, a short
+entry; when the winner is a skill change (or, on older rows, a post-mortem), a short
 `source="dream_fix"` note names the archived `file@epoch`.
 
 **`user.*` files are never archived** (`reported:user-file`): the finding is

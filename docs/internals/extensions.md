@@ -103,7 +103,7 @@ The agent surface of [deterministic gates](autonomy.md).
 | `list_gates` | safe | `gates_enabled` |
 | `remove_gate` | safe | `gates_enabled` |
 
-The `evaluate` tool and the `eval_auto` post-task hook were removed in 3.2 together with the planning extension (`add_feature` / `mark_feature_passed` / `list_features`): they only ever graded features recorded in `data/registry.json`. Reflect (the always-on quality gate) and deterministic gates cover verification.
+The `evaluate` tool and the `eval_auto` post-task hook were removed in 3.2 together with the planning extension (`add_feature` / `mark_feature_passed` / `list_features`): they only ever graded features recorded in `data/registry.json`. Deterministic gates and worker checks cover verification.
 
 ### `model_mgmt`
 

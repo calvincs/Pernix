@@ -645,7 +645,7 @@ class Settings:
     lesson_pitfalls_enabled: bool = True  # [KNOWN PITFALLS] block in scout reports
     capability_map_enabled: bool = True  # missing commands / blocked hosts from tool results
     # User profile lifecycle (core/memory/profile.py, 2026-11-06)
-    profile_daily_cap: int = 15  # automatic profile facts written per 24 h (reflect + snooze)
+    profile_daily_cap: int = 15  # automatic profile facts written per 24 h (snooze)
     # Calibrated for nomic task-prefixed vectors (2026-11-06): the prefix lifts
     # every cosine, so the old 0.88 / 0.85 lines moved to the values that keep
     # the same number of profile pairs above them (38 and 79 of 1.95M).

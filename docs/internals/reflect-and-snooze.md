@@ -1,239 +1,80 @@
-# Reflect and Snooze
+# Turn close and Snooze
 
 > **Notifications.** Every "notification" this page mentions goes through `core/notices.py` and lands in the tier its category is registered under — most self-maintenance receipts are *log* tier (the bell's Activity tab, never a badge); only things that need you interrupt. See [guides/notifications.md](../guides/notifications.md) for the full list.
 
 Two non-obvious subsystems that run alongside the agent loop:
 
-- **Reflect** — a quality-gate pass that runs after every turn, reviews whether the user's intent was fulfilled and records lessons. By default it is a debrief and never re-runs a turn; with `reflect_llm_retry` on it can trigger bounded retries.
+- **Turn close** — after every finished turn, a deterministic step records the turn's outcome as a post-mortem. No model call. A failing gate or worker check can request a bounded retry.
 - **Snooze** — idle-time housekeeping that runs in the background when no sessions are active, deduplicating memory, consolidating clusters, extracting user-profile facts, archiving old post-mortems — and, when enabled, running the [Dream](dream.md) introspection step.
 
-Snooze and reflect run in the background. With `reflect_llm_retry` on, in-turn worker and cron review stays on the completion path. Both shape how Pernix behaves over weeks and months. This page explains what each does and where to tune it.
+This page explains what each does and where to tune it. The page keeps its old name: until 2026-12 an LLM "reflect" pass graded every turn. That grade was removed; the replay that informed the decision is in [dev/reflect-replay-2026-12.md](../dev/reflect-replay-2026-12.md).
 
 ---
 
-## Reflect — the post-turn quality gate
+## Turn close — the post-turn outcome
 
-Defined in `core/reflect.py`. Runs after the main agent loop completes.
+Defined in `core/turn_close.py`, called from the post-task hooks (`sessions/hooks.py`) during `FINALIZING`, once per attempt.
 
-**Debrief mode (the default).** With `reflect_llm_retry = false`, reflect uses a debrief prompt in every session type. It records an outcome (`done`, `partial`, `failed`, `blocked` or `unclear`), up to `reflect_max_lessons` lessons written to memory as `entry_type="lesson"`, and user observations. Nothing it says re-runs the turn, and a non-interactive turn finalizes without waiting for it. Deterministic gates are the only automatic retry. A worker turn also gets deterministic checks (`worker_checks_enabled`): named output files exist, gate results, cited ids. They fill the worker result header in place of an LLM verdict, and a missing named output file gets one retry through the gate path (`worker_deliverable_retry`). The rest of this section describes the grade-and-retry mode that `reflect_llm_retry = true` restores.
+### What runs, in order
 
-With `reflect_llm_retry` on, cron, worker, and canary sessions keep it in-turn, before the session settles; for normal sessions the grade is deferred (`reflect_deferred_normal`, default true) and runs observe-only in the background, `reflect_defer_idle_s` (default 300s) after the session reaches `IDLE_READY`.
+1. **Deterministic gates** (`gates_enabled`) run against the turn.
+2. **Worker checks** (`worker_checks_enabled`, worker sessions only, `core/worker_checks.py`): named deliverable files exist, a deliverable stays within a size budget the task states, gate results. They fill the worker result header the parent reads. A missing named deliverable or one over its stated budget joins the gates as a failure (`worker_deliverable_retry`).
+3. **Turn close** writes one post-mortem row.
+4. **Gate retry** — if a gate or worker check failed, a retry is requested (see below).
 
-### Inputs
+Memory distillation is scheduled separately and never awaited by the turn.
 
-Reflect sees the **current attempt's transcript** with verbatim tool result bodies — sliced from the most recent `scout` role marker forward, so on a retry it sees only the work that just happened, not the whole growing session. The evidence blob is:
+### The verdict
 
-- The original user message that started the turn.
-- A preamble with workspace files, termination history, scout's plan/approach, and a tool execution summary (counts, failures, last few errors).
-- An `ATTEMPT TRANSCRIPT` section containing every assistant message, tool call, and tool result from this attempt — each tool result is labeled with its tool name, call id and length, and kept verbatim up to 40,000 chars. Only when the transcript would not fit the grading budget do tighter caps apply (5,000, then 1,500, then 500). A cut keeps the head and the tail of the result around a `[+N chars truncated: …]` marker that gives the cut range and lists any section headers inside it. A late deferred grade of the previous turn is not part of the transcript.
-- The agent's final response (echoed at the end for grounding).
+`derive_outcome` reads only code-checkable evidence: the gate results, the worker checks and the agent loop's `termination_reason`.
 
-This is what lets reflect verify factual claims against what the tools actually returned, instead of grading them against its own training-data priors.
+| Evidence | Verdict | Cause | Confidence |
+|---|---|---|---|
+| A gate or worker check failed | `retry` | `agent` | 1.0 |
+| The turn errored, or ended on `error`, `compaction_failed` or `budget_exhausted` | `escalate` | `env` | 1.0 |
+| The turn ended on a hard wall (`stuck_loop`, `round_ceiling`, `reasoning_cap`) | `retry` | `agent` | 0.8 |
+| Otherwise | `pass` | `none` | 1.0 if a gate or check passed, else 0.5 |
 
-### Blindness guard
+`verification` is `verified` when deterministic checks failed or passed, and `unknown` when there was nothing deterministic to check or the turn did not finish. A plain chat turn with no gates is therefore a `pass` with `verification=unknown`: nothing claims the answer was right.
 
-A non-pass verdict can rest on text the grader was never shown. `phantom_evidence_reason` checks for that: when the verdict names two or more things the agent's answer cites (`machinelearningplus`, `LANGCHAIN_TRACING_V2`) that appear only in tool output cut from the evidence, it downgrades the verdict to pass-with-lessons (`verification=unknown`), like its two older checks. A grader that saw the text and still disagreed keeps its verdict. Field case: session 4c454e7ccb0c (2026-11-04), where a retry said search_web returned "only an INTERNAL KNOWLEDGE dump" while the six Tavily results sat past the old 5,000-char cut.
+The row is stamped `reflect_mode='turn_close'` and `outcome_source='gate'`. A thumb on the turn later re-stamps it `outcome_source='user'` (`core/feedback.py`); a thumb that landed first is carried onto the row when it is written. Older rows keep their `sync`, `deferred` or `debrief` mode and `llm` or `next_turn` source.
 
-### Factual correction provenance
+No row is written when:
 
-The evidence also includes paired tool-call IDs, request arguments and result
-excerpts. A factual failure must cite an observed result and a later verification
-for the same subject, with verbatim quotes. An abandoned earlier fetch cannot
-invalidate a corrected later fetch. The guard withholds unsupported corrections:
-verification becomes `unknown`, corrective retry/lesson fields are cleared, and
-no corrective notification is sent. Deterministic gates remain enforced.
+- the turn is suspended waiting on the user (`AWAITING_USER`) — there is no outcome yet;
+- the turn was cancelled;
+- the session is incognito.
 
-This validates attribution, not arbitrary semantic truth. Truncated or absent
-sources cannot support a correction. The nightly grader hold-out counts a
-withheld factual correction as ungradable rather than crediting it as a pass.
-See [canary.md](canary.md#the-trust-tab) for the Trust view.
+### Retries
 
-### Refusals are not failures
+The only automatic retry is a failing gate or worker check (`_apply_gate_retry`). The failure text is appended to the turn's retry directive and the turn re-runs. A queued user message takes priority: the retry is dropped and a notice says so. `AWAITING_USER` and errored turns get no retry.
 
-The TOOL EXECUTION SUMMARY counts `failures` (the tool ran and failed) apart
-from `refusals` (the harness declined the call: a scheduled job's
-allow-list, a retry exclusion, a disabled tool, the approval gate). The
-executor tags refusals at the source (`core.tools.executor.is_policy_refusal`)
-and `core.agent.record_tool_outcome` keeps them out of `failures`, so reflect
-and synthesis never read "bash
-failed 7 times" for seven calls bash was told not to make. Reflect still
-sees them — as `policy refusal(s)` and REFUSED lines — and grades a breach
-only when the user or the charter forbade the tool. The rubric also requires
-that any requirement a non-pass verdict attributes to the user be quoted
-from USER REQUEST; a requirement found only in the scout plan cannot justify
-retry or escalate (a deferred escalate on a correct reply did exactly that).
+Retries are capped per turn by `reflect_max_retries` (default 2) and, for worker sessions, `reflect_max_retries_worker` (default 2). The names keep their old prefix so saved settings carry over. At the cap Pernix emits `reflect.exhausted`.
 
-### The grounding check
+**Circuit breaker.** From the second retry on, the last two post-mortems of this turn are compared. If both are `retry` with the same `failure_cause` and reasoning at least 0.7 similar (`difflib.SequenceMatcher`), the next retry is not run: Pernix emits `reflect.circuit_breaker {attempts, signature}` and writes a `notice` row into the transcript. A third identical attempt would repeat the failure, not correct it.
 
-The evidence blob ends with a mechanical **GROUNDING CHECK**, computed in
-Python from the same attempt slice the transcript was built from — never by
-the model. It lists (a) identifiers the final response cites (`#ids`,
-`ab-` batch ids, 12-hex session/hypothesis ids, backticked names) that
-appear in no tool result and not in the user's message, and (b) markdown
-table rows whose first pairing — the id and the name beside it — no single
-tool result shows within ~1500 chars. The scout's plan is deliberately not
-a source: it repeats the ids it was asked about, which would vouch for
-exactly the rows the check exists to catch.
+### Lessons
 
-It is a flag, not a verdict. The rubric treats a table whose rows are
-flagged as factually false under the materiality bar (retry,
-`failure_cause: agent`, rows quoted in `what_failed`) unless the response
-labels those cells as inferred / not retrieved; one incidental token is
-not a retry; a reconstructed mapping cannot be graded above 0.6 while a row
-is flagged. The flags are stored on the post-mortem (`payload.grounding`)
-and quoted into the next attempt's retry context as GROUNDING FLAGS FROM
-PRIOR ATTEMPT. Origin: box session dce9a6de7f81, where a five-row
-id→policy table with every token real and every pairing invented passed at
-0.95 — replayed, all five rows flag.
+Lessons no longer come from a grader. Memory distillation (`core/memory/distill.py`) writes one `lesson` entry per evidenced tool failure, to `pernix.lessons`. A lesson candidate is dropped unless its evidence appears verbatim in the transcript and shows friction (an error, not a routine success), and it is deduplicated on tool name plus the error's distinctive token (`core/lessons.py`). Those lessons come back as a hint on a matching tool error (`lesson_hints_enabled`) and as a `[KNOWN PITFALLS]` block in scout reports (`lesson_pitfalls_enabled`).
 
-### Outputs — three verdicts plus a turn digest
+### Source stamps
 
-| Verdict | Meaning | What happens |
-|---|---|---|
-| `pass` | The agent fulfilled the request | Done. Session goes to FINALIZING → IDLE_READY. |
-| `retry` | The agent missed the intent | With `reflect_llm_retry` on, cron/worker/canary: re-run the turn from scout, with reflect's lessons + the prior turn-digest appended to the system prompt. A normal session's deferred grade is observe-only — no re-run; a notification is raised only with `reflect_notify` on (deterministic gates can still clamp). |
-| `escalate` | Cannot fix automatically | Surface to the user with reflect's analysis. |
-
-When the verdict is `retry` or `escalate`, reflect emits a structured **turn digest** alongside the verdict. The digest is reflect's own record of what happened during the attempt: scout's plan summary, the tool calls that mattered (with verbatim `result_excerpt` of each), the agent's final response, key findings, and a one-line "what was tried." It is stored inside the post-mortem's `payload_json` and carried forward to the *next* scout invocation as `PRIOR ATTEMPT DIGEST` — so scout-N+1 can plan around real evidence, not just reflect's free-form summary. On `pass`, the digest is omitted by default (set `reflect_emit_digest_on_pass = true` to opt in for debugging or audit).
-
-Reflect-N never sees attempt-(N-1)'s transcript directly. The chain is: each cycle slices its own transcript by scout marker, produces its own digest, and that digest — not the raw transcript — is what the next scout reads.
-
-Alongside the verdict, a `retry` may carry **`retry_without_tools`** — up to five tool names to withhold from the next attempt. Names are validated against the live tool registry (hallucinated ones are dropped) and each is truncated to 80 chars. The exclusion is enforced twice: the names are subtracted from the schema slice the model is shown — overriding both the builtin set and the monotonically-growing allowlist — and the executor refuses them with an error result if the model calls one regardless. It is the one *mechanical* effector reflect has: "stop reaching for `browse_web` on this" becomes a constraint rather than a suggestion. The set clears at the next genuine user turn.
-
-### Bounded retries
-
-Each `retry` increments `retry_index` on the same `turn_id`. When `retry_index` reaches `reflect_max_retries` (default 2), retries stop — total of 3 attempts. The next reflect verdict at that point can only be `pass` or `escalate`. This applies to cron/worker/canary sessions when `reflect_llm_retry` is on; with it off (the default) no session gets a reflect-driven retry, and a normal session's deferred grade is observe-only either way.
-
-For worker sessions, `reflect_max_retries_worker` is a separate cap (default 2). Workers run on tighter budgets so you might want fewer retries there.
-
-Two guards can stop retries before that cap:
-
-- **Time budget.** If the session's remaining LLM time headroom is less than another attempt plausibly needs, reflect is skipped with `reflect.budget_exhausted {remaining_s, needed_s}`.
-- **The cross-retry circuit breaker.** From the second retry onward, the last two post-mortems for the turn are compared. If both have verdict `retry`, the *same* `failure_cause`, and reasoning text at least 0.7 similar (`difflib.SequenceMatcher` over lowercased reasoning + diagnostic), the retry is refused. Pernix emits `reflect.circuit_breaker {attempts, signature, reasoning}`, writes a `notice` row into the transcript, and raises a notification titled "Retry stopped — same failure repeating". The counter is per-turn, so the two compared post-mortems always belong to the current turn.
-
-  The reasoning: a retry is worth paying for when the next attempt might differ. Two byte-similar failures in a row are evidence that it won't — the loop is stuck on something a third identical attempt cannot fix, and continuing just spends budget to produce the same failure a third time.
-
-### When reflect skips
-
-- `reflect_enabled = false` — disabled entirely.
-- `reflect_min_messages` (default 3) — turns shorter than this skip the gate. A one-liner ("yes thanks") doesn't need verification.
-
-### The 2026-08-27 calibration pass
-
-A live audit read 63 non-pass verdicts by hand over 5 days: about two-thirds
-were justified, and the rest clustered into four repeatable
-over-strictness patterns, each now fixed in the rubric (`core/reflect.py`):
-
-- **Plan-literalism** — an unmet plan item the user's own request doesn't
-  require cannot justify a non-pass verdict; only a requirement quoted from
-  `USER REQUEST` can (see the grounding-check section above). Field case: a
-  complete inline answer was retried because scout's plan wanted a report
-  file the user never asked for.
-- **Punitive process retries** — completed work is never retried for
-  efficiency or procedure violations (call/budget caps exceeded, forbidden
-  re-reads, a stray formatting artifact); those grade pass with the
-  violation recorded in `what_failed`/`experience`. Field case: a turn that
-  delivered everything was retried over a 2-call budget breach, and the
-  retry attempt — with nothing left to do — was then failed for "not
-  verifying" work its own charter forbade it from re-reading.
-- **Escalate-as-messaging** — escalate grades the turn's deliverable, not
-  the situation: a cron run the verdict itself called "delivered cleanly"
-  was once escalated to surface a stale-thread question, poisoning verdict
-  stats with a failure that never happened. A completed turn passes even
-  when a genuine open question remains; the question goes in
-  `experience.note`.
-- **Verifier blindness** — a verdict whose only nameable failure is that
-  *reflect itself* couldn't see the evidence (an elided tool result body,
-  unrenderable image bytes, a sandboxed workspace) grades pass with
-  confidence held below 0.5, never retry or escalate. Mechanically,
-  `_build_evidence` now lists the session's **effective** workspace — the
-  live `workspace_override` when one is set (job test-runs, canary
-  sandboxes), the shared workspace otherwise — instead of always the
-  shared one, so a job test-run is no longer escalated for "ignoring" files
-  in the real workspace it could never see.
-
-**The materiality floor.** `reflect_nonpass_confidence_floor` (default
-`0.5`; `0` disables) mechanically downgrades a `retry`/`escalate` verdict to
-pass-with-lessons whenever reflect's own *explicit* confidence sits below
-the floor — matching the rubric's stated "confidence < 0.5 = ambiguous
-evidence" rule instead of leaving it as a suggestion the grader could skip.
-The floor only fires on a numeric `confidence` the model itself emitted for
-an otherwise well-formed verdict; a coerced or malformed grade (no verdict
-field, or an invalid one — already defaulted to `retry`, never `pass`, by a
-separate defensive coercion) and a grade that omits `confidence` entirely
-are excluded on purpose, so the floor can't undo that conservative default
-by flipping it back to pass.
-
-**Verdict is a retry disposition; `verification` is the trust state.** The
-floor answers "should this turn run again?" — and "no" is not the same
-sentence as "the deliverable checks out". Both were carried on `verdict`
-until 2026-09-08, so a grade meaning *I could not see the evidence, and
-another attempt would not produce any* reached the parent as a plain pass;
-the `[downgraded from ...]` marker was appended to the END of `reasoning`,
-which is exactly where `get_worker_transcript`'s 200-char clip removed it.
-
-`ReflectResult.verification` is now a separate channel — `verified` /
-`partial` / `unknown`, plus `verification_reason`, with `""` meaning a grade
-written before the field existed (read as "unstated", behaving exactly as
-before). The floor's downgrade and the `failure_cause=none` coercion both
-record `unknown`; a pass that still names `missing` evidence or an
-unestablished deliverable records `partial`; a model may state its own.
-`apply_verification_receipts` then overlays what the deterministic gates
-actually did: a failing gate leaves `unknown`, a **broken** gate (one that
-could not run at all) caps the state at `partial` no matter how confident
-the grade was, and a gate that ran and passed is evidence the grader did not
-have — enough to lift `unknown` to `partial`, never enough on its own to
-certify work the gate does not cover.
-
-Consumers, and how each reads it:
-
-| Consumer | Reads |
-| --- | --- |
-| `get_worker_result` (`TrustState.verification_note`) | `pass` + non-`verified` → a `# PASS BUT UNVERIFIED` header naming the state and the reason |
-| `_finalize_worker`'s stamp | the same header, from the same builder — so the file and the reader agree |
-| `_build_resume_message` | `pass but UNVERIFIED (verification=…)`, and the worker joins the ⚠ inspect list |
-| `get_worker_transcript` | `verification=` beside `verdict=`, outside the clipped `reasoning` |
-| retry control flow (`hooks._maybe_reflect`), synthesis, metrics, feedback, scout's post-mortem read, dream validation | unchanged: they act on the retry disposition, which is what `verdict` still means. `verification` is advisory to them and deliberately does not gate a retry — the floor exists precisely so ambiguity does not force one. |
-
-### Failure classification
-
-When reflect returns `retry` or `escalate`, it also classifies the *cause*:
-
-| Cause | What |
-|---|---|
-| `scout` | Scout's plan missed something the request wanted |
-| `agent` | Agent ignored the plan or hallucinated |
-| `skill` | A loaded skill led the agent astray |
-| `task` | The task was misframed (often falls back to a `pass` after retry) |
-| `env` | Environmental — tool failure, network, model timeout |
-
-The cause feeds into Snooze for offline analysis. Repeated `agent`-class failures on a particular kind of prompt might trigger Snooze to extract a lesson into `pernix.lessons.md`.
+Old documents and memories read as current. `core/source_stamp.py` appends one line to a `file_read` of a `docs/*.md` file or of a file with a dated status header, and to `recall` and `deep_recall` results: the source was written on a given date, describes the past, and live state should be probed before it is stated as current. No model call; the prompt prefix and tool list are untouched.
 
 ### Tuning
 
-| Setting | Default | When to change |
+| Setting | Default | What |
 |---|---|---|
-| `reflect_enabled` | `true` | Set `false` for raw debugging; the gate adds latency |
-| `reflect_llm_retry` | `false` | Off: reflect is a debrief everywhere and never re-runs a turn; gates stay the automatic retry. On: the old grade-and-retry for cron, worker and canary turns. |
-| `reflect_notify` | `false` | Bell notifications from reflect (non-pass verdicts, retries exhausted, circuit breaker). |
-| `reflect_json_mode` | `true` | Ask the provider for JSON-constrained output on reflect calls. |
-| `reflect_max_lessons` | `3` | Debrief lessons written to memory per turn (type `lesson`, through the store's duplicate gate). `0` disables. |
-| `worker_checks_enabled` | `true` | Deterministic worker checks (named output files exist, gate results, cited ids) fill the worker result header in place of an LLM verdict. |
-| `worker_deliverable_retry` | `true` | A worker whose task names an output file it never wrote gets one automatic retry. |
-| `reflect_max_retries` | `2` | Tighten if your provider is expensive, loosen if you tolerate slower turns for higher quality |
-| `reflect_max_retries_worker` | `2` | Set lower for workers if they're cheap to fail-fast |
-| `reflect_min_messages` | `3` | Lower if even short turns deserve verification |
-| `reflect_deferred_normal` | `true` | Defer the grade for normal sessions to an observe-only background pass; set `false` to restore the in-turn retry-capable gate for them |
-| `reflect_defer_idle_s` | `300` | Quiet period after the session reaches `IDLE_READY` before a deferred grade runs |
-| `reflect_emit_digest_on_pass` | `false` | Have reflect emit a turn digest even on `pass` verdicts (audit/debug). Default off — pass turns omit the digest to save output tokens. |
-| `reflect_digest_max_chars_per_excerpt` | `2000` | Per-call cap on each tool result excerpt inside the turn digest. Defensive trim at parse time regardless of what the model emits. |
-| `reflect_full_transcript` | `false` | **Deprecated.** Reflect now always sees the per-attempt transcript; this flag is a no-op. |
-| `reflect_nonpass_confidence_floor` | `0.5` | Materiality floor: a `retry`/`escalate` verdict below this confidence downgrades to pass-with-lessons. `0` disables. |
-| *(reflect model)* | — | Reflect runs on the Primary role (`llm_model`); on failure it retries once on Backup (`fallback_model`) |
+| `gates_enabled` | `false` | Deterministic gates at turn end. |
+| `worker_checks_enabled` | `true` | Deterministic worker checks fill the worker result header. |
+| `worker_deliverable_retry` | `true` | A worker that never wrote a named output file, or wrote one over a stated size budget, gets an automatic retry. |
+| `reflect_max_retries` | `2` | Retries per turn on a failing gate. |
+| `reflect_max_retries_worker` | `2` | The same cap for worker sessions. |
+| `post_mortem_retention_days` | `90` | Snooze archives post-mortems older than this. |
 
 ### Post-mortems
 
-When reflect classifies a failure, the analysis is stored as a **post-mortem** record in the `post_mortems` table. These accumulate; Snooze sweeps them past `post_mortem_retention_days` (default 90) and synthesizes patterns into long-term memory.
+Every finished turn's outcome is a row in the `post_mortems` table. Snooze folds them into tool and skill performance counters (Activity 10) and archives them past `post_mortem_retention_days`. Scout and the Trust view read them. Dream no longer reads post-mortems; its evidence is memory only.
 
 ---
 
@@ -279,7 +120,7 @@ Numbering has gaps because it is historical, not ordinal — an activity that is
 
 Migration v32 converts every legacy `refined:{sid}` value (an ISO timestamp) to "the session's current max message id" — a one-time rewrite so nothing already graded re-refines on deploy; only future growth re-arms a session from then on. Refine's own attribution also widened in v3.1: `_identify_active_skill` used to see only explicit `load_skill` calls, so a scout-planned session that runs a skill's script directly never attributed its proposal to that skill; it now also matches `skills/<name>/` path references across the transcript and skill names named in the scout plan, validated against the registry so a stray path string can't misroute a proposal. Refine's evidence changed too: instead of only the transcript's last 8000 characters, it now extracts failing tool/job results chronologically (`Error` prefix, `state=failed`, tracebacks, non-zero `exit=`, deduplicated) paired with the assistant intent that preceded each, so a long session's failure-then-workaround arc survives even when it happened well before the tail.
 
-In v3.3 refine reads tool calls in the flat shape Pernix stores (`{"id","name","arguments"}`); before that, `load_skill` detection and the tool summary were silently empty on real sessions. Repl exceptions (`FAILED: XError`, a bare `File "<cell>"` traceback) count as failures. The prompt also gets the code of calls that worked, and a proposal's fenced code may only call names a successful repl/bash call made (`_ungrounded_calls`); otherwise the code is cut, the prose kept, and confidence capped at 0.5, so it waits for review instead of auto-applying. A session that grew only by a grade row or a thanks turn (`core/acks.py:trivial_delta_reason`) is skipped without an LLM call, and distill applies the same rule to its own delta. Deferred grades take `agent_model` from the turn's own assistant rows (`db.turn_agent_model`), not the session's current model. A skill too full for a proposal to apply raises one `skills.saturated` notice per blocked proposal.
+In v3.3 refine reads tool calls in the flat shape Pernix stores (`{"id","name","arguments"}`); before that, `load_skill` detection and the tool summary were silently empty on real sessions. Repl exceptions (`FAILED: XError`, a bare `File "<cell>"` traceback) count as failures. The prompt also gets the code of calls that worked, and a proposal's fenced code may only call names a successful repl/bash call made (`_ungrounded_calls`); otherwise the code is cut, the prose kept, and confidence capped at 0.5, so it waits for review instead of auto-applying. A session that grew only by a grade row or a thanks turn (`core/acks.py:trivial_delta_reason`) is skipped without an LLM call, and distill applies the same rule to its own delta. A skill too full for a proposal to apply raises one `skills.saturated` notice per blocked proposal.
 
 A cycle walks the ladder with bounded expensive memory work. Consolidation,
 dedup and rerouting each have a 60-second activity limit; splitting has 120
@@ -326,11 +167,11 @@ This checks the FTS5 index against the markdown files and reindexes if stale. Th
 
 ---
 
-## How Reflect and Snooze interact
+## How turn close and Snooze interact
 
-- Reflect produces post-mortems (per-turn failure analyses).
-- Snooze sweeps post-mortems and synthesizes patterns into long-term memory.
-- The next time scout searches memory, lessons learned from prior failures may surface in recall — making the agent better at avoiding repeat mistakes.
+- Turn close writes a post-mortem per finished turn; distillation writes lessons from evidenced tool failures.
+- Snooze folds post-mortems into performance counters and keeps the memory store tidy.
+- The next time scout reads memory, lessons from prior failures may surface — as pitfalls in its report or as a hint on a matching tool error.
 
 This is the slow feedback loop. You won't see it move the needle on a single turn; over weeks it does.
 
@@ -338,8 +179,8 @@ This is the slow feedback loop. You won't see it move the needle on a single tur
 
 ## Observability
 
-- **Reflect activity** is emitted as `reflect.start` / `reflect.done` SSE events (the verdict rides on `reflect.done`), plus `reflect.skipped`, `reflect.retry`, `reflect.escalate`, `reflect.exhausted`, `reflect.budget_exhausted`, `reflect.circuit_breaker`, `reflect.deferred_scheduled` and `reflect.deferred` markers. The UI's **State timeline** shows them inline with the turn.
+- **Retries** are emitted as `reflect.retry`, `reflect.exhausted` and `reflect.circuit_breaker` SSE events. The UI's **State timeline** shows them inline with the turn.
 - **Snooze cycle output** is logged to `data/logs/pernix.log`. Each cycle records what it ran and how long it took.
 - **`POST /api/memory/maintenance`** runs the memory-index health check and returns the result inline.
 
-If reflect or snooze is misbehaving, those are the first places to look.
+If retries or snooze misbehave, those are the first places to look.

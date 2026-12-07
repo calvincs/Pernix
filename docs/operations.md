@@ -56,7 +56,7 @@ instance's HTTP/HTTPS and certificate configuration.
 
 Confirm later activities run, no unexpected `rung_failures` remain, and a normal
 cycle records `last_successful_cycle`. Do not raise the global timeout merely
-to conceal a stuck activity. See [Reflect and Snooze](internals/reflect-and-snooze.md)
+to conceal a stuck activity. See [Turn close and Snooze](internals/reflect-and-snooze.md)
 for the activity ladder.
 
 ## Detached jobs

@@ -54,13 +54,13 @@ Beyond the localhost-only default. Read these before exposing Pernix to anything
 
 ## I want to understand how Pernix works
 
-- [architecture.md](architecture.md) — guided walkthrough of the agent loop, scout, reflect, snooze
+- [architecture.md](architecture.md) — guided walkthrough of the agent loop, scout, turn close, snooze
 - [configuration.md](configuration.md) — every setting explained, with defaults
 - [internals/state-machine.md](internals/state-machine.md) — formal session state machine with file:line citations
 - [internals/web-client.md](internals/web-client.md) — the web UI's three device tiers: the two stylesheets, their gates, and the JS that mirrors them
 - [mobile-device-checklist.md](mobile-device-checklist.md) — the phone/tablet checks that need real hardware (the automated gate covers the rest)
 - [internals/extensions.md](internals/extensions.md) — the bundled extension modules and their gates
-- [internals/reflect-and-snooze.md](internals/reflect-and-snooze.md) — quality-gate retry and idle-time consolidation
+- [internals/reflect-and-snooze.md](internals/reflect-and-snooze.md) — turn close, gate retries and idle-time consolidation
 - [internals/rlm.md](internals/rlm.md) — recursive long-input processing (sandboxed REPL + sub-LLM broker)
 - [internals/dream.md](internals/dream.md) — idle-time introspection: hypotheses about itself, falsified against the record
 - [internals/autonomy.md](internals/autonomy.md) — long-running autonomy: gates, goals, and the persistent session kernel

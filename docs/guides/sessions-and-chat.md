@@ -15,7 +15,7 @@ When you send a message, it goes through five phases:
 1. **Session accepts** — your message lands on the session queue. If a turn is already running, your message queues behind it (up to `max_pending_messages`, default 10).
 2. **Scout** plans the approach: searches memory, picks the skill, drafts a plan. By default the scout model runs only on the first real message of a session; later turns get a quick memory search instead. Runs on the Background role (`background_model`, small/fast). Visible in the State timeline as the `SCOUTING` phase of the turn, and readable in full under **Plan** in that turn's story.
 3. **Agent loop** executes the plan, streaming response tokens and tool calls. Runs on `llm_model` (your primary). Visible as `PROCESSING`.
-4. **Reflect** reviews the turn and records lessons for next time. It does not re-run the turn unless `reflect_llm_retry` is on; then it triggers up to 2 retries (`reflect_max_retries`), reusing the same `turn_id` with a higher `retry_index`.
+4. **Turn close** records the turn's outcome from deterministic gates and checks, with no model call. If a gate or worker check fails, the turn re-runs up to 2 times (`reflect_max_retries`), reusing the same `turn_id` with a higher `retry_index`.
 5. **Post-hooks** run in the background: auto-titling, distillation into long-term memory, worker cleanup. Visible as `FINALIZING`.
 
 The whole sequence emits SSE events the UI streams in real time. You can also subscribe to the event stream programmatically — see [../api.md](../api.md).
@@ -154,7 +154,7 @@ This means:
 
 - Scrolling back through a long session always shows the original turns — the transcript opens on the last 200 messages and **Load earlier messages** at the top fetches the page before, saying how many are left.
 - A failed compaction can be retried without losing state.
-- You can audit what the agent saw at any point via the **State timeline** — the state badge in the status bar opens it. Its **Lane** tab draws one bar per turn: the phases the turn passed through, to scale, with a tick for every tool call. Selecting a bar tells that turn's story underneath — the plan the scout drew, the calls it made and what they cost, the reflect verdict and the gates that ran, and any compaction or notice. The **Map** tab draws the state machine itself, with the edges this session actually took picked out of it, and the **Timeline** tab is every transition and tool call in one filterable list.
+- You can audit what the agent saw at any point via the **State timeline** — the state badge in the status bar opens it. Its **Lane** tab draws one bar per turn: the phases the turn passed through, to scale, with a tick for every tool call. Selecting a bar tells that turn's story underneath — the plan the scout drew, the calls it made and what they cost, the recorded verdict and the gates that ran, and any compaction or notice. The **Map** tab draws the state machine itself, with the edges this session actually took picked out of it, and the **Timeline** tab is every transition and tool call in one filterable list.
 
 Three triggers fire compaction:
 
@@ -204,7 +204,7 @@ Every assistant reply also carries its own small chip — `qwen3-27b · 4.2s` �
 
 Every assistant reply can be marked **Helpful** or **Not helpful**. On a mouse the two thumbs sit in the reply's hover toolbar, next to *Copy message*; on touch that toolbar collapses into one `⋯` whose sheet holds **Copy message**, **Helpful** and **Not helpful**. Pressing the thumb that is already set removes the rating — the same button is the undo — and a thumbs-down then offers one optional line about what went wrong, which you can skip with Escape or the **Skip** button. The rating is saved either way, before the note is asked for.
 
-It is worth doing, because a rating is the only thing in the loop that is not the model's opinion of itself. Reflect's own verdict on a turn is a grade written by a model about a model; a thumbs outranks it, and outranks what Pernix reads into your next message, when the turn's outcome is recorded. That outcome is what the tool, skill and model counters behind the agent's planning are built from. The **Explorer → Self-tuning → Trust** tab reports how often the two agree.
+It is worth doing, because a rating is the only thing in the loop that is not the model's opinion of itself. The recorded outcome of a turn otherwise rests only on deterministic gates and checks, which cannot tell whether a plain answer was right; a thumbs re-stamps that outcome as yours. That outcome is what the tool, skill and model counters behind the agent's planning are built from. The **Explorer → Self-tuning → Trust** tab reports how often the two agree.
 
 Ratings are per message and stored with the session. They are never asked for on your own messages, on a reply still streaming (it has no stored message id yet — reopen the session and it can be rated), or in a self-check (canary) or worker session, whose transcripts are deliberately kept out of the learning loop.
 

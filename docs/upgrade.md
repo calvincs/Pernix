@@ -6,6 +6,34 @@ For the full list of changes by date, see [changelog.md](changelog.md). For DB s
 
 ---
 
+## Upcoming: reflect grade removed (unreleased)
+
+No migrations. Update and restart.
+
+- **No model grades turns any more.** Every finished turn writes one
+  post-mortem from deterministic gates, worker checks and how the agent loop
+  ended (`reflect_mode='turn_close'`, `outcome_source='gate'`). A thumb
+  re-stamps it `user`. Turns suspended on the user or cancelled write none.
+  Older post-mortem rows are kept as they are.
+- **Retries** come only from a failing gate or worker check, capped by
+  `reflect_max_retries` and `reflect_max_retries_worker` (both kept, default
+  2). The Settings card "Reflect" is now "Retries".
+- **Lessons** are written by memory distillation, one per tool failure whose
+  evidence is verbatim in the transcript.
+- **Gone:** deferred and next-message grading, the debrief, user
+  observations, reflect notifications, the nightly grader hold-out
+  (`data/eval/grader/` and the Trust tab's hold-out figures), dream's
+  post-mortem intake, and the scout tool `search_post_mortems`.
+- **Removed settings** (ignored if still in `data/settings.json`):
+  `reflect_enabled`, `reflect_min_messages`,
+  `reflect_nonpass_confidence_floor`, `reflect_full_transcript`,
+  `reflect_emit_digest_on_pass`, `reflect_experience`,
+  `reflect_deferred_normal`, `reflect_llm_retry`, `reflect_notify`,
+  `reflect_json_mode`, `reflect_max_lessons`, `reflect_next_turn_grading`,
+  `reflect_defer_idle_s`, `reflect_digest_max_chars_per_excerpt`,
+  `reflect_retry_budget_cap_s`, `grader_holdout_enabled`,
+  `grader_holdout_schedule`.
+
 ## Upgrading to 3.5.1
 
 Patch release, tagged as `v3.5.1`. No migrations. Update `main` (or check out

@@ -43,7 +43,7 @@ Cron expression is the standard 5-field syntax: `minute hour day month weekday`,
 
 1. The scheduler creates a new session at the cron time.
 2. `prompt` is sent as the first user message.
-3. The session runs through scout → agent loop → reflect → finalize, just like any chat session.
+3. The session runs through scout → agent loop → turn close → finalize, just like any chat session.
 4. Output (text response, files, memory entries) lands as you'd expect.
 
 Cron sessions are marked **unattended**. Two consequences:

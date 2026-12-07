@@ -79,7 +79,7 @@ The agent writes and mutates entries via memory tools:
 Writes happen at three points:
 
 - **Inside a turn** — when the agent learns something it explicitly wants to remember, or when it discovers a stored entry is wrong and needs correcting.
-- **Reflect's distillation** — after a successful turn, a background hook may distill the session's durable findings, decisions and lessons into long-term memory. How many entries that produces is the model's call; there's no fixed cap, and the prompt pushes for "fewer, sharper" over coverage. Each one passes the duplicate gate, and a distilled entry that reads as a correction of one already stored rewrites it in place (original epoch kept, correction date stamped) rather than being dropped for resembling it.
+- **Distillation** — after a successful turn, a background hook may distill the session's durable findings, decisions and lessons into long-term memory. How many entries that produces is the model's call; there's no fixed cap, and the prompt pushes for "fewer, sharper" over coverage. Each one passes the duplicate gate, and a distilled entry that reads as a correction of one already stored rewrites it in place (original epoch kept, correction date stamped) rather than being dropped for resembling it.
 - **Snooze consolidation** — during idle periods, similar entries get clustered and merged.
 
 You don't typically have to do anything to keep memory healthy — Snooze deduplicates, consolidates, and archives in the background.
