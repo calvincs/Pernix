@@ -275,7 +275,10 @@ def test_a_fresh_turnstate_is_the_only_turn_reset_in_the_manager():
     )
     offenders = [f"{i}: {line.strip()}" for i, line in enumerate(src.splitlines(), 1) if per_field.search(line)]
     assert not offenders, "Hand-written per-field turn reset in sessions/manager.py:\n  " + "\n  ".join(offenders)
-    assert "session.turn = TurnState()" in src
+    # Since 2026-12-07 the one assignment goes through _next_turn_state, which
+    # returns a fresh TurnState and carries a suspended leg's tool record.
+    assert "session.turn = _next_turn_state(session)" in src
+    assert "= TurnState()" in src.split("def _next_turn_state", 1)[1].split("\ndef ", 1)[0]
 
 
 # ---------------------------------------------------------------------------

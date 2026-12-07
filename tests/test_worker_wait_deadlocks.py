@@ -538,7 +538,7 @@ async def test_post_hooks_skip_when_awaiting_workers(mgr, monkeypatch):
 
     hooks_called: list[str] = []
 
-    async def fake_hooks(_sid, *, emit, session_obj):
+    async def fake_hooks(_sid, *, emit, session_obj, superseded=False):
         hooks_called.append(_sid)
 
     monkeypatch.setattr("sessions.hooks.run_post_task_hooks", fake_hooks)
@@ -771,7 +771,7 @@ async def test_post_hooks_only_run_in_finalizing(mgr, monkeypatch):
     in the legacy enum can no longer accidentally trigger post-hooks."""
     hooks_called: list[str] = []
 
-    async def fake_hooks(_sid, *, emit, session_obj):
+    async def fake_hooks(_sid, *, emit, session_obj, superseded=False):
         hooks_called.append(_sid)
 
     monkeypatch.setattr("sessions.hooks.run_post_task_hooks", fake_hooks)
@@ -801,7 +801,7 @@ async def test_post_hooks_run_when_finalizing(mgr, monkeypatch):
     """Confirm post-hooks DO run when the session is in FINALIZING."""
     hooks_called: list[str] = []
 
-    async def fake_hooks(_sid, *, emit, session_obj):
+    async def fake_hooks(_sid, *, emit, session_obj, superseded=False):
         hooks_called.append(_sid)
 
     monkeypatch.setattr("sessions.hooks.run_post_task_hooks", fake_hooks)

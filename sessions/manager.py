@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import copy
 import json
 import logging
 import re
@@ -371,6 +372,30 @@ def _map_termination_to_v2_reason(tr: str | None) -> tuple[str, sv2.TerminationR
 # reads it to recognize a Gap-1 resume (parent already idle when the workers
 # finished, so the resume enters as an ordinary "prompt-arrived" turn).
 _WORKER_RESUME_PREFIX = "[Watched workers have completed"
+
+
+def _next_turn_state(session: AgentSession) -> TurnState:
+    """The TurnState for the turn about to start on this session.
+
+    Fresh, with one exception. A turn that parked on the user (ask_user) or
+    on its workers (await_workers with suspend) never reached the post-turn
+    hooks, so it wrote no outcome row, and the turn that resumes it is the
+    same task. Its tool record rides along, so the row written when the task
+    finishes covers every leg. Everything else (retry counters, lessons)
+    starts clean, as before. Must be called before the SCOUTING transition,
+    while the session still reads as suspended.
+    """
+    fresh = TurnState()
+    try:
+        suspended = sv2._current_state(session) in (
+            sv2.SessionStateV2.AWAITING_USER,
+            sv2.SessionStateV2.AWAITING_WORKERS,
+        )
+    except Exception:
+        suspended = False
+    if suspended and session.turn.tool_summary:
+        fresh.tool_summary = copy.deepcopy(session.turn.tool_summary)
+    return fresh
 
 
 def _is_worker_resume(entry) -> bool:
@@ -2174,7 +2199,7 @@ class SessionManager:
             session.cancel_requested = False
             # One assignment retires the whole per-turn scratchpad (reflect,
             # eval, gate history, tool summary, hook delta-markers).
-            session.turn = TurnState()
+            session.turn = _next_turn_state(session)
             session.goal_continuation_active = False
             # Clear stale error / termination_reason from a prior turn —
             # otherwise _finalize_worker's fallback branch can mis-classify
@@ -2389,7 +2414,7 @@ class SessionManager:
             # instead, where no prior turn can still be in flight: prompt(),
             # _process_pending (the queued-popped path) and
             # _resume_from_workers.
-            session.turn = TurnState()
+            session.turn = _next_turn_state(session)
 
             # This turn's own execution options go on HERE — at the boundary of
             # the turn that owns them, not when their message was admitted. A
@@ -3779,7 +3804,7 @@ class SessionManager:
                         )
                         return
                     parent.cancel_requested = False
-                    parent.turn = TurnState()
+                    parent.turn = _next_turn_state(parent)
                     parent.error = None
                     parent.termination_reason = None
                     parent.task = self._start_turn_task(parent, self._run_agent_safe(parent, resume_msg, None))
@@ -4142,7 +4167,7 @@ class SessionManager:
             session.last_user_msg_at = now
 
     async def _run_post_hooks(self, session: AgentSession) -> None:
-        """Run post-task hooks (auto-title, distillation, reflect)."""
+        """Run post-task hooks (auto-title, distillation, worker checks, turn close)."""
         # Only run when the session is in FINALIZING — that's the only state
         # where the agent loop has completed and post-hooks are appropriate.
         # All other states (SCOUTING, PROCESSING, AWAITING_USER, AWAITING_WORKERS,
@@ -4151,12 +4176,16 @@ class SessionManager:
         # and AWAITING_WORKERS into one "idle" value.
         if sv2._current_state(session) is not sv2.SessionStateV2.FINALIZING:
             return
-        # Real queued work supersedes this turn's hooks. A queued worker-resume
-        # does not: it is the harness's own follow-up to THIS turn, and letting
-        # it suppress the hooks left the turn ungraded and undistilled (field
-        # case, session 810bc5142b05).
-        if any(not _is_worker_resume(e) for e in session.pending_messages):
-            return
+        # Real queued work (a user message, a goal continuation) goes first,
+        # but it no longer cancels this turn's record. The hooks run in
+        # superseded mode: distill is scheduled, the worker checks run and
+        # the outcome row is written (none of them waits on a model), while
+        # the title call and the check retry are left out. Skipping the
+        # hooks outright left such a turn with no outcome row and a worker
+        # with no result header. A queued worker-resume is the harness's own
+        # follow-up to THIS turn and supersedes nothing (field case, session
+        # 810bc5142b05).
+        superseded = any(not _is_worker_resume(e) for e in session.pending_messages)
 
         from sessions.hooks import run_post_task_hooks
 
@@ -4166,6 +4195,7 @@ class SessionManager:
                 session.session_id,
                 emit=session.emit_event,
                 session_obj=session,
+                superseded=superseded,
             )
         except Exception as e:
             logger.error("Post-task hooks failed for %s: %s", session.session_id, e)

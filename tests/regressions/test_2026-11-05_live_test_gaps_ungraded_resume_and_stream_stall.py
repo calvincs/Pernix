@@ -111,17 +111,21 @@ async def test_a_queued_resume_does_not_suppress_post_hooks(mgr, monkeypatch):
     ran: list = []
 
     async def _hooks(session_id, **kw):
-        ran.append(session_id)
+        ran.append((session_id, kw.get("superseded")))
 
     monkeypatch.setattr("sessions.hooks.run_post_task_hooks", _hooks)
 
     s.pending_messages.append(_resume_entry())
     await mgr._run_post_hooks(s)
-    assert ran == [sid]
+    assert ran == [(sid, False)]
 
+    # Updated 2026-12-07: real queued work used to cancel the hooks outright.
+    # It now runs them in superseded mode (the turn is recorded, nothing
+    # that waits on a model runs); see
+    # test_2026-12-07_suspended_and_superseded_turns_kept_no_record.py.
     s.pending_messages.append(PendingMessage("a real message", "", True, 0.0, 99))
     await mgr._run_post_hooks(s)
-    assert ran == [sid], "real queued work still supersedes the hooks"
+    assert ran == [(sid, False), (sid, True)]
 
 
 def _parent_collected(mgr):
@@ -179,22 +183,3 @@ async def test_a_needed_queued_resume_still_runs(mgr, monkeypatch):
     await asyncio.sleep(0)
 
     assert started and started[0].startswith(_WORKER_RESUME_PREFIX)
-
-
-# --- 1. a resume turn with no grade waiting --------------------------------
-
-
-def _resume_turn_session(mgr, monkeypatch):
-    sid = mgr.create_session(title="P")
-    s = mgr.get(sid)
-    real = db.add_message(sid, "user", "tabulate the asyncio tasks")
-    db.add_message(sid, "assistant", "", tool_calls="[]")
-    resume = db.add_message(sid, "user", _WORKER_RESUME_PREFIX + " — 1 total]")
-    db.add_message(sid, "assistant", "Here is the table.", metadata=json.dumps({"parent_user_msg_id": resume}))
-    s.current_turn_user_msg_id = resume
-    s._turn_id = 2
-    s._synthetic_turn_ids.add(2)
-    return sid, s, real
-
-
-# --- 4. the stretched window carries the resume turn's tool record ----------

@@ -18,8 +18,8 @@ from db import models as db
 
 logger = logging.getLogger("pernix.sessions.hooks")
 
-# How much of the transcript tail _maybe_reflect loads. A single turn —
-# scout row, assistant rounds, tool results, reflect row — is far smaller
+# How much of the transcript tail the worker checks load. A single turn —
+# scout row, assistant rounds, tool results, check row — is far smaller
 # than this even for a long tool loop, so the window comfortably covers the
 # turn while keeping the read bounded on a long-lived session.
 REFLECT_TAIL_MESSAGES = 400
@@ -45,12 +45,16 @@ def _strip_thinking(text: str) -> str:
     return text.strip()
 
 
-async def run_post_task_hooks(session_id: str, emit=None, session_obj=None) -> None:
+async def run_post_task_hooks(session_id: str, emit=None, session_obj=None, superseded: bool = False) -> None:
     """Run all post-task hooks for a completed session turn.
 
     Args:
         emit: Optional callback(event_dict) to emit SSE events.
-        session_obj: Optional AgentSession for Reflect state tracking.
+        session_obj: Optional AgentSession (turn state, termination reason).
+        superseded: Queued work is waiting behind this turn. Only the hooks
+            that record the turn run (distill scheduling, worker checks, turn
+            close); the title call and the check retry are skipped so the
+            queued message starts at once.
     """
     # The work below is for this one session: carry its incognito mark (or
     # the lack of one) into every task started from here. Set, not assumed:
@@ -63,12 +67,14 @@ async def run_post_task_hooks(session_id: str, emit=None, session_obj=None) -> N
     if not session:
         return
 
-    # Auto-title if still default
-    if session["title"] == "New session":
-        await _auto_title(session_id, emit=emit)
+    if not superseded:
+        # Auto-title if still default. A model call: with a message queued it
+        # waits for the next turn's end, when the title is still the default.
+        if session["title"] == "New session":
+            await _auto_title(session_id, emit=emit)
 
-    # Clean up any stale questions (answered inline or moot after turn completed)
-    await _cleanup_stale_questions(session_id, session_obj=session_obj)
+        # Clean up any stale questions (answered inline or moot after turn completed)
+        await _cleanup_stale_questions(session_id, session_obj=session_obj)
 
     # Memory distillation. Never awaited here: it is an LLM call that took up
     # to ~100 s, and a user's next message waits for FINALIZING to end.
@@ -87,9 +93,35 @@ async def run_post_task_hooks(session_id: str, emit=None, session_obj=None) -> N
         await _close_turn(session_id, session_obj, checks_results, checks)
 
     # Retry on a failing worker check: the only retry trigger. No model
-    # grades the turn.
+    # grades the turn. Queued work goes first, so a superseded turn gets a
+    # notice in place of the retry; its outcome row already says it failed.
     if checks_results and session_obj:
-        await _apply_check_retry(session_id, session, session_obj, checks_results, emit=emit)
+        if superseded:
+            await _note_superseded_retry(session_id, checks_results)
+        else:
+            await _apply_check_retry(session_id, session, session_obj, checks_results, emit=emit)
+
+
+async def _note_superseded_retry(session_id: str, check_results: list) -> None:
+    """Transcript notice for a failing check whose retry a queued message
+    pre-empted. Notice rows never reach the model's context."""
+    from core.checks import failing
+
+    bad = failing(check_results)
+    if not bad:
+        return
+    names = ", ".join(g.name for g in bad)
+    try:
+        await asyncio.to_thread(
+            db.add_message,
+            session_id,
+            "notice",
+            f"[a check failed ({names}), but a queued message pre-empted the retry: "
+            "this turn is recorded as failed and was not re-run]",
+        )
+    except Exception as e:
+        logger.debug("Superseded-retry notice insert skipped: %s", e)
+    logger.info("Check retry for %s dropped: queued message takes priority (%s failing)", session_id, names)
 
 
 async def _close_turn(session_id: str, session_obj, gate_results: list, checks: dict) -> None:

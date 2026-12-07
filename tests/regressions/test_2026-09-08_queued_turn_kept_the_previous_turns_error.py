@@ -90,8 +90,8 @@ async def test_a_queued_turn_after_a_failed_one_starts_clean(mgr, monkeypatch):
 
     observed: list[dict] = []
 
-    async def spy_hooks(session_id, emit=None, session_obj=None):
-        observed.append({"after": runs[-1], "error": session_obj.error})
+    async def spy_hooks(session_id, emit=None, session_obj=None, superseded=False):
+        observed.append({"after": runs[-1], "error": session_obj.error, "superseded": superseded})
 
     monkeypatch.setattr("sessions.hooks.run_post_task_hooks", spy_hooks)
 
@@ -112,10 +112,12 @@ async def test_a_queued_turn_after_a_failed_one_starts_clean(mgr, monkeypatch):
     assert session.termination_reason == "complete"
     assert session.error is None
 
-    # A's hooks never ran (queue non-empty), so B's pass is the only
-    # verification either turn gets — and it saw a clean session.
-    assert [o["after"] for o in observed] == ["B"], observed
-    assert observed[0]["error"] is None
+    # Updated 2026-12-07: A's hooks used to be skipped outright because B was
+    # queued. They now run in superseded mode and record A's own failure. B's
+    # pass still sees a clean session.
+    assert [(o["after"], o["superseded"]) for o in observed] == [("A", True), ("B", False)], observed
+    assert observed[0]["error"] == STREAM_ERROR
+    assert observed[1]["error"] is None
 
     # The real guards: both now reach past `if session_obj.error`.
     session_row = db.get_session(sid)
