@@ -435,6 +435,27 @@ async def test_promotion_writes_a_note_when_the_winner_is_a_post_mortem(live_sto
     assert "archived demo.ports@1000" in raw
 
 
+async def test_skill_change_winner_writes_the_note_only(live_store):
+    """A skill-change notice says something changed, not what is true now:
+    the entry stays live and only a naming note is written."""
+    from core.dream.promote import promote_validated
+
+    store = live_store
+    hid = _validated_with_loser(store, kind="memory_stale")
+    row = {r["id"]: r for r in db.list_dream_hypotheses(status="validated", limit=10)}[hid]
+    v = json.loads(row["validation_json"])
+    v["winner"] = {"type": "skill_change", "id": None, "session_id": None, "memory": False}
+    db.update_dream_hypothesis(hid, validation_json=json.dumps(v))
+    assert await promote_validated(limit=5) == 0
+    row = {r["id"]: r for r in db.list_dream_hypotheses(status="promoted", limit=10)}[hid]
+    assert row["promoted_ref"] == "noted:demo.ports@1000"
+    raw = store.read_file("demo.ports")
+    assert "<!-- @epoch: 1000 -->\n<!-- @archived: true -->" not in raw
+    assert "demo.ports@1000 may be outdated" in raw
+    hits = [r.entry.epoch for r in store.search("demo API listens on port", mode="bm25", _track_hits=False)]
+    assert 1000 in hits
+
+
 async def test_promotion_never_archives_in_user_files(live_store):
     from core.dream.promote import promote_validated, send_daily_notice
 

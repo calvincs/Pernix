@@ -7,6 +7,9 @@ contradiction / memory_stale → the judge's LOSER entry is archived
     naming the archived entry is written when the winner is a post-mortem.
     Losers in user.* files are never archived — the finding is reported in
     the daily notice instead.
+    A memory entry is archived only when the winner is a memory entry or a
+    tool-verified fact (a post-mortem). Any other winner (a skill-change
+    notice) gets the naming note only and the entry stays live.
 anything else → retired kinds (tool_pattern, lesson_ineffective,
     open_question): a historical validated row leaves the queue as
     "reported:report-only" and nothing is written.
@@ -35,6 +38,11 @@ _NO_EFFECTOR_REF = "reported:no-effector"  # no loser named (pre-structured-judg
 _MOVED_REF = "reported:evidence-moved"  # loser rewritten, moved or already archived
 _USER_FILE_REF = "reported:user-file"  # loser lives in a user.* file: notify only
 _REPORT_ONLY_REF = "reported:report-only"  # historical row of a retired kind
+_NOTED_REF = "noted:"  # winner cannot justify an archive: naming note only
+# Non-memory winners that may justify archiving a memory entry: a post-mortem
+# (gate- and tool-derived turn outcome). A skill-change notice only says that
+# something changed, not what is now true, so it never archives.
+_ARCHIVING_WINNER_TYPES = frozenset({"pm"})
 _APPLIED_KEY = "dream_applied:"
 RESTORE_HINT = "python scripts/memory_restore.py <file>@<epoch>"
 
@@ -136,6 +144,8 @@ def _promote_memory_correction(row: dict, applied: list[dict]) -> str:
         logger.info("dream: %s validated without a named loser — reported, nothing archived", row["id"][:8])
         return _NO_EFFECTOR_REF
     statement = (row.get("statement") or "").strip()
+    if not _winner_can_archive(winner):
+        return _write_naming_note(row, loser, statement)
     result = apply_memory_correction(
         loser,
         winner if isinstance(winner, dict) else None,
@@ -155,3 +165,40 @@ def _promote_memory_correction(row: dict, applied: list[dict]) -> str:
     if result["status"] == "moved":
         return _MOVED_REF
     return _NO_EFFECTOR_REF
+
+
+def _winner_can_archive(winner) -> bool:
+    if not isinstance(winner, dict):
+        return False
+    if winner.get("memory"):
+        return True
+    return str(winner.get("type") or "") in _ARCHIVING_WINNER_TYPES
+
+
+def _write_naming_note(row: dict, loser: dict, statement: str) -> str:
+    """Write a note naming the possibly stale entry; never archive it."""
+    from core.memory.ingest import correction_preamble, is_user_file
+    from core.memory.store import get_memory_store
+
+    file_name = str(loser.get("file") or "")
+    target = f"{file_name}@{loser.get('epoch')}"
+    if is_user_file(file_name):
+        return _USER_FILE_REF
+    store = get_memory_store()
+    if store is None:
+        return _NO_EFFECTOR_REF
+    preamble = correction_preamble(str(row.get("kind") or "memory_stale"), "dream", f"dream:{row['id'][:12]}")
+    result = store.add_entry(
+        content=(
+            f"{preamble}: {target} may be outdated; it was kept, not archived, because the "
+            f"evidence only shows that something changed. {statement[:600]}"
+        ),
+        file_name=file_name,
+        entry_type="note",
+        tags=f"correction,{row.get('kind')}",
+        source="dream_fix",
+        skip_dedup=True,
+    )
+    if isinstance(result, str) and result.startswith("Error"):
+        return _NO_EFFECTOR_REF
+    return _NOTED_REF + target
