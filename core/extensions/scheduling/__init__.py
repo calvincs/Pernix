@@ -969,7 +969,7 @@ async def run_job_test(name: str) -> dict:
     import tempfile
     from pathlib import Path
 
-    from core.canary.runner import _wait_for_turn_end
+    from sessions.turn_wait import wait_for_turn_end
     from core.events import get_event_bus
     from sessions import state_v2 as sv2
     from sessions.manager import get_manager
@@ -1004,10 +1004,10 @@ async def run_job_test(name: str) -> dict:
 
         await manager.prompt(sid, job.get("prompt", ""))
         turn_started = True
-        turn_ended = await _wait_for_turn_end(session, time.monotonic() + _JOB_TEST_TIMEOUT_S)
+        turn_ended = await wait_for_turn_end(session, time.monotonic() + _JOB_TEST_TIMEOUT_S)
         if not turn_ended:
             session.cancel_requested = True
-            turn_ended = await _wait_for_turn_end(session, time.monotonic() + _JOB_TEST_CANCEL_GRACE_S)
+            turn_ended = await wait_for_turn_end(session, time.monotonic() + _JOB_TEST_CANCEL_GRACE_S)
             result["error"] = f"timeout after {_JOB_TEST_TIMEOUT_S}s"
 
         result["termination_reason"] = session.termination_reason

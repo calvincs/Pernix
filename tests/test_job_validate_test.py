@@ -106,7 +106,7 @@ def test_run_job_test_isolated_run(mgr, tmp_path, monkeypatch):
     async def fake_wait(session, deadline):
         return True
 
-    monkeypatch.setattr("core.canary.runner._wait_for_turn_end", fake_wait)
+    monkeypatch.setattr("sessions.turn_wait.wait_for_turn_end", fake_wait)
 
     result = asyncio.run(scheduling.run_job_test("smoke"))
     assert result["ok"], result
