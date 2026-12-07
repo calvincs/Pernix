@@ -552,25 +552,19 @@ async def test_post_hooks_skip_when_awaiting_workers(mgr, monkeypatch):
 
 async def test_run_agent_safe_resets_retry_flags_at_turn_start(mgr, monkeypatch):
     """A new turn launched by _resume_from_workers must start with the
-    reflect/eval retry flags cleared, even if a prior turn left them True
+    retry flag cleared, even if a prior turn left it True
     via a race between suspended-turn post-hooks and the resume reset."""
     sid = mgr.create_session(title="P")
     parent = mgr.get(sid)
     # Simulate the race: suspended-turn reflect set retry=True after the
     # resume's lock-protected reset cleared it.
     parent.turn.reflect_retry_requested = True
-    parent.turn.eval_retry_requested = True
 
-    captured_flags: list[tuple[bool, bool]] = []
+    captured_flags: list[bool] = []
 
     # Stub the agent runner to capture flag state when the turn body runs.
     async def fake_runner(*, session_id, message, session, **kwargs):
-        captured_flags.append(
-            (
-                session.turn.reflect_retry_requested,
-                session.turn.eval_retry_requested,
-            )
-        )
+        captured_flags.append(session.turn.reflect_retry_requested)
 
     mgr.set_agent_runner(fake_runner)
 
@@ -612,9 +606,8 @@ async def test_run_agent_safe_resets_retry_flags_at_turn_start(mgr, monkeypatch)
     await mgr._run_agent_safe(parent, "synthesis turn", "")
 
     assert captured_flags, "agent runner should have been called"
-    reflect_flag, eval_flag = captured_flags[0]
+    reflect_flag = captured_flags[0]
     assert reflect_flag is False, f"reflect_retry_requested must be reset at start of turn; got {reflect_flag}"
-    assert eval_flag is False, f"eval_retry_requested must be reset at start of turn; got {eval_flag}"
 
 
 async def test_resume_from_workers_extends_session_budget(mgr, monkeypatch):

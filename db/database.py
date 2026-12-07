@@ -555,7 +555,7 @@ MIGRATIONS: list[tuple[int, str, list[str]]] = [
             #          and AWAITING_USER→SCOUTING (in which case parent_turn_id
             #          points to the original).
             # retry_index: 0 for the initial attempt within a turn, 1..N for
-            #              reflect/eval retries (FINALIZING→SCOUTING re-entries).
+            #              retries (FINALIZING→SCOUTING re-entries).
             # compaction_count: how many PROCESSING↔COMPACTING round-trips have
             #                   happened at the current (turn_id, retry_index).
             # reason: small controlled vocabulary so the log stays analyzable.
@@ -571,6 +571,9 @@ MIGRATIONS: list[tuple[int, str, list[str]]] = [
             reason TEXT NOT NULL,
             termination_reason TEXT,
             reflect_count INTEGER NOT NULL DEFAULT 0,
+            -- Retired with the eval-retry loop: nothing writes or reads it.
+            -- Kept because dropping a column needs a newer SQLite than
+            -- every install has.
             eval_count INTEGER NOT NULL DEFAULT 0,
             timestamp_ms INTEGER NOT NULL,
             elapsed_ms INTEGER

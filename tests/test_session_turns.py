@@ -207,7 +207,7 @@ def three_turns():
     _log(sid, 2, "processing", "finalizing", "loop-complete", m, compaction_count=1, termination_reason="complete")
     _msg(sid, "eval", m + SECOND, json.dumps({"attempt": 1, "results": [], "all_passed": True}))
     _msg(sid, "notice", m + 2 * SECOND, "💭 [contradiction] two answers disagree")
-    _log(sid, 2, "finalizing", "idle_ready", "turn-complete", n, compaction_count=1, eval_count=1)
+    _log(sid, 2, "finalizing", "idle_ready", "turn-complete", n, compaction_count=1)
 
     # ---- turn 3 (still running) -----------------------------------------
     base3 = int(time.time() * 1000) - 30 * SECOND
@@ -406,7 +406,7 @@ def test_an_older_eval_row_is_counted_without_gate_detail(three_turns):
     left by an older build still counts as one attempt."""
     turn = _by_id(db.get_turns(three_turns))[2]
     assert turn["eval"] == [{"attempt": 1}]
-    assert turn["eval_count"] == 1
+    assert "eval_count" not in turn
 
 
 def test_compaction_summary_is_parsed_out_of_its_fence(three_turns):

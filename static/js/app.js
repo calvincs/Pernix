@@ -5020,9 +5020,6 @@ function handleEvent(event) {
         if (statusEl) statusEl.classList.remove('active');
     }
 
-    else if (type === 'eval.done') {
-        renderEvalCard(event);
-    }
     else if (type === 'reflect.retry') {
         // Re-enter streaming state — agent is retrying generation
         if (!state.streaming) {
@@ -5181,31 +5178,6 @@ function handleEvent(event) {
             appendMessage('system', event.message);
             announce(event.message);
         }
-    }
-
-    else if (type === 'eval.start') {
-        updateStatus(`Eval: checking ${event.features || ''} feature(s)…`);
-        if (state.sid) updateSessionActivity(state.sid, 'evaluating…');
-    }
-
-    else if (type === 'eval.pass') {
-        appendMessage('system', `✓ Eval passed (${event.features || 0} feature(s))`);
-        updateStatus('');
-    }
-
-    else if (type === 'eval.retry') {
-        if (!state.streaming) {
-            state.streaming = true;
-            _showStopButton();
-        }
-        appendMessage('system',
-            `Eval: feature(s) failed — retrying (attempt ${event.attempt}/${event.max}).`);
-        updateStatus(`Eval: retry #${event.attempt}…`);
-    }
-
-    else if (type === 'eval.exhausted') {
-        appendMessage('system', `Eval: max retries reached (${event.attempts}/${event.max}).`);
-        updateStatus('');
     }
 
     else if (type === 'goal.budget_exceeded') {

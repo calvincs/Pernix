@@ -111,7 +111,7 @@ One record per turn, newest first, holding everything the agent produced inside 
     "turn_id": 17, "parent_turn_id": null, "retry_index": 0, "running": false,
     "started_at": "…", "ended_at": "…|null", "elapsed_ms": 115684,
     "termination_reason": "complete|null",
-    "reflect_count": 0, "eval_count": 0, "compaction_count": 0,
+    "reflect_count": 0, "compaction_count": 0,
     "phases":  [ {"state","started_at","ended_at|null","elapsed_ms","reason_in","reason_out|null"} ],
     "tool_calls": [ {"message_id","call_id","name","args_summary","latency_ms","was_error","started_at"} ],
     "scout":  {"approach","tools","tool_rationale","memory","model","scout_model",
@@ -522,7 +522,6 @@ Every event includes `seq` (sequence number), `session_id`, and `timestamp`. The
 | `reflect.circuit_breaker` | A further retry was refused because the last two attempts failed identically. Fields: `attempts`, `signature`. |
 
 The event names keep their `reflect.` prefix; no model grades the turn. `reflect.start`, `reflect.done`, `reflect.skipped`, `reflect.escalate`, `reflect.budget_exhausted` and the deferred-grade events are no longer emitted.
-| `eval.start` / `eval.pass` / `eval.done` / `eval.retry` / `eval.exhausted` | No longer emitted: the evaluation pass was removed in 3.2. The client still lists the names. |
 
 #### Goals
 | Event | Description |

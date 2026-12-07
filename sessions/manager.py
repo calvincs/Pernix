@@ -26,10 +26,6 @@ logger = logging.getLogger("pernix.sessions")
 # the current turn" still produces its own turn. Mid-turn injection has its
 # own dedicated endpoint (POST /api/chat/inject) and is unaffected.
 RAPID_FIRE_WINDOW_SECONDS = 3.0
-# Eval-retry budget per turn. The plumbing stays until follow-up C2 retires
-# it, but nothing has requested an eval retry since the feature-eval loop and
-# its eval_max_retries setting were removed (2026-10 prune).
-_EVAL_MAX_RETRIES = 2
 
 _COMBINED_PREFIX = "[Combined rapid-fire messages]"
 _COMBINED_ITEM_RE = re.compile(r"^(\d+)\.\s", re.MULTILINE)
@@ -207,30 +203,18 @@ class _AppliedExec(NamedTuple):
 def _build_retry_directive(session) -> str:
     """Collect this turn's corrective signal — the text a retry must react to.
 
-    One live producer: a failing worker check writes its text to
-    session.turn.reflect_lessons. session.turn.eval_feedback is the second
-    channel, kept for the eval-retry path that nothing requests any more.
+    One producer: a failing worker check writes its text to
+    session.turn.reflect_lessons.
 
     Returns "" for a normal (non-retry) turn.
     """
-    parts = []
-    lessons = session.turn.reflect_lessons or ""
-    if lessons:
-        parts.append(lessons)
-    feedback = session.turn.eval_feedback or ""
-    if feedback:
-        parts.append(
-            "[EVAL — registered features did not pass]\n"
-            "Fix these before reporting completion; the same judge re-runs at "
-            "turn end.\n" + feedback
-        )
-    return "\n\n".join(parts).strip()
+    return (session.turn.reflect_lessons or "").strip()
 
 
 def _check_session_budget_or_raise(session_id: str) -> None:
     """Raise LLMSessionTimeoutError if the session's LLM time budget is gone.
 
-    Called at the top of scout phases (initial turn and reflect/eval retry)
+    Called at the top of scout phases (initial turn and retry)
     to fail a turn cleanly via the existing scout-error path rather than
     letting run_scout's primary + fallback + the agent's first acquire each
     raise LLMSessionTimeoutError, producing three ERROR log lines and a
@@ -2751,22 +2735,19 @@ class SessionManager:
                 # visible notice ("notice" rows are filtered from LLM context
                 # by the compiler, so nothing leaks into the next turn).
                 _turn = session.turn
-                if (_turn.reflect_retry_requested or _turn.eval_retry_requested) and session.pending_messages:
-                    dropped_kind = "reflect" if _turn.reflect_retry_requested else "eval"
+                if _turn.reflect_retry_requested and session.pending_messages:
                     _turn.reflect_retry_requested = False
-                    _turn.eval_retry_requested = False
                     try:
                         db.add_message(
                             session.session_id,
                             "notice",
-                            f"[{dropped_kind} verdict was 'retry', but a queued message pre-empted the retry "
+                            "[reflect verdict was 'retry', but a queued message pre-empted the retry "
                             "— this turn's outcome is unverified; see the reflect entry above for details]",
                         )
                     except Exception as _e:
                         logger.debug("Dropped-retry notice insert skipped: %s", _e)
                     logger.info(
-                        "%s retry for session %s dropped — queued message takes priority",
-                        dropped_kind,
+                        "reflect retry for session %s dropped — queued message takes priority",
                         session.session_id,
                     )
 
@@ -2779,26 +2760,13 @@ class SessionManager:
                 ):
                     _turn.reflect_retry_requested = False
                     logger.info("Reflect retry #%d for session %s", _turn.reflect_count, session.session_id)
-                    await self._run_agent_retry(session, message, system_prompt, retry_kind="reflect-retry")
-                    continue
-
-                # Eval retry (only if reflect didn't retry)
-                in_finalizing = sv2._current_state(session) == sv2.SessionStateV2.FINALIZING
-                if (
-                    _turn.eval_retry_requested
-                    and _turn.eval_count < _EVAL_MAX_RETRIES
-                    and not session.pending_messages
-                    and in_finalizing
-                ):
-                    _turn.eval_retry_requested = False
-                    logger.info("Eval retry #%d for session %s", _turn.eval_count, session.session_id)
-                    await self._run_agent_retry(session, message, system_prompt, retry_kind="eval-retry")
+                    await self._run_agent_retry(session, message, system_prompt)
                     continue
                 break
         except asyncio.CancelledError:
             session.termination_reason = "cancelled"
             session.pause_event.set()
-            # A cancel arrived during a reflect/eval retry (_run_agent_retry
+            # A cancel arrived during a retry (_run_agent_retry
             # already transitioned the session to CANCELLING and re-raised).
             # Complete the CANCELLING → IDLE_READY arc here so the session
             # doesn't linger in CANCELLING waiting for the 30s reaper timeout.
@@ -3296,16 +3264,14 @@ class SessionManager:
         session: AgentSession,
         message: str,
         system_prompt: str,
-        *,
-        retry_kind: str = "reflect-retry",
     ) -> None:
-        """Run scout → agent for a Reflect or Eval retry. Entered while the
-        caller's session is in FINALIZING; exits back in FINALIZING so the
-        caller's post-hooks loop can re-run. retry_kind ∈ {reflect-retry, eval-retry}."""
+        """Run scout → agent for a retry. Entered while the caller's session
+        is in FINALIZING; exits back in FINALIZING so the caller's post-hooks
+        loop can re-run."""
         session.error = None  # Clear previous error for fresh retry
         try:
             # FINALIZING → SCOUTING (new retry_index for the state log)
-            sv2.transition(session, sv2.SessionStateV2.SCOUTING, retry_kind)
+            sv2.transition(session, sv2.SessionStateV2.SCOUTING, "reflect-retry")
 
             await self._run_scout_and_process(session, message, is_retry=True)
 

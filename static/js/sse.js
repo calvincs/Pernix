@@ -85,8 +85,6 @@ const EVENT_TYPES = [
     'browse.start', 'browse.done',
     // Deterministic retries (worker checks)
     'reflect.retry', 'reflect.exhausted', 'reflect.circuit_breaker',
-    // Eval (autonomous evaluation pass)
-    'eval.start', 'eval.pass', 'eval.done', 'eval.retry', 'eval.exhausted',
     // Snooze (idle-time consolidation)
     'snooze.start', 'snooze.activity', 'snooze.done',
     // Model switches (mid-turn override + scout-routed pill)

@@ -90,7 +90,7 @@ class TerminationReason(str, Enum):
 #   compact-critical, compact-overflow, compact-done, compaction-failed,
 #   ask-user, pause-requested, pause-observed, resume, cancel-requested,
 #   cancel-during-pause, cancel-complete, cancel-timeout, loop-complete,
-#   round-ceiling, stuck-loop, agent-error, reflect-retry, eval-retry, turn-complete,
+#   round-ceiling, stuck-loop, agent-error, reflect-retry, turn-complete,
 #   finalize-error, answer-received, question-dismissed,
 #   invariant-violation, reaper-unstick
 
@@ -150,10 +150,9 @@ TRANSITIONS: dict[tuple[S, str], S] = {
     # Cancellation terminal
     (S.CANCELLING, "cancel-complete"): S.IDLE_READY,
     (S.CANCELLING, "cancel-timeout"): S.IDLE_READY,
-    # Finalizing — either loop back for reflect/eval retry, or terminate the turn
+    # Finalizing — either loop back for a retry, or terminate the turn
     (S.FINALIZING, "cancel-requested"): S.CANCELLING,
     (S.FINALIZING, "reflect-retry"): S.SCOUTING,
-    (S.FINALIZING, "eval-retry"): S.SCOUTING,
     (S.FINALIZING, "turn-complete"): S.IDLE_READY,
     (S.FINALIZING, "finalize-error"): S.IDLE_READY,
     # Awaiting user
@@ -239,8 +238,8 @@ _NEW_TURN_REASONS: frozenset[str] = frozenset(
     }
 )
 
-# Reasons that increment retry_index (reflect/eval retry within same turn).
-_RETRY_REASONS: frozenset[str] = frozenset({"reflect-retry", "eval-retry"})
+# Reasons that increment retry_index (a retry within the same turn).
+_RETRY_REASONS: frozenset[str] = frozenset({"reflect-retry"})
 
 # Reasons that increment compaction_count (PROCESSING↔COMPACTING loops).
 _COMPACT_ENTER_REASONS: frozenset[str] = frozenset(
@@ -464,7 +463,6 @@ def transition(
             reason=reason if edge_ok else f"invariant-violation:{reason}",
             termination_reason=termination_reason.value if termination_reason else None,
             reflect_count=int(_turn.reflect_count or 0),
-            eval_count=int(_turn.eval_count or 0),
             timestamp_ms=int(time.time() * 1000),
             elapsed_ms=elapsed,
             persist_state=True,

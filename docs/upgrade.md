@@ -56,6 +56,13 @@ Migrations **v50**, **v51** and **v52** run on startup. Update and restart.
   most 7 days past `worker_session_retention_days`. After that a worker is
   judged on its own (at rest and read, or past
   `worker_abandoned_after_days`). The cap is fixed, not a setting.
+- **The eval-retry loop is gone.** Nothing had requested an eval retry
+  since the feature judge was removed in 3.2. The turn loop, the turn state,
+  the `eval-retry` state transition and the client handlers for the
+  `eval.*` events are removed. `GET /api/sessions/{id}/turns` no longer
+  returns `eval_count`. The `session_state_log.eval_count` column stays
+  (unused). Older log rows with an `eval-retry` reason still show in the
+  State timeline.
 - **Long-active session alert.** Dream checks once an hour, without a model
   call, for sessions busy for more than 24 hours (or driven by a goal for
   that long). Each gets one notice: still working (a message, tool result,

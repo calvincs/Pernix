@@ -16,6 +16,9 @@ Shipped defect (architecture review 2026-08-07, §2.3 and §3.3):
 Fix: both producers write to one channel, `_build_retry_directive`, which the
 manager stamps onto `ScoutReport.retry_directive` — the report the agent
 reads — regardless of which scout path produced the report.
+
+The eval producer and its retry loop were removed in 2026-12; the channel
+now carries the worker-check lessons only.
 """
 
 import pytest
@@ -66,23 +69,6 @@ async def test_reflect_lessons_reach_the_agent_when_scout_is_bypassed(monkeypatc
     assert seen, "agent runner never ran"
     assert "wrote no file" in seen[0], "reflect lessons never reached the agent's prompt"
     assert "[RETRY — PREVIOUS ATTEMPT FAILED VERIFICATION]" in seen[0]
-
-
-async def test_eval_feedback_reaches_the_agent(monkeypatch, mgr_and_session):
-    mgr, session = mgr_and_session
-    _bypass_scout(monkeypatch)
-
-    seen: list[str] = []
-
-    async def _runner(session_id, message, session, pre_saved=False, is_retry=False):
-        seen.append(session.last_scout_report.retry_directive)
-
-    mgr.set_agent_runner(_runner)
-    session.turn.eval_feedback = "todo_list: the delete button does nothing"
-
-    await mgr._run_scout_and_process(session, "build the app", is_retry=True)
-
-    assert seen and "delete button does nothing" in seen[0]
 
 
 async def test_a_normal_turn_carries_no_directive(monkeypatch, mgr_and_session):

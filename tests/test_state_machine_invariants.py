@@ -250,9 +250,6 @@ def test_turn_scoped_fields_do_not_live_on_the_session():
         "reflect_lessons",
         "reflect_retry_requested",
         "retry_excluded_tools",
-        "eval_count",
-        "eval_retry_requested",
-        "eval_feedback",
         "last_tool_summary",
     }
     leaked = fields & moved
@@ -270,8 +267,8 @@ def test_a_fresh_turnstate_is_the_only_turn_reset_in_the_manager():
     # just honoured, not clearing the turn.
     per_field = re.compile(
         r"\b(?:session|parent)\.(?:turn\.)?"
-        r"(?:reflect_count|reflect_lessons|reflect_retry_requested|eval_count|eval_feedback|"
-        r"retry_excluded_tools|eval_retry_requested|tool_summary)\s*=\s*(?:0|\"\"|''|False|set\(\)|\{\})"
+        r"(?:reflect_count|reflect_lessons|reflect_retry_requested|"
+        r"retry_excluded_tools|tool_summary)\s*=\s*(?:0|\"\"|''|False|set\(\)|\{\})"
     )
     offenders = [f"{i}: {line.strip()}" for i, line in enumerate(src.splitlines(), 1) if per_field.search(line)]
     assert not offenders, "Hand-written per-field turn reset in sessions/manager.py:\n  " + "\n  ".join(offenders)

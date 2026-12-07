@@ -1274,7 +1274,6 @@ def add_state_log(
     compaction_count: int = 0,
     termination_reason: str | None = None,
     reflect_count: int = 0,
-    eval_count: int = 0,
     elapsed_ms: int | None = None,
     persist_state: bool = False,
 ) -> int:
@@ -1283,8 +1282,8 @@ def add_state_log(
             """INSERT INTO session_state_log
                (session_id, turn_id, parent_turn_id, retry_index, compaction_count,
                 from_state, to_state, reason, termination_reason,
-                reflect_count, eval_count, timestamp_ms, elapsed_ms)
-               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                reflect_count, timestamp_ms, elapsed_ms)
+               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
             (
                 session_id,
                 turn_id,
@@ -1296,7 +1295,6 @@ def add_state_log(
                 reason,
                 termination_reason,
                 reflect_count,
-                eval_count,
                 timestamp_ms,
                 elapsed_ms,
             ),
@@ -1827,7 +1825,6 @@ def _turn_record(page_turn: dict, rows: list[dict], msgs: list[dict], usage: lis
         "elapsed_ms": max(0, end_ms - first["timestamp_ms"]),
         "termination_reason": termination,
         "reflect_count": max(int(r["reflect_count"] or 0) for r in rows),
-        "eval_count": max(int(r["eval_count"] or 0) for r in rows),
         "compaction_count": max(int(r["compaction_count"] or 0) for r in rows),
         "phases": _turn_phases(rows, closed, end_ms),
         "tool_calls": tool_calls,

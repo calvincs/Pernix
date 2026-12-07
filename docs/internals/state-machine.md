@@ -56,7 +56,7 @@ PAUSE_REQUESTED  → CANCELLING        reason=cancel-during-pause
 PAUSED           → PROCESSING        reason=resume
 PAUSED           → CANCELLING        reason=cancel-during-pause
 CANCELLING       → IDLE_READY        reason=cancel-complete|cancel-timeout
-FINALIZING       → SCOUTING          reason=reflect-retry|eval-retry  (same turn_id, retry_index++)
+FINALIZING       → SCOUTING          reason=reflect-retry  (same turn_id, retry_index++)
 FINALIZING       → IDLE_READY        reason=turn-complete|finalize-error
 AWAITING_USER    → SCOUTING          reason=answer-received    (new turn_id, parent_turn_id=prev)
 AWAITING_USER    → CANCELLING        reason=cancel-requested
@@ -98,10 +98,10 @@ they can emit are checked by test rather than discovered in production:
 
 Accepted transitions update `sessions.state_v2` and append the log in the same transaction. Memory and SSE advance only after commit; a persistence failure leaves the prior state intact.
 
-Table: `session_state_log` (append-only). Columns: `session_id, turn_id, parent_turn_id, retry_index, compaction_count, from_state, to_state, reason, termination_reason, reflect_count, eval_count, timestamp_ms, elapsed_ms`.
+Table: `session_state_log` (append-only). Columns: `session_id, turn_id, parent_turn_id, retry_index, compaction_count, from_state, to_state, reason, termination_reason, reflect_count, timestamp_ms, elapsed_ms` (plus `eval_count`, a retired column nothing writes or reads).
 
 - `turn_id` increments on `prompt-arrived`, `answer-received` and `workers-complete`. An answer turn gets `parent_turn_id = <previous turn_id>` so the UI can group multi-round dialogs.
-- `retry_index` increments on `reflect-retry` and `eval-retry`; all rows in a retry share the same `turn_id`.
+- `retry_index` increments on `reflect-retry`; all rows in a retry share the same `turn_id`.
 - `compaction_count` increments each time PROCESSING → COMPACTING happens within a retry.
 - Retention: `retention.prune_cron()` (`core/retention.py:84-109`) prunes rows older than 30 days while keeping the most recent 500 per session, so the last turn of every session stays inspectable regardless of age. Snooze's Activity 7 (`cron_cleanup`) and maintenance's 24h fallback own the cadence; the sweep itself lives in `core/retention.py`, not `core/snooze.py`.
 
@@ -129,7 +129,7 @@ Every one of these must also appear in `EVENT_TYPES` in `static/js/sse.js`: `Eve
 | `waiting_for_input` | Derived read-only property: `True` iff `state == AWAITING_USER` |
 | `cancel_requested` | Kept as cooperative bool signal (HTTP cancel endpoint sets it outside the lock) |
 | `pause_event` | Kept as asyncio primitive (also preserves a pending pause through COMPACTING) |
-| `reflect_retry_requested` / `eval_retry_requested` | Kept as internal post-hooks flags (nothing sets `eval_retry_requested` any more) |
+| `reflect_retry_requested` | Kept as an internal post-hooks flag |
 | `has_background_tasks` | Kept (orthogonal — snooze/distill, not turn state) |
 | `termination_reason` | Kept, typed as `TerminationReason` enum, copied into state_log |
 
@@ -261,9 +261,6 @@ _run_agent_safe:                                  (manager.py:1260)
                                 worker checks, turn close, check retry (sessions/hooks.py)
         if reflect_retry_requested and count < cap and queue empty and still FINALIZING:
           _run_agent_retry()  → SCOUTING → PROCESSING → FINALIZING again  (manager.py:2008)
-          continue
-        if eval_retry_requested (same guards):
-          _run_agent_retry()
           continue
         break
     ────────────────────────────────────────────────────────────────
