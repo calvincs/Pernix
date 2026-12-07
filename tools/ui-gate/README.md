@@ -200,6 +200,6 @@ and that every control in the panel is at least 44px.
 | | |
 |---|---|
 | `run.sh` | boots, seeds, runs, tears down |
-| `seed.py` | the fixture: a chat with markdown, a code block, a wide table, three tool rounds, a 120-message session for paging, a fan-out parent with three workers, three spaces, cron/snooze/canary sessions, a three-turn state log for the timeline, and one notification of each tier plus a ×3 repeat and a dismissed row |
+| `seed.py` | the fixture: a chat with markdown, a code block, a wide table, three tool rounds, a 120-message session for paging, a fan-out parent with three workers, three spaces, cron/snooze sessions, a three-turn state log for the timeline, and one notification of each tier plus a ×3 repeat and a dismissed row |
 | `check.py` | the checks themselves; run directly if you already have a seeded instance |
 | `desktop-baseline.json` | see above |

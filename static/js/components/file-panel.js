@@ -17,8 +17,6 @@ import {
     buildActiveTab, buildScheduledTab, buildHistoryTab,
     setJobsCallbacks, clearElapsedTimers,
 } from './modals/jobs.js';
-import { renderCanaryTab } from './modals/canary.js';
-import { renderTrustTab } from './modals/trust.js';
 import { isIncognito } from '../incognito.js';
 import { announce, overlayDepth } from '../a11y.js';
 
@@ -117,7 +115,7 @@ function loadMonaco() {
  * can be reached with a thumb. The textarea is the SAME contract, keeps the
  * system keyboard, its autocorrect and its selection handles, and is what a
  * phone can actually edit a file in. Every editor on the surface goes
- * through here, so the skill, memory, canary and space-directive editors
+ * through here, so the skill, memory and space-directive editors
  * come along.
  */
 async function createCodeEditor(host, content, lang, onChange) {
@@ -210,10 +208,10 @@ const DEFAULT_WIDTH = 360;
 //
 // The Explorer carried nine peer tabs in one wrapping strip. At any panel
 // width worth using they took two rows of ten-point uppercase, and nothing
-// said that "Canary" and "Workspace" are different KINDS of thing — a file
+// said that "Servers" and "Workspace" are different KINDS of thing — a file
 // browser sat beside a governance surface as equals.
 //
-// Five groups, each with its own sub-tabs, puts the nine leaves one level
+// Groups, each with its own sub-tabs, put the leaves one level
 // down and gives the top strip a shape that fits (and scrolls, rather than
 // wrapping, when it doesn't). LEAF KEYS ARE UNCHANGED: every existing deep
 // link — openFilePanel({tab:'memory'}), {tab:'jobs'}, {tab:'workspace'} —
@@ -221,7 +219,7 @@ const DEFAULT_WIDTH = 360;
 // settings still use ride along in each tab's title. (S7)
 // ---------------------------------------------------------------------------
 
-// Exported because the Ctrl+K palette offers these same nine panes by name.
+// Exported because the Ctrl+K palette offers these same panes by name.
 // It derives its labels from this table rather than keeping a second copy:
 // the first copy drifted within one release, and a palette entry that names a
 // tab the Explorer no longer has is worse than no entry at all.
@@ -245,15 +243,6 @@ export const EXPLORER_GROUPS = [
     {
         key: 'automation', label: 'Automation', icon: 'clock',
         tabs: [{ key: 'jobs', label: 'Jobs' }],
-    },
-    {
-        key: 'tuning', label: 'Self-tuning', icon: 'refresh',
-        tabs: [
-            { key: 'canary', label: 'Self-checks', term: 'Canary' },
-            // Last, and deliberately so: it reads across the suite and the
-            // grader rather than governing a subsystem of its own.
-            { key: 'trust', label: 'Trust' },
-        ],
     },
 ];
 
@@ -710,8 +699,6 @@ function buildPanelDOM() {
     const jobsContent = el('div', { class: 'fp-tab-content', 'data-tab': 'jobs', id: 'fp-jobs' });
     const toolsContent = el('div', { class: 'fp-tab-content', 'data-tab': 'tools', id: 'fp-tools' });
     const mcpContent = el('div', { class: 'fp-tab-content', 'data-tab': 'mcp', id: 'fp-mcp' });
-    const canaryContent = el('div', { class: 'fp-tab-content', 'data-tab': 'canary', id: 'fp-canary' });
-    const trustContent = el('div', { class: 'fp-tab-content', 'data-tab': 'trust', id: 'fp-trust' });
 
     _panel.appendChild(handle);
     _panel.appendChild(header);
@@ -722,8 +709,6 @@ function buildPanelDOM() {
     _panel.appendChild(toolsContent);
     _panel.appendChild(mcpContent);
     _panel.appendChild(jobsContent);
-    _panel.appendChild(canaryContent);
-    _panel.appendChild(trustContent);
 
     renderTabs();
 }
@@ -878,7 +863,7 @@ function renderTabs() {
                 'aria-controls': `fp-${t.key}`,
                 tabindex: selected ? '0' : '-1',
                 // The internal term stays one hover away: the docs, the
-                // settings and the agent's logs all still say "Canary".
+                // settings and the agent's logs all still say "MCP".
                 title: t.term ? `${t.label} (${t.term})` : t.label,
             }, [text(t.label)]);
             btn.addEventListener('click', () => _selectTab(t.key));
@@ -919,8 +904,6 @@ async function loadTabData() {
     else if (_state.tab === 'tools') await loadTools();
     else if (_state.tab === 'mcp') await loadMcp();
     else if (_state.tab === 'jobs') await loadJobs();
-    else if (_state.tab === 'canary') await renderCanaryTab(document.getElementById('fp-canary'));
-    else if (_state.tab === 'trust') await renderTrustTab(document.getElementById('fp-trust'));
 }
 
 // ---------------------------------------------------------------------------
@@ -4659,7 +4642,6 @@ function sessionTypeDot(sessionType) {
         cron: 'cron',
         rlm: 'rlm',
         snooze: 'snooze',
-        canary: 'canary',
     };
     const cls = typeMap[sessionType] || 'chat';
     return el('span', { class: `session-dot ${cls}`, title: sessionType || 'session' });

@@ -16,7 +16,7 @@ import { isIncognito } from '../incognito.js';
 
 // The label is what a user reads; `term` is the internal word the docs, the
 // settings and the agent's own logs still use. Naming the row after the
-// machinery ("Cron", "RLM", "Canary") taught a first-time reader six words
+// machinery ("Cron", "RLM") taught a first-time reader six words
 // for things they have never made — so the row says what the session IS and
 // keeps the internal term one hover away, in the title. (N9)
 //
@@ -30,7 +30,6 @@ const SESSION_TYPES = {
     worker: { label: 'Worker',      cls: 'worker', color: 'var(--teal-dim)', api: 'worker' },
     snooze: { label: 'Dream',       cls: 'snooze', color: 'var(--dream)',    api: 'snooze' },
     rlm:    { label: 'Large-input', cls: 'rlm',    color: 'var(--rlm)',      term: 'RLM',    api: 'rlm' },
-    canary: { label: 'Self-check',  cls: 'canary', color: 'var(--canary)',   term: 'canary', api: 'canary' },
 };
 
 // "Hide Scheduled sessions (cron)" — the internal term rides along so the
@@ -239,9 +238,9 @@ export async function refreshSuggestions() {
 // The legend hid types in the browser for as long as it has existed, and that
 // cannot help with the problem it looks like it solves: the row was already
 // on the page it was being hidden from. On a machine-heavy instance the 500
-// most recently updated sessions are mostly canary self-checks, workers and
+// most recently updated sessions were mostly synthetic self-checks, workers and
 // cron runs — so a third of the user's chats made page one and the rest sat
-// behind "Load older sessions", with "Self-check" switched off the whole time.
+// behind "Load older sessions", with that type switched off the whole time.
 //
 // So the hidden set drives the REQUEST now. The server drops those types in
 // SQL before the LIMIT, which is what makes the page refill with what is left
@@ -720,7 +719,7 @@ export function renderSessionList(sessions, activeSid, spaces = []) {
 
     // What this page holds, per type — the legend's fallback when no server
     // census has arrived. setTypeCounts() supersedes it the moment one does.
-    const counts = { chat: 0, cron: 0, worker: 0, snooze: 0, rlm: 0, canary: 0 };
+    const counts = { chat: 0, cron: 0, worker: 0, snooze: 0, rlm: 0 };
     for (const s of sessions) counts[_getTypeKey(s)]++;
     _payloadCounts = counts;
     _updateLegendCounts();
@@ -798,8 +797,8 @@ export function renderSessionList(sessions, activeSid, spaces = []) {
     for (const g of GROUP_ORDER) {
         buckets[g].sort(
             (a, b) =>
-                (['cron', 'snooze', 'canary'].includes(_getTypeKey(a)) ? 1 : 0) -
-                (['cron', 'snooze', 'canary'].includes(_getTypeKey(b)) ? 1 : 0)
+                (['cron', 'snooze'].includes(_getTypeKey(a)) ? 1 : 0) -
+                (['cron', 'snooze'].includes(_getTypeKey(b)) ? 1 : 0)
         );
     }
 
@@ -1394,7 +1393,6 @@ function _getTypeKey(session) {
     if (session.session_type === 'worker') return 'worker';
     if (session.session_type === 'snooze') return 'snooze';
     if (session.session_type === 'rlm') return 'rlm';
-    if (session.session_type === 'canary') return 'canary';
     if (session.session_type === 'cron') return 'cron';
     if (session.title && session.title.startsWith('Cron:')) return 'cron';
     return 'chat';
@@ -1402,7 +1400,7 @@ function _getTypeKey(session) {
 
 // Session kinds that run on their own schedule. A running one is never what a
 // person opening the UI came to watch, so it never takes the first view.
-const BACKGROUND_TYPES = new Set(['cron', 'snooze', 'canary']);
+const BACKGROUND_TYPES = new Set(['cron', 'snooze']);
 
 /**
  * The session a fresh load should open: the most recently updated running

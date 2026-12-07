@@ -771,7 +771,6 @@ body.sidebar-resizing {
 .session-dot.worker { background: var(--teal-dim); }
 .session-dot.snooze { background: var(--dream); }
 .session-dot.rlm    { background: var(--rlm); }
-.session-dot.canary { background: var(--canary); }
 .session-dot.active-pulse { --pulse-dip: 0.2; animation: pulse var(--pulse-fast) ease-in-out infinite; }
 
 /* Session activity ticker */
@@ -857,7 +856,6 @@ body.sidebar-resizing {
 .legend-dot.worker { background: var(--teal-dim); }
 .legend-dot.snooze { background: var(--dream); }
 .legend-dot.rlm    { background: var(--rlm); }
-.legend-dot.canary { background: var(--canary); }
 
 .legend-label {
     letter-spacing: 0.03em;

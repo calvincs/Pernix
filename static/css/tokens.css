@@ -57,8 +57,6 @@
     --dream-subtle: color-mix(in srgb, var(--dream) 10%, transparent);
     --rlm: #c06c8c;
     --rlm-subtle: color-mix(in srgb, var(--rlm) 10%, transparent);
-    --canary: #c9a35a;
-    --canary-subtle: color-mix(in srgb, var(--canary) 10%, transparent);
     /* Incognito sessions: a cool silver, so it reads as "out of sight"
        rather than as any of the session-type colours above. */
     --incognito: #9fb0c8;
@@ -250,7 +248,6 @@
     --teal-dim: #12463a;
     --dream: #5c3ba3;
     --rlm: #992f5e;
-    --canary: #7d5a12;
     --incognito: #3b4b66;
     --warning: #7d5500;
 
@@ -303,7 +300,6 @@
     --teal-dim: #12463a;
     --dream: #5c3ba3;
     --rlm: #992f5e;
-    --canary: #7d5a12;
     --incognito: #3b4b66;
     --warning: #7d5500;
 

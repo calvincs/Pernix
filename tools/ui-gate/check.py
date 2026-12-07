@@ -42,14 +42,14 @@ results = []  # (viewport, name, ok, detail, level)
 console_errors = []
 
 
-# The two routes that legitimately 404 until the trust-loop backend (W2)
+# The route that legitimately 404s until the trust-loop backend (W2)
 # merges: the client asks ONCE per page load whether this server can store a
-# message rating, and the Trust tab asks for the metrics. Chromium logs a
+# message rating. Chromium logs a
 # fetch that comes back 404 as a console error, so an unfiltered gate would
 # fail on the exact degradation path the client is written to handle — the
 # one message_feedback() below asserts. Once the routes exist nothing matches
 # this and the allowance costs nothing.
-PENDING_ROUTES = ("/feedback", "/api/trust")
+PENDING_ROUTES = ("/feedback",)
 
 # Their settings siblings: rows registered here in the browser whose keys the
 # 3.2 backend adds. Same rule — until the server publishes them, they do not
@@ -785,21 +785,6 @@ def run_vp(browser, name, w, h, opts):
             "() => { const b=[...document.querySelectorAll('#file-panel button')].find(x=>x.textContent.trim()==='cancel'); b && b.click(); }"
         )
         time.sleep(0.4)
-        pg.evaluate("() => document.getElementById('fp-group-tuning')?.click()")
-        time.sleep(0.6)
-        pg.evaluate("() => document.getElementById('fp-tab-canary')?.click()")
-        time.sleep(0.8)
-        ov = pg.evaluate(
-            "() => { const bs=[...document.querySelectorAll('#file-panel .adaptive-head button, #file-panel .adaptive-head .adaptive-btn')].filter(b=>b.offsetParent); const rs=bs.map(b=>b.getBoundingClientRect()); let overlap=false; for(let i=0;i<rs.length;i++) for(let j=i+1;j<rs.length;j++){ const a=rs[i], c=rs[j]; if(a.left<c.right-1 && c.left<a.right-1 && a.top<c.bottom-1 && c.top<a.bottom-1) overlap=true; } return {n: rs.length, overlap, cut: rs.some(r=>r.right>innerWidth+1)}; }"
-        )
-        check(
-            name,
-            "m2: Self-checks toolbar buttons do not overlap or overflow",
-            ov["n"] > 0 and not ov["overlap"] and not ov["cut"],
-            ov,
-            "m2",
-        )
-        shot("selfchecks")
     pg.evaluate("() => document.querySelector('.fp-close')?.click()")
     time.sleep(0.4)
     check(name, "explorer closes", pg.evaluate("() => !document.querySelector('#file-panel.open')"))
@@ -1727,9 +1712,9 @@ CLICK_SHOW_ALL = r"""(label) => {
 
 LEGEND_STATE = r"""async () => {
   const m = await import('/static/js/components/sidebar.js');
-  const entry = document.querySelector('.legend-item[data-type="canary"]');
+  const entry = document.querySelector('.legend-item[data-type="snooze"]');
   return {hidden: m.getHiddenTypes(), query: m.sessionsQuery(),
-          canaryRows: document.querySelectorAll('.session-item .session-dot.canary').length,
+          snoozeRows: document.querySelectorAll('.session-item .session-dot.snooze').length,
           rows: document.querySelectorAll('.session-item').length,
           count: (entry.querySelector('.legend-count')||{}).textContent,
           entryHidden: entry.hidden}; }"""
@@ -1853,16 +1838,16 @@ def sidebar_scale(browser):
     # --- hiding a type in the legend leaves it out of the request
     reqs = []
     pg.on("request", lambda r: reqs.append(r.url) if "/api/sessions?" in r.url else None)
-    pg.evaluate("() => document.querySelector('.legend-item[data-type=\"canary\"]').click()")
+    pg.evaluate("() => document.querySelector('.legend-item[data-type=\"snooze\"]').click()")
     time.sleep(1.6)
     leg = pg.evaluate(LEGEND_STATE)
-    carried = [u for u in reqs if "exclude_types=canary" in u]
+    carried = [u for u in reqs if "exclude_types=snooze" in u]
     check(
         "sidebar-scale",
-        "m2: hiding Self-check leaves canaries off the page and out of the request",
-        leg["hidden"] == ["canary"]
-        and leg["query"] == "&exclude_types=canary"
-        and leg["canaryRows"] == 0
+        "m2: hiding Dream leaves those sessions off the page and out of the request",
+        leg["hidden"] == ["snooze"]
+        and leg["query"] == "&exclude_types=snooze"
+        and leg["snoozeRows"] == 0
         and leg["rows"] > 0
         and bool(carried),
         {**leg, "carried": carried[:2], "requests": reqs[:4]},
@@ -1873,7 +1858,7 @@ def sidebar_scale(browser):
     check(
         "sidebar-scale",
         "m2: the legend keeps naming the type it is hiding",
-        leg["count"] == "30" and not leg["entryHidden"],
+        leg["count"] == "31" and not leg["entryHidden"],
         leg,
         "m2",
     )
@@ -2083,47 +2068,16 @@ def space_suggestions_flow(browser):
 
 
 # ---------------------------------------------------------------------------
-# The thumbs on an assistant answer, and the Trust tab beside them
+# The thumbs on an assistant answer
 # ---------------------------------------------------------------------------
-# Both surfaces call routes that arrive with the trust-loop backend (W2), so
+# The rating routes arrive with the trust-loop backend (W2), so
 # these passes supply the routes themselves with page.route(). That is not a
 # workaround: stubbing is the only way to drive the whole loop — a stored
 # rating, a toggle, an undo, an optional note — deterministically, without a
 # turn actually running. The un-stubbed half (this server has neither route)
-# is asserted by trust_loop_absent() at the end, because "the controls are
+# is asserted by feedback_absent() at the end, because "the controls are
 # simply not there" is what the client promises on an older server.
 
-TRUST_PAYLOAD = {
-    "grader": {
-        "agreement": 0.72,
-        "n": 25,
-        # The report shape since the O4 fix (2026-10): accuracy covers graded
-        # cases only, so the panel also shows whole-suite success and completion.
-        "holdout": {
-            "accuracy": 0.9,
-            "n": 10,
-            "total": 11,
-            "attempted": 11,
-            "graded": 10,
-            "correct": 9,
-            "failed": 1,
-            "ungradable": 1,
-            "success_rate": 0.8182,
-            "completion_rate": 0.9091,
-            "ran_at": "2026-09-04T00:00:00Z",
-            "model": "qwen3-27b",
-        },
-    },
-    "outcomes": {
-        "by_source": {"llm": 140, "next_turn": 31, "user": 9},
-        "graded_7d": 180,
-        "user_turns_7d": 190,
-    },
-    "canaries": {"contaminated_14d": 0, "runs_14d": 44, "fails_14d": 1},
-}
-
-# The toolbar (or sheet trigger) on the first assistant answer and the first
-# user message: what each carries, what it is named, and how big it is.
 ACTIONS_JS = r"""() => {
   const read = (m) => m ? [...m.querySelectorAll('.msg-actions button')].map(b => {
       const r = b.getBoundingClientRect();
@@ -2147,25 +2101,6 @@ SHEET_ROWS_JS = r"""() => {
               (i.querySelector('.sheet-item-label')||{textContent:''}).textContent.trim()),
           hints: [...card.querySelectorAll('.sheet-item-hint')].map(h => h.textContent.trim())};
 }"""
-
-TRUST_JS = r"""() => {
-  const c = document.getElementById('fp-trust');
-  if (!c) return null;
-  const t = (n) => (n ? n.textContent.trim() : '');
-  // A number pushed against the panel's own edge is the shape of a tab that
-  // forgot to take the Explorer's padding — which is exactly what happened
-  // the first time this tab was written.
-  const panel = document.getElementById('file-panel');
-  const edge = panel ? panel.getBoundingClientRect().right : 0;
-  return {children: c.children.length,
-          cut: [...c.querySelectorAll('.trust-stat-row')]
-                 .filter(r => r.getBoundingClientRect().right > edge - 2).length,
-          stats: [...c.querySelectorAll('.trust-stat')].map(s => ({
-              label: t(s.querySelector('.trust-stat-label')),
-              value: t(s.querySelector('.trust-stat-value')),
-              note: t(s.querySelector('.trust-stat-note'))})),
-          empties: [...c.querySelectorAll('.adaptive-empty')].map(x => x.textContent.trim()),
-          text: c.textContent}; }"""
 
 
 def _settle(probe, timeout=8.0, step=0.15):
@@ -2231,22 +2166,6 @@ def _stub_feedback(ctx, posts, items=None):
         )
 
     ctx.route("**/feedback", handler)
-
-
-def _stub_trust(ctx, state):
-    ctx.route(
-        "**/api/trust",
-        lambda route: route.fulfill(status=200, content_type="application/json", body=json.dumps(state["payload"])),
-    )
-
-
-def _open_trust_tab(pg):
-    pg.click("#files-btn")
-    time.sleep(0.9)
-    pg.evaluate("() => document.getElementById('fp-group-tuning')?.click()")
-    time.sleep(0.6)
-    pg.evaluate("() => document.getElementById('fp-tab-trust')?.click()")
-    time.sleep(1.0)
 
 
 def message_feedback(browser):
@@ -2482,139 +2401,13 @@ def hover_row_actions(browser):
     ctx.close()
 
 
-ADAPTIVE_HEAD_JS = r"""() => {
-  const heads = [...document.querySelectorAll('#file-panel .adaptive-head')];
-  const out = [];
-  for (const h of heads) {
-    const hr = h.getBoundingClientRect();
-    const kids = [...h.children].map(c => { const r = c.getBoundingClientRect();
-      return { t: (c.textContent || '').trim().slice(0, 16) || c.className,
-               l: Math.round(r.left), r: Math.round(r.right),
-               tp: Math.round(r.top), b: Math.round(r.bottom), w: Math.round(r.width) }; });
-    const overlaps = [];
-    for (let i = 0; i < kids.length; i++) for (let j = i + 1; j < kids.length; j++) {
-      const a = kids[i], b = kids[j];
-      if (a.l < b.r - 1 && b.l < a.r - 1 && a.tp < b.b - 1 && b.tp < a.b - 1) overlaps.push(a.t + ' / ' + b.t);
-    }
-    out.push({
-      kids: kids.length,
-      overlaps,
-      overflow: kids.filter(k => k.r > Math.round(hr.right) + 1).map(k => k.t),
-      lines: [...new Set(kids.map(k => k.tp))].length,
-      headW: Math.round(hr.width),
-      wrap: getComputedStyle(h).flexWrap,
-    });
-  }
-  return { heads: heads.length, out }; }"""
-
-
-def adaptive_head_wrap(browser):
-    """m2 (mouse): the Self-checks toolbar does not overlap its own buttons.
-
-    `.adaptive-head` wrapped only under body[data-compact] and
-    body[data-touch]. The DOCKED desktop Explorer is the same 360px as the
-    tablet one and sets neither attribute, so on a plain desktop browser the
-    heartbeat chip and four buttons were squeezed into one unwrappable line
-    and overlapped. The Trust head uses the same class (the Learning tab
-    went with the adaptive layer in 3.2). (L04)
-    """
-    ctx = browser.new_context(viewport={"width": 1280, "height": 800}, color_scheme="dark")
-    pg = ctx.new_page()
-    pg.on("console", console_sink("adaptive-head"))
-    goto_home(pg)
-    time.sleep(1.6)
-    pg.click("#files-btn")
-    time.sleep(0.9)
-    pg.evaluate("() => document.getElementById('fp-group-tuning')?.click()")
-    time.sleep(0.6)
-    for tab in ("canary",):
-        pg.evaluate(f"() => document.getElementById('fp-tab-{tab}')?.click()")
-        time.sleep(1.0)
-        m = _settle(lambda: (lambda r: r if r and r["heads"] else None)(pg.evaluate(ADAPTIVE_HEAD_JS)))
-        m = m or pg.evaluate(ADAPTIVE_HEAD_JS)
-        pg.screenshot(path=f"{shots}/{tag}-desktop-head-{tab}.png")
-        heads = (m or {}).get("out") or []
-        check(
-            "adaptive-head",
-            f"m2: the {tab} head wraps on a docked desktop Explorer and overlaps nothing",
-            bool(heads)
-            and all(h["wrap"] == "wrap" for h in heads)
-            and all(not h["overlaps"] for h in heads)
-            and all(not h["overflow"] for h in heads),
-            m,
-            "m2",
-        )
-    ctx.close()
-
-
-def trust_tab(browser):
-    """m2: the Trust tab is counts, each with its sample size."""
-    state = {"payload": json.loads(json.dumps(TRUST_PAYLOAD))}
-    ctx = browser.new_context(viewport={"width": 1280, "height": 800}, color_scheme="dark")
-    _stub_trust(ctx, state)
-    _stub_feedback(ctx, [])
-    pg = ctx.new_page()
-    pg.on("console", console_sink("trust"))
-    pg.on("pageerror", lambda e: console_errors.append(f"[trust] pageerror: {e}"))
-    goto_home(pg)
-    time.sleep(1.6)
-    _open_trust_tab(pg)
-
-    t = _settle(lambda: (lambda r: r if r and r["stats"] else None)(pg.evaluate(TRUST_JS)))
-    t = t or pg.evaluate(TRUST_JS) or {}
-    pg.screenshot(path=f"{shots}/{tag}-desktop-trust.png")
-    # Grader agreement and the outcome-source mix left with the model grade:
-    # an old payload that still carries them must not bring them back.
-    want = [
-        ("Runs", "44"),
-        ("Failures", "1"),
-        ("Contaminated", "0"),
-    ]
-    got = [(s["label"], s["value"]) for s in t.get("stats", [])]
-    notes = {s["label"]: s["note"] for s in t.get("stats", [])}
-    check(
-        "trust",
-        "m2: only the canary counts render; grader and outcome-source figures are gone",
-        got == want and "Contaminated" in notes,
-        {"got": got, "notes": notes},
-        "m2",
-    )
-    check(
-        "trust",
-        "m2: no number is pushed against the panel edge",
-        t.get("cut") == 0,
-        {"cut": t.get("cut")},
-        "m2",
-    )
-    # The adaptive entries and trial arms left the payload in 3.2; a server
-    # that still sends them must not bring the sections back.
-    state["payload"]["entries"] = {"by_status": {"active": 12}, "unfounded": 2}
-    state["payload"]["trials"] = [{"entry_id": "x", "title": "Old trial"}]
-    pg.evaluate(
-        "() => [...document.querySelectorAll('#fp-trust .adaptive-btn')]"
-        ".find(b => b.textContent.trim().endsWith('Refresh')).click()"
-    )
-    time.sleep(1.0)
-    again = pg.evaluate(TRUST_JS) or {}
-    check(
-        "trust",
-        "m2: no adaptive-entry or trial section renders, even from an old payload",
-        "Adaptive entries" not in again.get("text", "")
-        and "Trial arms" not in again.get("text", "")
-        and "Old trial" not in again.get("text", ""),
-        again.get("text", "")[:200],
-        "m2",
-    )
-    ctx.close()
-
-
-def trust_loop_absent(browser):
-    """m2: on a server without the 3.2 routes, neither surface breaks."""
+def feedback_absent(browser):
+    """m2: on a server without the 3.2 routes, nothing breaks."""
     ctx = browser.new_context(viewport={"width": 1280, "height": 800}, color_scheme="dark")
     pg = ctx.new_page()
 
     # This scenario must exercise the "no 3.2 backend" path whether or not the
-    # server under test ships the routes: the two trust-loop routes are made
+    # server under test ships the routes: the rating routes are made
     # to 404 here and the pending settings keys are stripped from whatever the
     # server publishes. On a 3.1 server every interceptor is a no-op.
     def _gone(route, request=None):
@@ -2648,7 +2441,6 @@ def trust_loop_absent(browser):
             return
         route.fulfill(status=200, content_type="application/json", body=body)
 
-    pg.route("**/api/trust", _gone)
     pg.route("**/api/sessions/*/feedback", _gone)
     pg.route("**/api/sessions/*/messages/*/feedback", _gone)
     pg.route("**/api/settings/schema", _strip)
@@ -2667,26 +2459,12 @@ def trust_loop_absent(browser):
         a["assistant"] if a else None,
         "m2",
     )
-    _open_trust_tab(pg)
-    t = _settle(lambda: (lambda r: r if r and r["children"] else None)(pg.evaluate(TRUST_JS)))
-    t = t or pg.evaluate(TRUST_JS)
-    pg.screenshot(path=f"{shots}/{tag}-desktop-trust-absent.png")
-    check(
-        "absent",
-        "m2: the Trust tab says one line and draws nothing else",
-        bool(t) and t["children"] == 1 and t["text"].strip() == "Trust metrics need the 3.2 backend",
-        t,
-        "m2",
-    )
-
     # The same question in Settings, and the sharper edge of it. A row for a
     # key this server does not publish cannot be saved — and, because an unset
     # key is undefined where an unticked box is false, collectChanges() reads
     # it as an edit, so Escape asks whether to discard changes nobody made and
     # the modal never closes. The rows land on their own once the server has
     # the keys.
-    pg.evaluate("() => document.querySelector('.fp-close')?.click()")
-    time.sleep(0.4)
     pg.click("#settings-btn")
     time.sleep(1.2)
     rows = pg.evaluate("() => [...document.querySelectorAll('.setting-row')].map(r => r.id)")
@@ -2797,7 +2575,7 @@ def bell_tiers(browser):
     b = _bell(pg)
     pg.screenshot(path=f"{shots}/{tag}-desktop-bell-needs.png")
     titles = [i["title"] for i in b["items"]]
-    coalesced = next((i for i in b["items"] if i["title"] == "Canary sweep: 1 of 4 failed (deploy)"), None)
+    coalesced = next((i for i in b["items"] if i["title"] == "Skill full: report-writer"), None)
     check(
         "bell",
         "m2: Needs you lists the interrupt first, then the open bell rows, with x3 on the repeat",
@@ -2864,7 +2642,7 @@ def bell_tiers(browser):
 
     # An area chip filters the log to that area.
     pg.evaluate(
-        "() => [...document.querySelectorAll('#bell-items .bell-chip')].find(c => c.textContent === 'Canary')?.click()"
+        "() => [...document.querySelectorAll('#bell-items .bell-chip')].find(c => c.textContent === 'Skills')?.click()"
     )
     time.sleep(1.0)
     b = _bell(pg)
@@ -2872,7 +2650,7 @@ def bell_tiers(browser):
     check(
         "bell",
         "m2: an area chip narrows Activity to that area and keeps the other chips",
-        titles == ["Canary sweep: 1 of 4 failed (deploy)"] and len(b["chips"]) >= 4,
+        titles == ["Skill full: report-writer"] and len(b["chips"]) >= 4,
         {"titles": titles, "chips": b["chips"]},
         "m2",
     )
@@ -2998,11 +2776,9 @@ with sync_playwright() as p:
             check("suggestions", "m2: suggestion pass completed", False, f"{e}\n{traceback.format_exc()[-400:]}", "m2")
         for fn, vp in (
             (hover_row_actions, "hover-row"),
-            (adaptive_head_wrap, "adaptive-head"),
             (message_feedback, "feedback"),
             (message_feedback_touch, "feedback-touch"),
-            (trust_tab, "trust"),
-            (trust_loop_absent, "absent"),
+            (feedback_absent, "absent"),
             # Last: dismisses a row and marks the log read.
             (bell_tiers, "bell"),
         ):

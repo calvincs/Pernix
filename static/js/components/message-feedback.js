@@ -31,11 +31,9 @@ import { get, post, humanizeError } from '../api.js';
 import { notify } from '../feedback.js';
 import { announce, openOverlay } from '../a11y.js';
 
-// Sessions whose answers are not a human's to grade. A canary transcript is
-// EVAL data — the whole point of the suite is that nothing it produces feeds
-// the learning loop (plan, principle 5) — and a worker's answers are read by
-// the parent agent, not by the person in the chat.
-const UNGRADED_TYPES = new Set(['canary', 'worker']);
+// Sessions whose answers are not a human's to grade: a worker's answers are
+// read by the parent agent, not by the person in the chat.
+const UNGRADED_TYPES = new Set(['worker']);
 
 const NOTE_MAX = 280;
 

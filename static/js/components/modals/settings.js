@@ -282,14 +282,14 @@ const SECTIONS = [
     {
         title: 'Background Work (Snooze)',
         tab: 'autonomy',
-        description: 'The master switch for everything the agent does while you are idle: memory maintenance and distillation, dreaming, canary sweeps, skill proposals and embedding sweeps all run inside a snooze cycle. Turning Background Work off stops all of it and is the one control that reliably ends idle-time LLM spend, whatever the individual feature toggles say. Cooldown is how long the machine must be quiet before a cycle may start; the tick interval paces how often the scheduler even looks. The cycle time limit is a hang backstop, not a scheduler — a cycle normally ends when its activity ladder finishes or you start typing; raise it for slow local models.',
+        description: 'The master switch for everything the agent does while you are idle: memory maintenance and distillation, dreaming, skill proposals and embedding sweeps all run inside a snooze cycle. Turning Background Work off stops all of it and is the one control that reliably ends idle-time LLM spend, whatever the individual feature toggles say. Cooldown is how long the machine must be quiet before a cycle may start; the tick interval paces how often the scheduler even looks. The cycle time limit is a hang backstop, not a scheduler — a cycle normally ends when its activity ladder finishes or you start typing; raise it for slow local models.',
         fields: [
             {
                 key: 'snooze_enabled',
                 label: 'Background Work Enabled',
                 type: 'bool',
                 risk: 'autonomy',
-                hint: 'Off = no idle-time LLM spend at all: memory maintenance, dream, canary, refine and embedding sweeps are all skipped.',
+                hint: 'Off = no idle-time LLM spend at all: memory maintenance, dream, refine and embedding sweeps are all skipped.',
             },
             { key: 'snooze_cooldown_minutes', label: 'Idle Cooldown (min)', type: 'number', min: 0 },
             {
@@ -401,8 +401,8 @@ const SECTIONS = [
     {
         title: 'Autonomy',
         tab: 'autonomy',
-        term: 'Internal names: gates, goals, session kernel.',
-        description: 'Long-running autonomous task substrate. Gates: deterministic shell checks Reflect cannot overrule. Goals: persistent objectives with budgets and auto-continuations. Session kernel: a persistent per-session Python REPL whose variables survive turns and restarts.',
+        term: 'Internal names: goals, session kernel.',
+        description: 'Long-running autonomous task substrate. Goals: persistent objectives with budgets and auto-continuations. Session kernel: a persistent per-session Python REPL whose variables survive turns and restarts.',
         fields: [
             { key: 'goals_enabled', label: 'Persistent Goals', type: 'bool' },
             { key: 'session_kernel_enabled', label: 'Session Kernel (REPL)', type: 'bool', risk: 'autonomy', restart: RESTART_TOOLS },
@@ -422,15 +422,6 @@ const SECTIONS = [
             },
             { key: 'skill_proposal_auto_apply_after_hours', label: 'Wait Before Applying (hours)', type: 'number', min: 0, max: 168 },
             { key: 'skill_proposal_max_auto_applies_per_day', label: 'Max Auto-applies / Day', type: 'number', min: 1, max: 50 },
-        ],
-    },
-    {
-        title: 'Canary Suite',
-        tab: 'autonomy',
-        description: 'Golden-task canaries: canned tasks with deterministic gates, run headlessly through the full pipeline. Change-driven: canaries run after a deploy or a model change, or when you press Run — never on a schedule. Canary sessions are isolated and tool-allowlisted: computation and reads only.',
-        fields: [
-            { key: 'canary_enabled', label: 'Canary Suite Enabled', type: 'bool', restart: RESTART_TOOLS },
-            { key: 'canary_retention_days', label: 'Run Retention (days)', type: 'number', min: 1, max: 365 },
         ],
     },
     {
@@ -2285,7 +2276,6 @@ const NOTIFY_AREA_LABELS = {
     external: ['External messages', 'Messages from outside services and integrations'],
     sessions: ['Sessions', 'A turn that needs you, timed out, ran out of budget or errored'],
     jobs: ['Scheduled jobs', 'Job failures, test runs, and jobs left uncertain by a restart'],
-    canary: ['Canary suite', 'Sweep results after a deploy, a model change or Run all'],
     skills: ['Skills', 'Unsafe verifications, rollbacks and auto-applied proposals'],
     review: ['Waiting for review', 'The one "N skill proposals wait for your decision" item'],
     dream: ['Dreaming', 'Corrections applied and stalled queues'],
@@ -2552,7 +2542,7 @@ function buildSessionCleanupSection() {
                 + '"Older than" sets the age cutoff (sessions whose updated_at is past this many days are candidates). '
                 + '"Always keep" preserves the N most recent of those candidates as a safety floor. '
                 + 'Only ordinary chats are ever eligible: pinned sessions, anything in a space, and every automation '
-                + 'session (workers, cron, canaries, idle work) are skipped, and each of those has its own retention. '
+                + 'session (workers, cron, idle work) are skipped, and each of those has its own retention. '
                 + 'Worker sessions cascade with the parent chat that spawned them.'
             ),
         ]),
@@ -2593,7 +2583,6 @@ const SESSION_TYPE_LABELS = {
     worker: 'Workers',
     cron: 'Scheduled runs',
     snooze: 'Idle work',
-    canary: 'Canary runs',
     rlm: 'Large-input runs',
     dream: 'Dream sessions',
 };
@@ -2680,7 +2669,7 @@ function _buildSessionsLedger(sessions) {
             buildHelpIcon(
                 'Every row in the sessions table, by kind. Pinned, archived and in-a-space are '
                 + 'counted again here — they are flags on a session, not kinds of their own. '
-                + 'Automation sessions (workers, scheduled runs, canaries, idle work) each have their '
+                + 'Automation sessions (workers, scheduled runs, idle work) each have their '
                 + 'own retention and are never touched by the cleanup below.'
             ),
         ]),
@@ -3679,7 +3668,7 @@ function _buildSettingsSection(section, settings) {
     // would tie the layout to a label the next rename breaks.
     return el('div', { class: 'settings-section', ...(section.name ? { 'data-section': section.name } : {}) }, [
         // `term` carries the internal name of a section the UI renamed for
-        // humans, so searching for "Canary" or "Adaptive" still lands. (N9)
+        // humans, so searching for "MCP" still lands. (N9)
         el('h3', section.term ? { title: section.term } : {}, heading),
         ...(section.description ? [buildSectionDesc(section.description)] : []),
         ...fields,

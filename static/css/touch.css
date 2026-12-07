@@ -943,7 +943,7 @@ body[data-touch] .space-group-header .space-menu-btn {
 }
 
 /* The plain-textarea editor is the ONLY editor on touch (E1). .ce-fallback is
-   shared by the workspace, skill, memory, canary and space-directive editors,
+   shared by the workspace, skill, memory and space-directive editors,
    so one rule covers all of them — and body[data-touch] outranks each host's
    own .<host> .ce-fallback sizing. 16px is not a taste: below it iOS zooms
    the page on focus and never zooms back out. */

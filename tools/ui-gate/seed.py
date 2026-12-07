@@ -276,13 +276,13 @@ if space_id:
     except Exception as e:  # noqa: BLE001
         print("space suggestions skipped:", e, file=sys.stderr)
 
-# --- canary runs, enough of them to crowd a page -----------------------------
-# The composition problem in miniature: on the owner's box 277 of the 500
-# newest sessions are self-checks. Every one of these is OLDER than the rows
+# --- idle-work sessions, enough of them to crowd a page ----------------------
+# The composition problem in miniature: on a machine-heavy box most of the 500
+# newest sessions are machinery. Every one of these is OLDER than the rows
 # the desktop baseline measures, so they land in buckets below the ones it
 # records and move nothing above them.
 for i in range(30):
-    cid = db.create_session(title=f"Canary: file-create #{i + 1}", session_type="canary")
+    cid = db.create_session(title=f"Snooze: dream cycle #{i + 1}", session_type="snooze")
     _age(cid, 2.0 + i * 0.5)
 
 
@@ -670,13 +670,13 @@ db.add_notification(
 for i in range(3):
     db.add_notification(
         "",
-        "Canary sweep: 1 of 4 failed (deploy)",
-        f"3 of 4 canaries passed after deploy sweep #{i + 1}. Failed: link-digest.",
-        category="canary.sweep_failed",
+        "Skill full: report-writer",
+        f"A proposal for report-writer could not auto-apply (#{i + 1}): the skill is at its size cap.",
+        category="skills.saturated",
         tier="bell",
-        subject="suite",
+        subject="report-writer",
         coalesce=True,
-        link={"kind": "tab", "tab": "canary"},
+        link={"kind": "tab", "tab": "skills"},
     )
 db.add_notification(
     "",

@@ -1529,18 +1529,17 @@ async function loadContextInfo(sid) {
             title += '.';
         }
         // Prompt-cache hit rate plus the autonomy substrate (plan §12.6):
-        // active goal, gates, live kernel.
+        // active goal, live kernel.
         //
-        // Issued together, not one after another. Awaited in series these four
-        // added four sequential round-trips to every turn.complete — and all
+        // Issued together, not one after another. Awaited in series these
+        // added sequential round-trips to every turn.complete — and all
         // of it only decorates a tooltip, so it must never be the reason the
         // status bar lags behind the turn. Each is caught on its own: a
         // subsystem that is off or an endpoint an older server lacks should
-        // cost its own line, not the other three.
-        const [usage, goalRes, gatesRes, kernel] = await Promise.all([
+        // cost its own line, not the others.
+        const [usage, goalRes, kernel] = await Promise.all([
             get(`/api/usage/${sid}`).catch(() => null),
             get(`/api/sessions/${sid}/goal`).catch(() => null),
-            get(`/api/sessions/${sid}/gates`).catch(() => null),
             get('/api/kernel/status').catch(() => null),
         ]);
         if (usage && usage.cache_read > 0 && usage.prompt > 0) {
@@ -1557,9 +1556,6 @@ async function loadContextInfo(sid) {
             let goalLine = ` Goal: "${(gl.objective || '').slice(0, 60)}" — ${gl.continuations_used || 0}/${gl.continuation_budget || 0} continuations`;
             if (gl.token_budget) goalLine += `, ${(gl.tokens_used || 0).toLocaleString()}/${gl.token_budget.toLocaleString()} tokens`;
             title += goalLine + '.';
-        }
-        if (gatesRes && gatesRes.gates && gatesRes.gates.length) {
-            title += ` ${gatesRes.gates.length} deterministic gate${gatesRes.gates.length === 1 ? '' : 's'} active.`;
         }
         if (kernel && kernel.enabled && kernel.alive > 0) {
             title += ` Kernel: ${kernel.alive}/${kernel.max} live.`;
@@ -7159,20 +7155,19 @@ let _closePaletteOverlay = null;   // teardown from a11y.js openOverlay()
 // lists do: it mixed group names with tab names ("Capabilities" for the
 // Skills tab, "Automation" for Jobs) and offered three panes under the
 // internal names the Explorer stopped showing when the interface pass
-// renamed them — MCP is Servers, Canary is Self-checks. It is derived from
+// renamed them — MCP is Servers. It is derived from
 // the Explorer's own group/tab
 // table now: one entry per real tab, named the way the panel names it.
 //
 // The words those panes used to answer to are still how people look for
 // them, so each entry carries them as aliases. The tab KEY rides along
-// automatically, which is what keeps "canary" and "mcp" — the names the
+// automatically, which is what keeps "mcp" — the name the
 // docs, the settings and the agent's own logs still use — landing on the
 // pane that was renamed.
 const PALETTE_TAB_ALIASES = {
     workspace: 'browse upload',
     memory: 'notes recall remember',
     jobs: 'cron schedule',
-    canary: 'tests',
 };
 
 function _paletteExplorerTabs() {
@@ -7204,7 +7199,6 @@ function _paletteTypeKey(s) {
     if (s.session_type === 'worker') return 'worker';
     if (s.session_type === 'snooze') return 'snooze';
     if (s.session_type === 'rlm') return 'rlm';
-    if (s.session_type === 'canary') return 'canary';
     if (s.title && s.title.startsWith('Cron:')) return 'cron';
     return 'chat';
 }
