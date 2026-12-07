@@ -195,6 +195,66 @@ def _log_event(session_id: str, file_name: str, epoch: int, channel: str, event:
 
 # ── write-side filter ───────────────────────────────────────────────────
 
+# A lesson's evidence must show friction: an error, refusal, cap, wrong or
+# empty result, a fallback. Matched on the evidence quote, not the lesson.
+# "X worked as expected" is not a lesson.
+FRICTION_RE = re.compile(
+    r"(error|denied|refus|reject|fail|not (?:found|allowed|permitted|installed|text|within)|no matches|cannot|can't|"
+    r"unable|truncat|cap(?:ped)?\b|source_complete=false|exit(?: code)? ?[1-9]|\b[45]\d\d\b|nameerror|exception|"
+    r"traceback|blocked|forbidden|timed? ?out|timeout|method not allowed|returns? (?:none|nothing|unrelated|empty)|"
+    r"none\b|missing|wrong|invalid|mismatch|degenerate|contradict|instead|fallback|retry|workaround|ignores?|"
+    r"false\b|bad\b)",
+    re.IGNORECASE,
+)
+_KEY_PREFIX = "key:"
+
+
+def lesson_key(tool: str, evidence: str) -> str:
+    """The dedup key of a lesson: tool name plus the error's distinctive
+    token (or, for a generic error, its first friction word). "" when the
+    evidence shows no friction: such a lesson is not stored."""
+    m = FRICTION_RE.search(evidence or "")
+    if not m:
+        return ""
+    toks = sorted(error_tokens(evidence))
+    token = toks[0] if toks else re.sub(r"\s+", " ", m.group(1).lower())
+    return f"{(tool or 'general').strip().lower()}|{token}"
+
+
+def lesson_key_seen(key: str) -> bool:
+    """True when a lesson with this key is already on file."""
+    if not key:
+        return False
+    try:
+        conn = _conn()
+        try:
+            row = conn.execute("SELECT 1 FROM lesson_sig WHERE token = ? LIMIT 1", (_KEY_PREFIX + key,)).fetchone()
+        finally:
+            conn.close()
+        return row is not None
+    except Exception as e:
+        logger.debug("lesson key lookup failed: %s", e)
+        return False
+
+
+def record_lesson_key(file_name: str, epoch: int, key: str) -> None:
+    """Remember a stored lesson's key so a paraphrase of it is not stored again."""
+    if not key:
+        return
+    try:
+        conn = _conn()
+        try:
+            conn.execute(
+                "INSERT OR IGNORE INTO lesson_sig (file_name, epoch, token) VALUES (?, ?, ?)",
+                (file_name, str(epoch), _KEY_PREFIX + key),
+            )
+            conn.commit()
+        finally:
+            conn.close()
+    except Exception as e:
+        logger.debug("lesson key record failed: %s", e)
+
+
 _UNSAFE_RE = re.compile(
     r"\b(?:sudo|as root|root shell|privileged shell|chmod\s+(?:-R\s+)?777|verify\s*=\s*False|"
     r"--insecure|--no-check-certificate|disable (?:the )?(?:ssl|tls|sandbox|firewall))\b",

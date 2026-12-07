@@ -117,7 +117,7 @@ decisions, and skills from this conversation.
 
 Output a JSON array of entries. Each entry:
 {{
-  "type": "finding|decision|skill|note",
+  "type": "finding|decision|skill|note|lesson",
   "tags": "comma,separated,keywords",
   "weight": "high|normal",
   "file": "suggested.file.name",
@@ -141,9 +141,12 @@ FILE ROUTING RULES:
 - Skill-specific files (e.g. "youtube-transcription-skill"): ONLY knowledge specific to
   that skill's domain. General patterns learned during the skill belong in pernix.lessons or pernix.tools.
 
-If the conversation includes [REFLECT] messages with retry verdicts, extract the lessons
-learned (what worked, what failed, recovery strategies) as "skill" type entries with
-weight "high". These are hard-won operational patterns worth preserving.
+LESSONS: when a [tool_result] shows a tool failing (an error, refusal, cap, wrong or
+empty result) and the transcript shows what worked instead, extract ONE entry of
+type "lesson" per failure, with two extra fields:
+  "tool": the tool that failed, e.g. "bash"
+  "evidence": a short VERBATIM quote of the failing tool result
+The content says what to do next time. Never write a lesson about a routine success.
 
 PROVENANCE (every entry): transcript lines are tagged with their message id, as in
 "[assistant #412]". Add these fields:
@@ -628,6 +631,16 @@ async def distill_session(
                 if not content:
                     continue
 
+                lesson_key = ""
+                if str(entry.get("type") or "") == "lesson":
+                    lesson_key, why = _lesson_gate(entry, chunk.text)
+                    if why:
+                        logger.info("Distill: dropped a lesson candidate (%s)", why)
+                        continue
+                    entry["file"], entry["weight"] = "pernix.lessons", "normal"
+                    content = f"{content} (evidence: {' '.join(str(entry['evidence']).split())[:300]})"
+                    entry["content"] = content
+
                 restated = _restates(content, entry.get("file") or "", str(entry.get("type") or ""), agent_saved)
                 if restated is not None:
                     skipped_restated += 1
@@ -678,6 +691,8 @@ async def distill_session(
                     superseded += 1
                 elif _is_saved(result):
                     saved += 1
+                    if lesson_key:
+                        _record_lesson_key(result, lesson_key)
                 else:
                     skipped_dup += 1
         except Exception as e:
@@ -710,6 +725,36 @@ def _session_used_web_tools(messages: list[dict]) -> bool:
         if tc and any(t in str(tc) for t in _WEB_TOOLS):
             return True
     return False
+
+
+def _lesson_gate(entry: dict, transcript: str) -> tuple[str, str]:
+    """(dedup key, rejection reason) for a lesson candidate. A lesson needs
+    evidence quoted verbatim from the transcript that shows friction, and
+    must not repeat a lesson already on file for the same tool and error."""
+    from core import lessons
+
+    evidence = " ".join(str(entry.get("evidence") or "").split())
+    if not evidence:
+        return "", "no evidence"
+    if evidence.lower() not in " ".join((transcript or "").split()).lower():
+        return "", "evidence not in the transcript"
+    key = lessons.lesson_key(str(entry.get("tool") or ""), evidence)
+    if not key:
+        return "", "evidence shows no friction"
+    why = lessons.rejection(str(entry.get("content") or ""))
+    if why:
+        return "", why
+    if lessons.lesson_key_seen(key):
+        return "", f"a lesson for {key} is already on file"
+    return key, ""
+
+
+def _record_lesson_key(result: str, key: str) -> None:
+    from core import lessons
+
+    m = re.search(r"(?:to |file=)(\S+?)\s*\(?epoch[= ](\d+)", result)
+    if m:
+        lessons.record_lesson_key(m.group(1), int(m.group(2)), key)
 
 
 def _parse_entries(text: str) -> list[dict]:

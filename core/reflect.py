@@ -143,16 +143,7 @@ Ground everything in the transcript. Do not speculate about what you cannot see;
 # so post-mortem counters keep one vocabulary — nothing acts on it.
 _OUTCOME_VERDICT = {"done": "pass", "partial": "retry", "failed": "retry", "blocked": "escalate", "unclear": "pass"}
 _LESSON_KINDS = ("tool", "process", "environment", "domain")
-# A lesson's evidence must show friction: an error, refusal, cap, wrong or
-# empty result, a fallback. Matched on the evidence quote, not the lesson.
-_FRICTION_RE = re.compile(
-    r"(error|denied|refus|reject|fail|not (?:found|allowed|permitted|installed|text|within)|no matches|cannot|can't|"
-    r"unable|truncat|cap(?:ped)?\b|source_complete=false|exit(?: code)? ?[1-9]|\b[45]\d\d\b|nameerror|exception|"
-    r"traceback|blocked|forbidden|timed? ?out|timeout|method not allowed|returns? (?:none|nothing|unrelated|empty)|"
-    r"none\b|missing|wrong|invalid|mismatch|degenerate|contradict|instead|fallback|retry|workaround|ignores?|"
-    r"false\b|bad\b)",
-    re.IGNORECASE,
-)
+from core.lessons import FRICTION_RE as _FRICTION_RE  # noqa: E402
 
 
 def _debrief_to_data(d: dict) -> dict:
