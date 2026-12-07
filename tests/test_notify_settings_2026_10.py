@@ -65,6 +65,8 @@ async def test_overrides_for_a_retired_area_are_dropped_not_rejected():
                     "skills": "drop",
                     "adaptive": "log",
                     "adaptive.tripwire_suspect": "interrupt",
+                    "canary": "drop",
+                    "canary.sweep_failed": "bell",
                 }
             },
         )

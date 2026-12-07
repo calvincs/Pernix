@@ -120,8 +120,9 @@ CATEGORIES: dict[str, Category] = {
 # Areas whose producers were removed. Their categories are gone from the
 # registry, but a cached client (or an old settings.json) may still post an
 # override for them; the settings endpoint drops those silently instead of
-# answering 400. "adaptive": the adaptive layer, retired in 3.2.
-RETIRED_AREAS = frozenset({"adaptive"})
+# answering 400. "adaptive": the adaptive layer, retired in 3.2. "canary":
+# the canary suite, removed in 2026-12.
+RETIRED_AREAS = frozenset({"adaptive", "canary"})
 
 _UNKNOWN = Category("bell")
 _warned_unknown: set[str] = set()
