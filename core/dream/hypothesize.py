@@ -44,7 +44,9 @@ _BANNED_CLAIM_RE = re.compile(
 # Kinds still valid in the DB (historical rows) that generation no longer
 # produces. tool_pattern was evidenced by Candor's reliability ledger, which
 # is retired; a model that emits one anyway is dropped at the parse boundary.
-RETIRED_KINDS = frozenset({"tool_pattern"})
+# open_question was never validated or promoted: it only fed the report and
+# piled up in `pending`, so it is retired the same way.
+RETIRED_KINDS = frozenset({"tool_pattern", "open_question"})
 
 DREAM_PROMPT = """You are the Dream module of an agent system, examining the system's own \
 operational evidence during idle time. You generate HYPOTHESES about the system — not beliefs, \
@@ -55,7 +57,6 @@ Hypothesis kinds:
 - contradiction: two memory entries make incompatible claims (cite both)
 - memory_stale: a memory entry is contradicted by newer operational evidence
 - lesson_ineffective: a stored lesson exists but the failures it addresses keep happening
-- open_question: something genuinely unknown that is worth measuring or asking the user
 
 Rules:
 - Cite evidence by ref id (e.g. ["M1", "P2"]). Cite ONLY ids present in the pack. Every \

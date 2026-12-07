@@ -13,7 +13,7 @@ Mapping by kind:
                         mint adaptive routing hints and policies; the
                         adaptive layer was retired in 3.2, so the finding
                         reaches the dream report and nothing else.
-  open_question       → never promoted (report material).
+  open_question       → retired kind (historical rows only); never promoted.
 
 Every promotion stamps status='promoted' + promoted_ref so a hypothesis is
 promoted exactly once, and terminal report-only rows leave the queue rather
@@ -66,7 +66,7 @@ async def promote_validated(limit: int = _PROMOTE_LIMIT_PER_STEP) -> int:
             elif kind in ("contradiction", "memory_stale"):
                 ref = _promote_memory_review(row, applied)
             else:
-                continue  # open_question is report material, never promoted
+                continue  # open_question: retired kind, never promoted
             if ref:
                 db.update_dream_hypothesis(row["id"], status="promoted", promoted_ref=ref)
                 # A row that reached a terminal non-proposal outcome has left

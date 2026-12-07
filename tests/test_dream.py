@@ -85,9 +85,9 @@ def test_parse_hypotheses_rejects_bad_shapes():
         json.dumps(
             [
                 {
-                    "kind": "open_question",
-                    "statement": "a perfectly reasonable open question here",
-                    "evidence": ["P1"],
+                    "kind": "memory_stale",
+                    "statement": "a perfectly reasonable stale-memory claim here",
+                    "evidence": ["M1"],
                     "confidence": 7,
                 }
             ]
@@ -347,6 +347,13 @@ async def test_validate_tool_pattern_expires_now_candor_is_retired(store, dream_
     row = db.list_dream_hypotheses()[0]
     assert row["status"] == "expired"
     assert json.loads(row["validation_json"])["method"] == "candor_retired"
+
+
+def test_generation_drops_open_question_at_the_parse_boundary():
+    raw = json.dumps(
+        [{"kind": "open_question", "statement": "Something unknown that is worth measuring later.", "evidence": ["M1"]}]
+    )
+    assert parse_hypotheses(raw) == []
 
 
 def test_generation_drops_tool_pattern_at_the_parse_boundary():
