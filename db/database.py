@@ -1397,6 +1397,40 @@ MIGRATIONS: list[tuple[int, str, list[str]]] = [
             "CREATE INDEX IF NOT EXISTS idx_dream_hyp_evidence_key ON dream_hypotheses(evidence_key)",
         ],
     ),
+    (
+        50,
+        "remove the canary suite and the gates table",
+        [
+            # Every canary session and anything under one, collected once so
+            # each delete below names the same set.
+            "DROP TABLE IF EXISTS temp._canary_ids",
+            """CREATE TEMP TABLE _canary_ids AS
+               WITH RECURSIVE fam(id) AS (
+                   SELECT id FROM sessions WHERE session_type = 'canary'
+                   UNION SELECT s.id FROM sessions s JOIN fam ON s.parent_session_id = fam.id)
+               SELECT id FROM fam""",
+            # The same rows delete_session removes, plus the ones it leaves to
+            # the foreign keys, named outright (token_usage only nulls).
+            """DELETE FROM messages_fts
+               WHERE rowid IN (SELECT id FROM messages WHERE session_id IN (SELECT id FROM temp._canary_ids))""",
+            "DELETE FROM messages WHERE session_id IN (SELECT id FROM temp._canary_ids)",
+            "DELETE FROM post_mortems WHERE session_id IN (SELECT id FROM temp._canary_ids)",
+            "DELETE FROM token_usage WHERE session_id IN (SELECT id FROM temp._canary_ids)",
+            "DELETE FROM session_state_log WHERE session_id IN (SELECT id FROM temp._canary_ids)",
+            """DELETE FROM session_messages
+               WHERE sender_id IN (SELECT id FROM temp._canary_ids)
+                  OR recipient_id IN (SELECT id FROM temp._canary_ids)""",
+            "DELETE FROM message_feedback WHERE session_id IN (SELECT id FROM temp._canary_ids)",
+            "DELETE FROM notifications WHERE session_id IN (SELECT id FROM temp._canary_ids)",
+            "DELETE FROM sessions WHERE id IN (SELECT id FROM temp._canary_ids)",
+            "DROP TABLE temp._canary_ids",
+            # The suite's own notices: their category and the tab they link to
+            # are gone.
+            "DELETE FROM notifications WHERE category LIKE 'canary.%'",
+            "DROP TABLE IF EXISTS canary_runs",
+            "DROP TABLE IF EXISTS gates",
+        ],
+    ),
 ]
 
 
