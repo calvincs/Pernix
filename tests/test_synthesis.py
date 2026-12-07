@@ -43,39 +43,6 @@ def _pm(
     }
 
 
-def test_pass_credits_recommended_skills():
-    row = _pm(scout_summary={"recommended_skills": ["youtube-summary"], "from_fallback": False})
-    attrs = synthesis.attribute(row)
-    skill_attrs = [a for a in attrs if a.signal_type == "skill"]
-    assert len(skill_attrs) == 1
-    assert skill_attrs[0].subject == "youtube-summary"
-    assert skill_attrs[0].delta_successes == 1
-    assert skill_attrs[0].delta_failures == 0
-
-
-def test_retry_with_skill_cause_blames_the_skill():
-    row = _pm(
-        verdict="retry",
-        failure_cause="skill",
-        confidence=0.8,
-        scout_summary={"recommended_skills": ["broken-skill"], "from_fallback": False},
-    )
-    attrs = [a for a in synthesis.attribute(row) if a.signal_type == "skill"]
-    assert attrs[0].delta_failures == 1
-
-
-def test_retry_with_scout_cause_blames_recommended_skills_too():
-    # When cause=scout, scout recommended the wrong skill — skill is penalized.
-    row = _pm(
-        verdict="retry",
-        failure_cause="scout",
-        confidence=0.9,
-        scout_summary={"recommended_skills": ["wrong-skill"], "from_fallback": False},
-    )
-    attrs = [a for a in synthesis.attribute(row) if a.signal_type == "skill"]
-    assert attrs[0].delta_failures == 1
-
-
 def test_retry_with_agent_cause_does_not_blame_skills():
     # When cause=agent, the skill is fine — agent executed the plan badly.
     row = _pm(
@@ -115,18 +82,6 @@ def test_low_confidence_non_pass_produces_no_attributions():
         scout_summary={"recommended_skills": ["s"], "from_fallback": False},
     )
     assert synthesis.attribute(row) == []
-
-
-def test_low_confidence_pass_still_counts():
-    # Pass verdicts are acted on even at low confidence — they represent
-    # completed work, not reflect's guess at a diagnosis.
-    row = _pm(
-        verdict="pass",
-        confidence=0.3,
-        scout_summary={"recommended_skills": ["s"], "from_fallback": False},
-    )
-    skill_attrs = [a for a in synthesis.attribute(row) if a.signal_type == "skill"]
-    assert len(skill_attrs) == 1
 
 
 def test_tool_summary_half_or_more_failures_penalizes():
@@ -243,13 +198,13 @@ def test_run_processes_pending_post_mortems_and_marks_synthesized():
     # Two separate sessions so per-session dedupe doesn't collapse them.
     sid_a = db.create_session(title="run-process-a")
     sid_b = db.create_session(title="run-process-b")
-    db.delete_signal("skill", "run-proc-skill-a")
-    db.delete_signal("skill", "run-proc-skill-b")
+    db.delete_signal("tool", "run-proc-skill-a")
+    db.delete_signal("tool", "run-proc-skill-b")
     pm1 = _seed_post_mortem(
-        sid_a, verdict="pass", scout_summary={"recommended_skills": ["run-proc-skill-a"], "from_fallback": False}
+        sid_a, verdict="pass", tool_summary={"run-proc-skill-a": {"calls": 1, "failures": 0}}
     )
     pm2 = _seed_post_mortem(
-        sid_b, verdict="pass", scout_summary={"recommended_skills": ["run-proc-skill-b"], "from_fallback": False}
+        sid_b, verdict="pass", tool_summary={"run-proc-skill-b": {"calls": 1, "failures": 0}}
     )
 
     stats = synthesis.run()
@@ -260,22 +215,22 @@ def test_run_processes_pending_post_mortems_and_marks_synthesized():
     assert db.get_post_mortem(pm2)["synthesized_at"] is not None
 
     # Signals upserted
-    sig_a = db.get_signal("skill", "run-proc-skill-a")
+    sig_a = db.get_signal("tool", "run-proc-skill-a")
     assert sig_a is not None
     assert sig_a["successes"] == 1
 
 
 def test_run_is_idempotent_second_run_is_noop():
     sid = db.create_session(title="idempotent")
-    db.delete_signal("skill", "idem-skill")
-    _seed_post_mortem(sid, verdict="pass", scout_summary={"recommended_skills": ["idem-skill"], "from_fallback": False})
+    db.delete_signal("tool", "idem-skill")
+    _seed_post_mortem(sid, verdict="pass", tool_summary={"idem-skill": {"calls": 1, "failures": 0}})
     synthesis.run()
-    first = db.get_signal("skill", "idem-skill")
+    first = db.get_signal("tool", "idem-skill")
     assert first["successes"] == 1
     # Second run: no unsynthesized rows → no change
     stats = synthesis.run()
     assert stats.processed == 0
-    second = db.get_signal("skill", "idem-skill")
+    second = db.get_signal("tool", "idem-skill")
     assert second["successes"] == 1  # not double-counted
 
 
@@ -295,12 +250,12 @@ def test_run_continues_after_single_row_failure(monkeypatch):
     """
     sid_good = db.create_session(title="resilient-good")
     sid_bad = db.create_session(title="resilient-bad")
-    db.delete_signal("skill", "good-skill")
+    db.delete_signal("tool", "good-skill")
     good_pm = _seed_post_mortem(
-        sid_good, verdict="pass", scout_summary={"recommended_skills": ["good-skill"], "from_fallback": False}
+        sid_good, verdict="pass", tool_summary={"good-skill": {"calls": 1, "failures": 0}}
     )
     bad_pm = _seed_post_mortem(
-        sid_bad, verdict="pass", scout_summary={"recommended_skills": ["bad-skill"], "from_fallback": False}
+        sid_bad, verdict="pass", tool_summary={"bad-skill": {"calls": 1, "failures": 0}}
     )
 
     original_attribute = synthesis.attribute
@@ -317,19 +272,19 @@ def test_run_continues_after_single_row_failure(monkeypatch):
     assert db.get_post_mortem(good_pm)["synthesized_at"] is not None
     assert db.get_post_mortem(bad_pm)["synthesized_at"] is None
     # Good skill signal present
-    assert db.get_signal("skill", "good-skill") is not None
+    assert db.get_signal("tool", "good-skill") is not None
     # stats.processed counts the good row
     assert stats.processed >= 1
 
 
 def test_attributions_payload_json_is_parseable_via_from_row():
     sid = db.create_session(title="payload-parse")
-    db.delete_signal("skill", "payload-check")
+    db.delete_signal("tool", "payload-check")
     _seed_post_mortem(
-        sid, verdict="pass", scout_summary={"recommended_skills": ["payload-check"], "from_fallback": False}
+        sid, verdict="pass", tool_summary={"payload-check": {"calls": 1, "failures": 0}}
     )
     synthesis.run()
-    row = db.get_signal("skill", "payload-check")
+    row = db.get_signal("tool", "payload-check")
     sig = from_row(row)
     assert sig.subject == "payload-check"
     assert sig.successes == 1

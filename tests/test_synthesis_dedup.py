@@ -8,7 +8,7 @@ from db import models as db
 
 
 def _pm(session_id: str, *, attempt: int, skills: list[str], verdict: str = "pass", failure_cause: str = "none") -> str:
-    payload = {"scout_summary": {"recommended_skills": skills, "from_fallback": False}}
+    payload = {"tool_summary": {s: {"calls": 1, "failures": 0} for s in skills}}
     return db.add_post_mortem(
         session_id=session_id,
         attempt=attempt,
@@ -28,7 +28,7 @@ def test_dedupe_same_session_multiple_attempts_collapses_to_latest():
     synthesis.run()
 
     sid = db.create_session(title="dedup-same-session")
-    db.delete_signal("skill", "dedup-skill-x")
+    db.delete_signal("tool", "dedup-skill-x")
     pm1 = _pm(sid, attempt=1, skills=["dedup-skill-x"])
     pm2 = _pm(sid, attempt=2, skills=["dedup-skill-x"])
     pm3 = _pm(sid, attempt=3, skills=["dedup-skill-x"])
@@ -39,7 +39,7 @@ def test_dedupe_same_session_multiple_attempts_collapses_to_latest():
     assert stats.superseded == 2
 
     # Signal upserted exactly ONCE (successes==1), not 3 times.
-    sig = db.get_signal("skill", "dedup-skill-x")
+    sig = db.get_signal("tool", "dedup-skill-x")
     assert sig is not None
     assert sig["successes"] == 1
 
@@ -54,7 +54,7 @@ def test_different_sessions_each_contribute_signal():
     sid_a = db.create_session(title="dedup-multi-sess-a")
     sid_b = db.create_session(title="dedup-multi-sess-b")
     sid_c = db.create_session(title="dedup-multi-sess-c")
-    db.delete_signal("skill", "dedup-multi-skill")
+    db.delete_signal("tool", "dedup-multi-skill")
 
     for sid in (sid_a, sid_b, sid_c):
         _pm(sid, attempt=1, skills=["dedup-multi-skill"])
@@ -63,7 +63,7 @@ def test_different_sessions_each_contribute_signal():
     assert stats.processed == 3
     assert stats.superseded == 0
 
-    sig = db.get_signal("skill", "dedup-multi-skill")
+    sig = db.get_signal("tool", "dedup-multi-skill")
     assert sig["successes"] == 3
 
 
@@ -71,8 +71,8 @@ def test_tiebreak_same_attempt_later_created_at_wins():
     synthesis.run()  # drain
 
     sid = db.create_session(title="dedup-tiebreak")
-    db.delete_signal("skill", "tiebreak-winner")
-    db.delete_signal("skill", "tiebreak-loser")
+    db.delete_signal("tool", "tiebreak-winner")
+    db.delete_signal("tool", "tiebreak-loser")
 
     # Both rows have attempt=1; later insert should win the tiebreak.
     _pm(sid, attempt=1, skills=["tiebreak-loser"])
@@ -81,7 +81,7 @@ def test_tiebreak_same_attempt_later_created_at_wins():
 
     synthesis.run()
 
-    winner = db.get_signal("skill", "tiebreak-winner")
-    loser = db.get_signal("skill", "tiebreak-loser")
+    winner = db.get_signal("tool", "tiebreak-winner")
+    loser = db.get_signal("tool", "tiebreak-loser")
     assert winner is not None and winner["successes"] == 1
     assert loser is None  # superseded — never attributed

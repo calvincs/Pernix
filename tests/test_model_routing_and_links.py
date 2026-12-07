@@ -31,31 +31,6 @@ def _pm_row(verdict="retry", agent_model="qwen3:32b", task_category="tasks", **p
     }
 
 
-def test_attribute_emits_model_route():
-    from core.synthesis import attribute
-
-    attrs = attribute(_pm_row(verdict="retry"))
-    routes = [a for a in attrs if a.signal_type == "model_route"]
-    assert len(routes) == 1
-    assert routes[0].subject == "qwen3:32b|tasks"
-    assert routes[0].delta_failures == 1 and routes[0].delta_successes == 0
-
-    attrs = attribute(_pm_row(verdict="pass"))
-    routes = [a for a in attrs if a.signal_type == "model_route"]
-    assert routes[0].delta_successes == 1
-
-    # No model recorded -> no route attribution; category defaults to general.
-    assert not [a for a in attribute(_pm_row(agent_model="")) if a.signal_type == "model_route"]
-    attrs = attribute(_pm_row(task_category=""))
-    assert attrs[-1].subject == "qwen3:32b|general"
-
-
-def test_attribute_model_route_inherits_canary_exclusion():
-    from core.synthesis import attribute
-
-    assert attribute(_pm_row(session_type="canary")) == []
-
-
 def test_reflect_reads_live_model_override(monkeypatch):
     """§12.4 scan finding: agent_model must come from the in-memory session."""
     from types import SimpleNamespace
@@ -73,34 +48,6 @@ def test_reflect_reads_live_model_override(monkeypatch):
 # ---------------------------------------------------------------------------
 # H2: brief
 # ---------------------------------------------------------------------------
-
-
-def _seed_route(subject, wins, losses):
-    for _ in range(wins):
-        db.upsert_signal("model_route", subject, delta_successes=1)
-    for _ in range(losses):
-        db.upsert_signal("model_route", subject, delta_failures=1)
-
-
-def test_brief_is_exception_report():
-    from core.synthesis import build_model_routing_brief
-
-    assert build_model_routing_brief() is None  # no signal -> no bytes
-    _seed_route("good-model|coding", 9, 1)  # healthy -> omitted
-    _seed_route("bad-model|coding", 2, 6)  # degraded -> listed
-    _seed_route("thin-model|coding", 0, 2)  # under min obs -> omitted
-    brief = build_model_routing_brief()
-    assert brief is not None
-    assert "[MODEL ROUTING INTEL]" in brief
-    assert "bad-model on coding: 25% pass over 8 turns" in brief
-    assert "good-model" not in brief and "thin-model" not in brief
-
-
-def test_scout_gather_uses_brief(monkeypatch):
-    _seed_route("bad-model|coding", 1, 7)
-    from core.synthesis import build_model_routing_brief
-
-    assert "bad-model" in build_model_routing_brief()
 
 
 # ---------------------------------------------------------------------------
@@ -217,65 +164,6 @@ def test_turn_metrics_stamp_from_token_usage():
     assert tm["wall_ms"] >= 0
 
 
-def test_attribute_model_route_carries_metrics():
-    from core.synthesis import attribute
-
-    attrs = attribute(_pm_row(verdict="pass", turn_metrics={"tokens": 42000, "wall_ms": 65000}))
-    route = [a for a in attrs if a.signal_type == "model_route"][0]
-    assert route.metrics == {"tokens": 42000, "wall_ms": 65000}
-    # Absent/zero metrics -> None (no accumulator churn from empty stamps).
-    attrs = attribute(_pm_row(verdict="pass"))
-    assert [a for a in attrs if a.signal_type == "model_route"][0].metrics is None
-
-
-def test_apply_attributions_accumulates_and_preserves_metrics():
-    from core.synthesis import Attribution, apply_attributions
-
-    subj = "metered-model|research"
-    a = Attribution("model_route", subj, delta_failures=1, rationale="r", metrics={"tokens": 10000, "wall_ms": 30000})
-    b = Attribution("model_route", subj, delta_failures=1, rationale="r", metrics={"tokens": 20000, "wall_ms": 60000})
-    apply_attributions([a, b])
-    payload = json.loads(db.get_signal("model_route", subj)["payload_json"])
-    assert payload["m_tokens_total"] == 30000
-    assert payload["m_wall_ms_total"] == 90000
-    assert payload["m_count"] == 2
-    # A metric-less observation must NOT wipe the accumulators.
-    apply_attributions([Attribution("model_route", subj, delta_failures=1, rationale="old row")])
-    payload = json.loads(db.get_signal("model_route", subj)["payload_json"])
-    assert payload["m_count"] == 2 and payload["m_tokens_total"] == 30000
-
-
-def test_brief_renders_resource_channels():
-    from core.synthesis import Attribution, apply_attributions, build_model_routing_brief
-
-    subj = "slow-model|research"
-    apply_attributions(
-        [
-            Attribution(
-                "model_route", subj, delta_failures=1, rationale="r", metrics={"tokens": 40000, "wall_ms": 90000}
-            )
-            for _ in range(6)
-        ]
-    )
-    brief = build_model_routing_brief()
-    assert brief is not None
-    assert "slow-model on research: 0% pass over 6 turns" in brief
-    assert "avg ~40k tok" in brief and "~90s/turn" in brief
-
-
-def test_brief_skips_stale_rows():
-    from core.synthesis import build_model_routing_brief
-
-    _seed_route("old-model|inline", 0, 8)  # would render if fresh
-    with db.connect_sessions() as conn:
-        conn.execute(
-            "UPDATE scout_signals SET last_reinforced_at = '2020-01-01T00:00:00+00:00' "
-            "WHERE signal_type='model_route' AND subject='old-model|inline'"
-        )
-    brief = build_model_routing_brief()
-    assert brief is None or "old-model" not in brief
-
-
 def test_turn_metrics_window_is_bounded_by_turn_end():
     """Deferred reflect grades minutes after the turn — wall_ms must anchor
     on the turn's last message, and a next turn's tokens must not leak in."""
@@ -302,3 +190,17 @@ def test_turn_metrics_window_is_bounded_by_turn_end():
     tm = payload["turn_metrics"]
     assert tm["tokens"] == 1000  # the 7777 next-turn row is outside the window
     assert tm["wall_ms"] == 60_000  # turn end anchor, not grade time
+
+
+def test_no_skill_or_model_route_attribution_from_verdicts():
+    """Verdicts are 'unchecked' for most turns since the LLM grade was
+    removed, so synthesis only counts tool calls."""
+    import core.synthesis as synthesis
+    from core.scout import runner
+
+    attrs = synthesis.attribute(
+        _pm_row(verdict="pass", scout_summary={"recommended_skills": ["s"]}, tool_summary={"bash": {"calls": 1}})
+    )
+    assert {a.signal_type for a in attrs} == {"tool"}
+    assert not hasattr(synthesis, "build_model_routing_brief")
+    assert "MODEL ROUTING INTEL" not in runner.SCOUT_SYSTEM_PROMPT

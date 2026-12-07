@@ -126,7 +126,6 @@ _SCOUT_PROMPT_HEAD = """You are a Scout Agent. Your job is to prepare context fo
 
 Your initial context already includes baseline memory search results, available tools, available skills, and cross-session findings. Review these carefully before deciding if you need more. When baseline memory or cross-session findings substantively cover the user's request, your approach_guidance must synthesize from those findings first — treat external search (search_web/browse_web) as supplementation, not the default opening move.
 
-When [MODEL ROUTING INTEL] is present (observed verdict rates by model and task category): it is an exception report — a model absent from it has no known problem. Steer recommended_model away from listed (model, category) pairs when a viable alternative exists; never report a model's absence as a concern. The intel never justifies a paid model by itself.
 
 """
 
@@ -994,7 +993,7 @@ def build_session_brief(session_id: str, context_budget: int | None = None) -> S
         if m["role"] == "assistant" and m.get("tool_calls"):
             try:
                 tcs = json.loads(m["tool_calls"]) if isinstance(m["tool_calls"], str) else m["tool_calls"]
-                for tc in (tcs if isinstance(tcs, list) else []):
+                for tc in tcs if isinstance(tcs, list) else []:
                     if isinstance(tc, dict):
                         tools_used.add(tc.get("function", {}).get("name", tc.get("name", "")))
             except (json.JSONDecodeError, TypeError):
@@ -1388,7 +1387,7 @@ async def _run_scout_core(
     primary_model = (settings.background_model or "").strip()
     if fallback_model and fallback_model != primary_model:
         logger.info(
-            "Scout exhausted primary attempts for session %s — trying " "fallback_model=%s (last error: %s)",
+            "Scout exhausted primary attempts for session %s — trying fallback_model=%s (last error: %s)",
             session_id,
             fallback_model,
             last_error,
@@ -1470,7 +1469,7 @@ async def _run_scout_llm(
 
     _now_utc = _dt.now(_tz.utc)
     _now_local = _now_utc.astimezone()
-    _now_str = f"{_now_utc.strftime('%Y-%m-%d %H:%M UTC')}" f" / {_now_local.strftime('%Y-%m-%d %H:%M %Z')} (local)"
+    _now_str = f"{_now_utc.strftime('%Y-%m-%d %H:%M UTC')} / {_now_local.strftime('%Y-%m-%d %H:%M %Z')} (local)"
 
     user_content_parts = [
         f"USER MESSAGE: {scout_message}",
@@ -1656,17 +1655,6 @@ async def _run_scout_llm(
         _step("models", "Listing available models")
         return await build_model_catalog_block()
 
-    def _gather_model_routing_intel() -> str | None:
-        # H2 (plan §12.4): learned (model, task-category) verdict rates as
-        # an exception brief steering recommended_model. Pure SQLite read.
-        try:
-            from core.synthesis import build_model_routing_brief
-
-            return build_model_routing_brief()
-        except Exception as e:
-            logger.debug("Scout model-routing intel failed: %s", e)
-            return None
-
     def _gather_stuck_evidence() -> str | None:
         # The one case where scout may name a paid model without a missing
         # capability or a user request. Facts only, from existing rows.
@@ -1700,7 +1688,6 @@ async def _run_scout_llm(
         asyncio.to_thread(_gather_lessons),
         asyncio.to_thread(_gather_workspace_state),
         _gather_models(),
-        asyncio.to_thread(_gather_model_routing_intel),
         asyncio.to_thread(_gather_stuck_evidence),
     )
     user_content_parts.extend(part for part in gathered if part)

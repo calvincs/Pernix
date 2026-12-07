@@ -349,33 +349,6 @@ def test_a_grade_written_during_the_next_turn_is_not_the_next_turns_grade():
     assert db.latest_post_mortem_for_turn(sid, uid1)["user_signal"] is None, "turn 1's grade is untouched"
 
 
-def test_attribution_takes_the_thumb_over_the_grade():
-    """Synthesis is where credit is handed out, so the thumb has to win
-    there — not only in a correction applied afterwards."""
-    from core.synthesis import attribute
-
-    base = {
-        "confidence": 0.9,
-        "scout_viability": None,
-        "execution_mode": None,
-        "payload_json": json.dumps({"agent_model": "m1", "task_category": "coding"}),
-    }
-    route = "m1|coding"
-    down_on_pass = attribute({**base, "verdict": "pass", "failure_cause": "none", "user_signal": "down"})
-    assert any(a.subject == route and a.delta_failures == 1 for a in down_on_pass)
-    assert not any(a.subject == route and a.delta_successes for a in down_on_pass)
-
-    up_on_low_confidence_retry = attribute(
-        {**base, "verdict": "retry", "failure_cause": "agent", "confidence": 0.2, "user_signal": "up"}
-    )
-    assert any(
-        a.subject == route and a.delta_successes == 1 for a in up_on_low_confidence_retry
-    ), "the confidence floor guards the model's guess, not the user's"
-
-    untouched = attribute({**base, "verdict": "pass", "failure_cause": "none", "user_signal": None})
-    assert any(a.subject == route and a.delta_successes == 1 for a in untouched)
-
-
 def test_a_thumb_before_synthesis_waits_for_synthesis():
     """Correcting credit that was never handed out would count the thumb
     twice once synthesis reads user_signal itself."""
