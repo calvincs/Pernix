@@ -207,11 +207,9 @@ class _AppliedExec(NamedTuple):
 def _build_retry_directive(session) -> str:
     """Collect this turn's corrective signal — the text a retry must react to.
 
-    Two producers, one channel: reflect writes prose lessons to
-    session.turn.reflect_lessons, and the eval harness writes per-feature judge
-    feedback to session.turn.eval_feedback. Eval's used to exist only inside an
-    `eval.retry` SSE event, so an eval retry re-ran a byte-identical turn and
-    failed the same features again up to _EVAL_MAX_RETRIES times.
+    One live producer: a failing worker check writes its text to
+    session.turn.reflect_lessons. session.turn.eval_feedback is the second
+    channel, kept for the eval-retry path that nothing requests any more.
 
     Returns "" for a normal (non-retry) turn.
     """
@@ -2454,15 +2452,6 @@ class SessionManager:
                 _pre_saved = True
 
             sv2.transition(session, sv2.SessionStateV2.SCOUTING, start_reason)
-            # A worker-resume turn is the harness talking to itself. Tag the
-            # turn id (just incremented by the transition) so the deferred
-            # grader doesn't read it as the user moving past the real turn it
-            # is about to grade (session 3dc5a307d751).
-            if start_reason == "workers-complete" or (
-                isinstance(message, str) and message.startswith(_WORKER_RESUME_PREFIX)
-            ):
-                session._synthetic_turn_ids.add(getattr(session, "_turn_id", 0))
-
             await self._run_scout_and_process(
                 session,
                 message,

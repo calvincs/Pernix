@@ -32,9 +32,9 @@ These are the most important settings to configure before first use.
 | Setting | Default | Description |
 |---|---|---|
 | `llm_base_url` | `http://localhost:11434/v1` | Base URL for the primary LLM provider. Points to Ollama by default. Change to any OpenAI-compatible endpoint. |
-| `llm_model` | *(empty)* | **Required. Primary** role — agent turns, plus every quality-critical call: compaction summaries, eval, and the RLM root. Set this before your first session. |
+| `llm_model` | *(empty)* | **Required. Primary** role — agent turns, plus every quality-critical call: compaction summaries and the RLM root. Set this before your first session. |
 | `fallback_model` | *(empty)* | **Backup** role — used whenever a Primary *or* Background call fails: provider failover, agent-loop stream failover, scout's last resort, and the one-shot retry wrapped around every non-streaming call. A different model on the **same** provider counts, so an all-Ollama setup still gets failover. Empty disables failover entirely. |
-| `background_model` | *(empty)* | **Background** role — the fast/offline tier: scout planning, session auto-titling, memory distillation and ingest, refine input prep, LLM-backed Snooze activities, Dream, and RLM sub-calls. Quality-critical calls (compaction, eval) run on Primary instead. Empty falls back to `llm_model`. |
+| `background_model` | *(empty)* | **Background** role — the fast/offline tier: scout planning, session auto-titling, memory distillation and ingest, refine input prep, LLM-backed Snooze activities, Dream, and RLM sub-calls. Quality-critical calls (compaction) run on Primary instead. Empty falls back to `llm_model`. |
 | `llm_max_concurrent` | `1` | Maximum simultaneous requests to Ollama. Increase only if your hardware supports parallel inference. |
 | `llm_session_timeout` | `0` | Wall-clock cap, in seconds, on one turn's LLM use. `0` (the default) means unlimited; long jobs are bounded by the stuck detector, `max_tool_rounds` and the Stop button instead. Set a number to cap every turn. |
 | `provider_quota_cooldown_s` | `600` | When a model 403s on an exhausted quota, failover *to* that model is refused for this many seconds — so a dead key can't mask the real error. |
@@ -147,7 +147,7 @@ Every finished turn writes one post-mortem with no model call: its verdict comes
 |---|---|---|
 | `reflect_max_retries` | `2` | Automatic retries per turn when a gate or worker check fails. A circuit breaker stops earlier when the last two attempts failed the same way. The name keeps its old prefix so saved settings carry over. |
 | `reflect_max_retries_worker` | `2` | The same cap for worker sessions (bounds fan-out cost). |
-| `worker_checks_enabled` | `true` | Deterministic worker checks (named output files exist, a size budget the task states holds, gate results) fill the worker result header the parent reads. |
+| `worker_checks_enabled` | `true` | Deterministic worker checks (named output files exist, a size budget the task states holds, the reply agrees with its tool results) fill the worker result header the parent reads. |
 | `worker_deliverable_retry` | `true` | A worker whose task names an output file it never wrote, or whose file exceeds a size budget the task states, gets one automatic retry. |
 
 ---

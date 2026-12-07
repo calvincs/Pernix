@@ -72,9 +72,9 @@ One page of sessions, most recent first. Alongside `items`/`count`/`spaces` the 
 
 **Archived sessions are absent by default** — leaving this list is what archiving *is*. `?archived=1` returns the same shape over that set instead, and `total`/`has_more` then count only it. Both answers also carry `archived_count` (how many sessions are archived in total) so a client can offer "Archived (N)" without a second round trip, and `archived` (which population it just returned). The archived page does **not** union space sessions back in: an archived session has left its space group.
 
-**`exclude_types`** is a comma-separated list of session types to leave out of the page entirely: `normal`, `worker`, `cron`, `rlm`, `snooze`. Unknown names are ignored rather than rejected, and the applied list comes back as `excluded_types`. The filter is applied in SQL *before* the `LIMIT` — including in the never-roll-off space union — so the page **refills** with what is left rather than merely getting shorter, and `total`/`has_more` count the same narrowed population. This is what keeps a machine-heavy instance usable: where the 500 most recently updated sessions are mostly canary self-checks, workers and cron runs, excluding those types is the difference between a third of the user's chats fitting on page one and all of them. It works on `?archived=1` too.
+**`exclude_types`** is a comma-separated list of session types to leave out of the page entirely: `normal`, `worker`, `cron`, `rlm`, `snooze`. Unknown names are ignored rather than rejected, and the applied list comes back as `excluded_types`. The filter is applied in SQL *before* the `LIMIT` — including in the never-roll-off space union — so the page **refills** with what is left rather than merely getting shorter, and `total`/`has_more` count the same narrowed population. This is what keeps a machine-heavy instance usable: where the 500 most recently updated sessions are mostly workers and cron runs, excluding those types is the difference between a third of the user's chats fitting on page one and all of them. It works on `?archived=1` too.
 
-Both answers also carry **`type_counts`** — how many *live* sessions wear each type, over the whole unfiltered, unarchived population, e.g. `{"normal": 310, "worker": 47, "cron": 33, "rlm": 23, "snooze": 14}`. It is deliberately *not* narrowed by `exclude_types`: a client offering the filter has to keep naming what it is hiding, or the control that turns a type back on reads zero. The six known types are always present; a type this build does not recognise is reported under its own name.
+Both answers also carry **`type_counts`** — how many *live* sessions wear each type, over the whole unfiltered, unarchived population, e.g. `{"normal": 310, "worker": 47, "cron": 33, "rlm": 23, "snooze": 14}`. It is deliberately *not* narrowed by `exclude_types`: a client offering the filter has to keep naming what it is hiding, or the control that turns a type back on reads zero. The five known types are always present; a type this build does not recognise is reported under its own name.
 
 ### Get Session (with messages)
 ```
@@ -514,7 +514,7 @@ Every event includes `seq` (sequence number), `session_id`, and `timestamp`. The
 | `context.view_pruned` | Budget-gated view pruning stubbed oversized tool results out of the compiled view for this turn. Stored messages are untouched. Fields: `stubbed` (count). |
 | `context.reset` | The conversation context was cleared. |
 
-#### Retries, Eval, and Gates
+#### Retries
 | Event | Description |
 |---|---|
 | `reflect.retry` | A failing worker check started a retry. Fields: `attempt`, `max`, `reasoning`. |
@@ -522,7 +522,7 @@ Every event includes `seq` (sequence number), `session_id`, and `timestamp`. The
 | `reflect.circuit_breaker` | A further retry was refused because the last two attempts failed identically. Fields: `attempts`, `signature`. |
 
 The event names keep their `reflect.` prefix; no model grades the turn. `reflect.start`, `reflect.done`, `reflect.skipped`, `reflect.escalate`, `reflect.budget_exhausted` and the deferred-grade events are no longer emitted.
-| `eval.start` / `eval.pass` / `eval.done` / `eval.retry` / `eval.exhausted` | The optional autonomous evaluation pass. |
+| `eval.start` / `eval.pass` / `eval.done` / `eval.retry` / `eval.exhausted` | No longer emitted: the evaluation pass was removed in 3.2. The client still lists the names. |
 
 #### Goals
 | Event | Description |
@@ -1180,7 +1180,7 @@ GET    /api/notifications/events                SSE stream of notification event
 POST   /api/notify                              Trigger a manual notification
 ```
 
-`view=bell` (the default) returns open `interrupt` and `bell` rows; `view=log` returns every row in every state, newest first — page it with `before=<created_at of the last row>`. `area` filters by the category prefix (`canary`, `jobs`, `system`, ...). `limit` is capped at 500. In `counts`, `needs_you` is open interrupt rows (the badge adds open questions), `bell` is open quiet rows, `unread` is rows never marked read in any tier.
+`view=bell` (the default) returns open `interrupt` and `bell` rows; `view=log` returns every row in every state, newest first — page it with `before=<created_at of the last row>`. `area` filters by the category prefix (`jobs`, `skills`, `system`, ...). `limit` is capped at 500. In `counts`, `needs_you` is open interrupt rows (the badge adds open questions), `bell` is open quiet rows, `unread` is rows never marked read in any tier.
 
 Each row carries `id`, `session_id`, `title`, `body`, `urgency`, `created_at`, `updated_at`, `category`, `area`, `tier`, `subject`, `occurrences` (how many repeats were folded into it), `read_at`, `dismissed_at`, `resolved_at` and `link` — `{"kind": "session", "id": ...}`, `{"kind": "tab", "tab": ...}` or `null`.
 

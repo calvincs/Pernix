@@ -1,6 +1,6 @@
 """Pernix — Apply a skill-improvement proposal to its target SKILL.md.
 
-Proposals are written by reflect and refine when a skill visibly under-performs
+Proposals are written by refine when a skill visibly under-performs
 (see core/refine.py). Two paths apply one:
 
   1. Explicit user action — POST /api/skills/proposals/{id}/apply, or the

@@ -326,7 +326,7 @@ def count_sessions_by_type() -> dict[str, int]:
     entry with its own count. One GROUP BY over ``sessions``, which is the
     same shape and cost as the COUNT(*) beside it.
 
-    The six known names are always present, at 0 if nothing wears them. A
+    The five known names are always present, at 0 if nothing wears them. A
     type this build does not know about is reported under its own name
     rather than folded into 'normal': it is a real population, and calling
     it an ordinary chat would be a lie the client cannot check.

@@ -18,7 +18,6 @@ data/workspace/
 │   │   └── ...
 │   └── ...
 ├── scratch/                  # ad-hoc files
-├── dreams/                   # Dream reports (DREAM-<date>.md) — written during idle introspection
 ├── rlm/{run_id}/             # RLM run residue (trace, staged context) — self-purges
 └── .venv/                    # workspace venv for bash, repl and skill scripts (not for dev use)
 ```

@@ -14,7 +14,7 @@ Migrations **v50**, **v51** and **v52** run on startup. Update and restart.
   post-mortem from worker checks and how the agent loop ended
   (`reflect_mode='turn_close'`, `outcome_source='gate'`). A turn with nothing
   checked is `unchecked` (confidence 0, neither a win nor a loss). Thumbs stay
-  message feedback and are no longer stamped onto post-mortems. Turns suspended on the user or cancelled write none.
+  message feedback and are no longer stamped onto post-mortems. Cancelled turns write none. A suspended turn is recorded by the turn that resumes it, and a turn with a message queued behind it is still recorded.
   Older post-mortem rows are kept as they are.
 - **Retries** come only from a failing worker check, capped by
   `reflect_max_retries` and `reflect_max_retries_worker` (both kept, default

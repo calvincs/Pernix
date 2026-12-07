@@ -99,7 +99,7 @@ After the main agent loop ends, **turn close** writes one post-mortem for the tu
 | `escalate` | The turn errored, ran out of budget, or compaction failed. |
 | `unchecked` | Nothing was checked. Confidence 0; counted as neither a win nor a loss. |
 
-The row is stamped `outcome_source='gate'`. Thumbs are kept as message feedback and do not change the row. A turn suspended on `ask_user` or cancelled writes no row.
+The row is stamped `outcome_source='gate'`. Thumbs are kept as message feedback and do not change the row. A cancelled turn writes no row. A turn suspended on `ask_user` or on its workers writes none either; the turn that resumes it records the task, including the tool calls made before the suspension. A message queued behind a turn does not stop the row being written.
 
 The only automatic retry is a failing worker check. It re-runs scout and the agent with the failure text, capped by `reflect_max_retries` (default 2; `reflect_max_retries_worker` for workers), and a circuit breaker stops when the last two attempts failed the same way.
 
@@ -150,14 +150,14 @@ IDLE_READY → SCOUTING → PROCESSING → FINALIZING → IDLE_READY
               (plan)      (act)        (cleanup)
 ```
 
-### A turn with a gate retry
+### A turn with a check retry
 
-When a gate or worker check fails:
+When a worker check fails:
 
 ```
 IDLE_READY → SCOUTING → PROCESSING → FINALIZING → SCOUTING → PROCESSING → FINALIZING → IDLE_READY
                                        ↑
-                               a gate failed
+                           a worker check failed
 ```
 
 The retry has the same `turn_id` as the original attempt but `retry_index = 1`. Both runs are visible in the **State timeline**, which the state badge in the status bar opens.
@@ -295,7 +295,7 @@ Pernix supports multiple providers simultaneously. The router (`core/llm/router.
 2. **Registry** — a runtime catalog populated from all three providers' model lists (Ollama, OpenRouter, and the OpenAI-compatible provider)
 3. **Conflict policy** — when two providers have a model with the same name, Ollama wins (local, free, lower latency) unless you've explicitly added the model to `openrouter_models` or `openai_models`
 
-If a cloud provider returns a rate-limit, quota, or overload error, the router falls back to your configured `fallback_model` (the **Backup** role) on Ollama. Above the router, the agent loop can also switch a whole turn to the Backup model once its retry budget is spent — and there a *different model on the same provider* counts, so an all-Ollama setup has real failover too. Every non-streaming call (compaction, titles, eval, distill) gets a one-shot Backup retry as well. All of this is automatic — the user doesn't see the failure. Context overflow deliberately does **not** fail over; it triggers a compaction retry instead.
+If a cloud provider returns a rate-limit, quota, or overload error, the router falls back to your configured `fallback_model` (the **Backup** role) on Ollama. Above the router, the agent loop can also switch a whole turn to the Backup model once its retry budget is spent — and there a *different model on the same provider* counts, so an all-Ollama setup has real failover too. Compaction, session titles and space suggestions get a one-shot Backup retry as well. All of this is automatic — the user doesn't see the failure. Context overflow deliberately does **not** fail over; it triggers a compaction retry instead.
 
 Concurrency is controlled per-provider via semaphores: `llm_max_concurrent` for Ollama, `openrouter_max_concurrent` for OpenRouter, `openai_max_concurrent` (default 4) for the OpenAI-compatible provider. Workers and the main session all share these slots fairly.
 

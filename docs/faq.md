@@ -119,7 +119,6 @@ Everything is local:
 | Memory search index | `data/memories/_index.db` (FTS5) |
 | Workspace files | `data/workspace/` |
 | RLM run traces (when enabled) | `data/workspace/rlm/<run_id>/` — auto-purged after 30 days |
-| Dream reports (when enabled) | `data/workspace/dreams/` |
 | Settings | `data/settings.json` |
 | API keys | `.env` |
 | Skills | `data/skills/` |

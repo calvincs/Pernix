@@ -1,11 +1,11 @@
 # Notifications
 
-Pernix does a lot on its own — it grades its answers, tunes its own habits, dreams over its memory. Almost all of that needs nothing from you, so almost none of it should interrupt you. Every notification belongs to a **category**, and each category has one **tier** that decides how loudly it speaks.
+Pernix does a lot on its own — it records how each turn ended, proposes changes to its own skills, dreams over its memory. Almost all of that needs nothing from you, so almost none of it should interrupt you. Every notification belongs to a **category**, and each category has one **tier** that decides how loudly it speaks.
 
 | Tier | What you get | Used for |
 |---|---|---|
 | **Interrupt** | A number on the bell, a live desktop notification, and a Web Push / webhook to your phone | The agent needs you, or you must be told: a question, a failed job, a turn that stopped and needs a reply, a goal that ran out of budget, money (the fallback model carrying the load) |
-| **Bell** | A quiet item in the bell panel and a small dot on the bell — never a number, never a push | Worth a look, not worth a buzz: an embeddings outage, an MCP server that stopped answering, a skill that was rolled back for you |
+| **Bell** | A quiet item in the bell panel and a small dot on the bell — never a number, never a push | Worth a look, not worth a buzz: an embeddings outage, an MCP server that stopped answering, a skill too full to take a proposed change |
 | **Log** | A line in the **Activity** tab — never a badge | Receipts for self-maintenance that already has its own tab: skill auto-applies and rollbacks, dream corrections, space suggestions |
 | **Drop** | Nothing recorded | Reserved for overrides, and for worker sessions (see below) |
 

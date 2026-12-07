@@ -60,8 +60,8 @@ class Settings:
     llm_base_url: str = "http://localhost:11434/v1"
     # Three chat-model roles, any provider (2026-08 consolidation):
     #   llm_model        — PRIMARY: agent turns AND every quality-critical
-    #                      call (compaction summaries, reflect verdicts,
-    #                      eval). Anything the primary must trust runs here.
+    #                      call (compaction summaries, the RLM root).
+    #                      Anything the primary must trust runs here.
     #   background_model — BACKGROUND: the fast/offline tier — scout, titles,
     #                      distill/ingest, snooze activities, dream,
     #                      RLM sub-calls. Empty = llm_model.
@@ -291,7 +291,7 @@ class Settings:
     max_inline_attach_bytes: int = 32 * 1024 * 1024
     # Turn-boundary ledger (agent-ergonomics plan, Tier 1): a delta block in
     # the volatile tail telling the agent what changed since its previous
-    # turn — finished workers/jobs/RLM runs, its last reflect verdict,
+    # turn — finished workers/jobs/RLM runs, its previous turn's failed check,
     # open questions, platform restarts. Composition
     # over existing tables; renders nothing when nothing changed. Off = the
     # tail is byte-identical to the pre-ledger shape.

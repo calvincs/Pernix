@@ -93,7 +93,7 @@ The server's own project venv (`.venv/` at the repo root) is never touched.
 
 ### `evaluation` (removed)
 
-The `evaluation` extension (`add_gate` / `list_gates` / `remove_gate`, gated on `gates_enabled`) was removed with per-session gates. The `evaluate` tool and the `eval_auto` post-task hook went earlier, in 3.2, with the planning extension. Worker checks and canary checks (`core/checks.py`) are what remain of deterministic verification.
+The `evaluation` extension (`add_gate` / `list_gates` / `remove_gate`, gated on `gates_enabled`) was removed with per-session gates. The `evaluate` tool and the `eval_auto` post-task hook went earlier, in 3.2, with the planning extension. Worker checks (`core/worker_checks.py`) are what remain of deterministic verification; the canary suite was removed later.
 
 ### `model_mgmt`
 

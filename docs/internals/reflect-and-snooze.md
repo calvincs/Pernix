@@ -41,13 +41,17 @@ The row is stamped `reflect_mode='turn_close'` and `outcome_source='gate'`. Thum
 
 No row is written when:
 
-- the turn is suspended waiting on the user (`AWAITING_USER`) — there is no outcome yet;
+- the turn is suspended waiting on the user (`AWAITING_USER`) or on its workers (`AWAITING_WORKERS`) — there is no outcome yet;
 - the turn was cancelled;
 - the session is incognito.
 
+A suspended turn's task is recorded when it finishes. The turn that resumes it (the user's answer, or the workers' results) writes the row, anchored on the message that resumed it, and that row's `tool_summary` includes the tool calls made before the suspension.
+
+A message queued behind the turn does not cancel the record. The hooks run in a shorter form: distillation is scheduled, the worker checks run and the row is written, while the title call (a model call) and the check retry are skipped so the queued message starts at once.
+
 ### Retries
 
-The only automatic retry is a failing worker check (`_apply_check_retry`). The failure text is appended to the turn's retry directive and the turn re-runs. A queued user message takes priority: the retry is dropped and a notice says so. `AWAITING_USER` and errored turns get no retry.
+The only automatic retry is a failing worker check (`_apply_check_retry`). The failure text is appended to the turn's retry directive and the turn re-runs. A queued user message takes priority: the retry is dropped, a notice in the transcript says so, and the post-mortem still records the failed check. `AWAITING_USER` and errored turns get no retry.
 
 Retries are capped per turn by `reflect_max_retries` (default 2) and, for worker sessions, `reflect_max_retries_worker` (default 2). The names keep their old prefix so saved settings carry over. At the cap Pernix emits `reflect.exhausted`.
 
@@ -69,11 +73,11 @@ Old documents and memories read as current. `core/source_stamp.py` appends one l
 | `worker_deliverable_retry` | `true` | A worker that never wrote a named output file, or wrote one over a stated size budget, gets an automatic retry. |
 | `reflect_max_retries` | `2` | Retries per turn on a failing worker check. |
 | `reflect_max_retries_worker` | `2` | The same cap for worker sessions. |
-| `post_mortem_retention_days` | `90` | Snooze archives post-mortems older than this. |
+| `post_mortem_retention_days` | `90` | Snooze deletes post-mortems older than this once synthesis has read them. |
 
 ### Post-mortems
 
-Every finished turn's outcome is a row in the `post_mortems` table. Snooze folds them into tool and skill performance counters (Activity 10) and archives them past `post_mortem_retention_days`. Scout and the Trust view read them. Dream no longer reads post-mortems; its evidence is memory only.
+Every finished turn's outcome is a row in the `post_mortems` table. Snooze folds each row's `tool_summary` into the tool reliability counters (Activity 10) and deletes rows past `post_mortem_retention_days` once they have been folded in. The readers that remain are scout's prior-turn block, the turn ledger, the retry circuit breaker, the paid-model policy and `scripts/metrics.py`. Dream no longer reads post-mortems; its evidence is memory only. There are no skill counters any more, and the Trust view that used to read these rows was removed.
 
 ---
 
@@ -101,12 +105,12 @@ Each cycle walks an ordered ladder of activities. `core/snooze.py` owns the life
 | 8 | Staleness pruning | Age out stale lessons and superseded facts. |
 | 9 | Skill co-occurrence | Update which skills tend to load together. |
 | 10 | Signal synthesis | Fold each post-mortem's `tool_summary` into the tool reliability counters. Skill and per-model win/loss counting from post-mortems is removed. |
-| 11 | Post-mortem TTL | Archive post-mortems past `post_mortem_retention_days` (default 90). |
+| 11 | Post-mortem TTL | Delete synthesized post-mortems past `post_mortem_retention_days` (default 90), and notifications past `notification_retention_days`. |
 | 12a | RLM run cleanup | Delete `data/workspace/rlm/<run_id>/` dirs + `rlm_runs` rows older than `rlm_run_retention_days` (default 30). Running runs are never touched. |
 | 12b | Workspace scratch sweep | At most every 6 h, no LLM, on the background pool: when `workspace_tmp_retention_days` > 0 (default 3), delete each top-level entry of `data/workspace/tmp/` (the agent's `TMPDIR`) whose newest mtime, the entry and everything inside it, is older than that. The folder itself is kept; symlinks are unlinked, never followed; nothing outside the folder is touched (`core/retention.py:prune_workspace_tmp`). |
-| 12c | Worker and dream residue | Every cycle, no LLM: prune worker sessions whose work has come to rest, their result manifests on a longer window, and terminal dream hypotheses (`core/retention.py`). |
+| 12c | Worker and dream residue | Every cycle, no LLM (`core/retention.py`). Worker transcripts: deleted once the worker has been idle `worker_session_retention_days`, is at rest and its result was read or abandoned (or it is past `worker_abandoned_after_days`). A worker is kept while a session references it, while a sub-worker of its own is kept, and while its parent is mid-turn, paused, waiting, or was active inside the window. The result is saved as a manifest first, and a failed save cancels the delete. Manifests expire after `worker_result_manifest_retention_days`. Dream hypotheses: terminal rows older than `dream_hypothesis_retention_days` are deleted, except refuted and promoted rows that carry an evidence key, which the generator reads to skip evidence it has already judged. |
 | 12e | Session archive sweeps | Two independent rungs (no LLM): when `session_archive_idle_days` > 0 (default 30), archive ordinary chats idle past the horizon — nothing is deleted, the transcript stays searchable, one `PATCH` restores it; when `session_delete_archived_days` > 0 (default 0 = never), hard-delete sessions archived longer than that. A failure in either must not cost the other its cycle. |
-| 13 | Refine pass | Whole-session refine (`core/refine.py`) — the single session-improvement rung: skill-edit proposals + lessons from any idle session, not gated on the reflect verdict. Selection watermark `refined:{sid}` stores the session's max message id **at selection time**, not a timestamp — a session that grows after its first pass (an `ask_user` gets answered, it resumes, a workaround lands late) re-arms and gets refined again over its full story, instead of being graded once mid-story. Proposals dedupe against existing non-rejected rows per skill so a re-refine can't mint the same change twice; selection also stops treating `awaiting_user`/`awaiting_workers` as idle. |
+| 13 | Refine pass | Whole-session refine (`core/refine.py`) — the single session-improvement rung: skill-edit proposals + lessons from any idle session, not gated on the turn's outcome. Selection watermark `refined:{sid}` stores the session's max message id **at selection time**, not a timestamp — a session that grows after its first pass (an `ask_user` gets answered, it resumes, a workaround lands late) re-arms and gets refined again over its full story, instead of being graded once mid-story. Proposals dedupe against existing non-rejected rows per skill so a re-refine can't mint the same change twice; selection also stops treating `awaiting_user`/`awaiting_workers` as idle. |
 | 13b | Skill proposal auto-apply | When `skill_proposal_auto_apply` is on (default), no LLM, idle-only: pending SKILL.md proposals older than `skill_proposal_auto_apply_after_hours` that pass `_validate_for_auto_apply` (size, confidence, skill text not an editor note — unwrapped when possible, no near-duplicate heading, no push past the 5,000-char prompt limit, at most 3 per skill per 30 days) are applied with a backup, up to `skill_proposal_max_auto_applies_per_day`; a log row in Activity lists them. See [../authoring/writing-skills.md](../authoring/writing-skills.md). |
 | 13b″ | Stale skill proposal archive | Every cycle, no LLM: pending SKILL.md proposals older than 30 days become `archived` (`core/skills/proposals.py:archive_stale_skill_proposals`). |
 | 13b′ | Review rollup | Every cycle, no LLM, read-only: count the pending skill proposals auto-apply refused (all of them when auto-apply is off) into the one coalescing `review.pending` bell row, which opens the Skills tab and resolves at zero (`core/skills/review.py`). |
@@ -169,7 +173,7 @@ This checks the FTS5 index against the markdown files and reindexes if stale. Th
 ## How turn close and Snooze interact
 
 - Turn close writes a post-mortem per finished turn; distillation writes lessons from evidenced tool failures.
-- Snooze folds post-mortems into performance counters and keeps the memory store tidy.
+- Snooze folds post-mortems into the tool reliability counters and keeps the memory store tidy.
 - The next time scout reads memory, lessons from prior failures may surface — as pitfalls in its report or as a hint on a matching tool error.
 
 This is the slow feedback loop. You won't see it move the needle on a single turn; over weeks it does.

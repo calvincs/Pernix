@@ -37,7 +37,7 @@ Read the [change summary](docs/changelog.md#v351--2026-12-05),
 - **Native OpenAI & OpenAI-compatible servers** — point `openai_base_url` at api.openai.com, vLLM, LM Studio, or a llama.cpp server; key via `OPENAI_API_KEY`
 - **Automatic fallback** — if a call fails or a cloud provider hits a rate limit, Pernix retries on your backup model; it can cross providers (OpenRouter → local Ollama) or just swap models within the same provider
 - **Prompt caching** — cache breakpoints for Anthropic models via OpenRouter (on by default); cache hit rates show in the session cost tooltip
-- **Three model roles** — **Primary** (`llm_model`) handles your conversation and every quality-critical call (compaction, eval); **Background** (`background_model`) runs the cheap/offline tier (scout, auto-titling, memory distillation, idle work); **Backup** (`fallback_model`) catches failures from either. Plus an optional embedding model for semantic recall, and per-request overrides for workers
+- **Three model roles** — **Primary** (`llm_model`) handles your conversation and every quality-critical call (compaction summaries, the RLM root); **Background** (`background_model`) runs the cheap/offline tier (scout, auto-titling, memory distillation, idle work); **Backup** (`fallback_model`) catches failures from either. Plus an optional embedding model for semantic recall, and per-request overrides for workers
 
 ### Agent Capabilities
 - **Persistent memory** — the agent remembers facts, decisions, and lessons across sessions using a full-text-searchable collection of markdown files
@@ -59,7 +59,7 @@ Read the [change summary](docs/changelog.md#v351--2026-12-05),
 
 ### Experimental Add-ons (all off by default)
 - **RLM — recursive processing** ([docs](docs/internals/rlm.md)) — analyze inputs far larger than any model's context window: a root model writes code in a sandboxed REPL that holds the input as a variable, delegating chunks to budgeted sub-model calls. No new model roles — the root runs on Primary and sub-calls on Background, sharing one concurrency limiter across every recursion depth. Each run gets a live chip above the composer, a read-only trace session nested in the sidebar, and a row in the Explorer's Automation → Jobs tab
-- **Dream — introspection** ([docs](docs/internals/dream.md)) — during idle time the agent raises typed hypotheses about its own memory and behavior, then tries to falsify them against recorded outcomes; keeps a read-only daily journal in the sidebar and writes a periodic dream report
+- **Dream — introspection** ([docs](docs/internals/dream.md)) — during idle time the agent raises typed hypotheses about its own memory and behavior, then tries to falsify each one against the live memory entries with a structured judge; a confirmed finding archives the losing entry (restorable). Keeps a read-only daily journal in the sidebar
 
 ### Access & UI
 - **Built-in web UI** — PWA with real-time streaming, a Monaco code editor, a file explorer with thumbnails, a grid view and multi-select zip/move/archive/delete, a light/dark/system theme, accessibility as a floor (keyboard-operable, screen-reader announcements, visible focus), a real phone-and-tablet layout tier, and a resizable sidebar

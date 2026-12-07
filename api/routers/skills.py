@@ -81,7 +81,7 @@ def _list_skills():
 # ---------------------------------------------------------------------------
 # Skill improvement proposals
 # ---------------------------------------------------------------------------
-# Written by reflect/refine when a skill visibly under-performs, then reviewed
+# Written by refine when a skill visibly under-performs, then reviewed
 # by a human here. These endpoints were served under /api/workflows/proposals
 # until the workflow engine was removed — they only ever shared that router by
 # accident of where post-run reflect happened to live. The proposals themselves

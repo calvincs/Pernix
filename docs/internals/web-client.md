@@ -371,9 +371,9 @@ same turn record:
 - **Act** — the turn's tool calls, errors first, then the token bill. A
   `cost_estimate` of `null` prints *nothing*: an unpriced local model has no
   cost, which is not a cost of zero.
-- **Verify** — the `reflect` chain with its verdict chips, then any `eval`
-  gate rows (written before gates were removed) with their commands, exit
-  codes and folded output tails.
+- **Verify** — the turn's `reflect` rows (worker-check rows; LLM grades on
+  older turns) with their verdict chips. Gate result rows are no longer
+  drawn: the gate runner was removed and migration v51 deletes its rows.
 - **Remembers** — compactions and notices. Omitted entirely when there are
   none.
 

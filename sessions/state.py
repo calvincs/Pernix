@@ -92,7 +92,7 @@ class TurnState:
     agent via _run_agent_retry, which deliberately does not touch this object.
     reflect_count, eval_count and tool_summary accumulate across a turn's
     attempts on purpose — that accumulation is what bounds the retry ladder and
-    what reflect grades.
+    what turn close records.
 
     Deliberately NOT here: error, termination_reason and cancel_requested.
     They stay session-scoped because the previous turn's _finalize_turn may
@@ -117,9 +117,9 @@ class TurnState:
     eval_feedback: str = ""
 
     # --- Tool bookkeeping ---
-    # Cumulative per-tool execution summary for reflect diagnostic recovery
-    # (LogAct-inspired). Accumulated by the agent loop across every attempt of
-    # the turn; read by reflect at turn end.
+    # Cumulative per-tool execution summary (LogAct-inspired). Accumulated by
+    # the agent loop across every attempt of the turn; turn close writes it
+    # into the post-mortem at turn end.
     tool_summary: dict = field(default_factory=dict)
     # Per-attempt view of the same calls (C2): list indexed by attempt-1, each
     # a {tool: {"calls": n, "failures": n}} dict. Exists because reflect's
@@ -388,11 +388,6 @@ class AgentSession:
     _retry_index: int = field(default=0)
     _compaction_count: int = field(default=0)
     _state_entered_ms: int | None = field(default=None)
-    # Turn ids (the _turn_id counter above) belonging to HARNESS-initiated
-    # turns — today, worker-resume synthesis. The deferred grader reads this
-    # so a synthetic turn doesn't look like the user moving on from the real
-    # turn it is about to grade (field case, session 3dc5a307d751).
-    _synthetic_turn_ids: set = field(default_factory=set)
 
     def emit_event(self, event: dict) -> None:
         """Broadcast event to all subscribers and buffer it.
