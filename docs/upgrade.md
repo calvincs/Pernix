@@ -11,11 +11,12 @@ For the full list of changes by date, see [changelog.md](changelog.md). For DB s
 No migrations. Update and restart.
 
 - **No model grades turns any more.** Every finished turn writes one
-  post-mortem from deterministic gates, worker checks and how the agent loop
-  ended (`reflect_mode='turn_close'`, `outcome_source='gate'`). A thumb
-  re-stamps it `user`. Turns suspended on the user or cancelled write none.
+  post-mortem from worker checks and how the agent loop ended
+  (`reflect_mode='turn_close'`, `outcome_source='gate'`). A turn with nothing
+  checked is `unchecked` (confidence 0, neither a win nor a loss). Thumbs stay
+  message feedback and are no longer stamped onto post-mortems. Turns suspended on the user or cancelled write none.
   Older post-mortem rows are kept as they are.
-- **Retries** come only from a failing gate or worker check, capped by
+- **Retries** come only from a failing worker check, capped by
   `reflect_max_retries` and `reflect_max_retries_worker` (both kept, default
   2). The Settings card "Reflect" is now "Retries".
 - **Lessons** are written by memory distillation, one per tool failure whose
@@ -23,7 +24,17 @@ No migrations. Update and restart.
 - **Gone:** deferred and next-message grading, the debrief, user
   observations, reflect notifications, the nightly grader hold-out
   (`data/eval/grader/` and the Trust tab's hold-out figures), dream's
-  post-mortem intake, and the scout tool `search_post_mortems`.
+  post-mortem intake, the scout tool `search_post_mortems`, the
+  `sessions.reflect_attention` and `sessions.reflect_followup` notice
+  categories, per-model and skill win/loss counting from post-mortems (and
+  scout's `[MODEL ROUTING INTEL]` brief), and the Trust tab's grader-agreement
+  and outcome-source figures (`/api/trust` keeps canary stats only).
+- **Per-session gates are gone:** the `add_gate`, `list_gates` and
+  `remove_gate` tools, the turn-end gate hook, the `gates.done` event and the
+  gate check in `goal_complete`. `goal_complete` now runs no checks. Canaries
+  still declare and score their own checks.
+- **Shell reads of documents** (`cat`, `head`, `tail`, `sed -n`, `less`, `bat`
+  of a `*.md` file) get the same source-stamp note as `file_read`.
 - **Removed settings** (ignored if still in `data/settings.json`):
   `reflect_enabled`, `reflect_min_messages`,
   `reflect_nonpass_confidence_floor`, `reflect_full_transcript`,
@@ -32,7 +43,7 @@ No migrations. Update and restart.
   `reflect_json_mode`, `reflect_max_lessons`, `reflect_next_turn_grading`,
   `reflect_defer_idle_s`, `reflect_digest_max_chars_per_excerpt`,
   `reflect_retry_budget_cap_s`, `grader_holdout_enabled`,
-  `grader_holdout_schedule`.
+  `grader_holdout_schedule`, `gates_enabled`.
 
 ## Upgrading to 3.5.1
 

@@ -1,52 +1,22 @@
-# Autonomy — Gates, Goals, and the Session Kernel
+# Autonomy — Goals and the Session Kernel
 
-Three subsystems that together let Pernix run long, unattended tasks without
-lying to itself about progress: **gates** (deterministic checks that decide
-retries), **goals** (persistent cross-turn objectives with budgets), and the
+Two subsystems that together let Pernix run long, unattended tasks:
+**goals** (persistent cross-turn objectives with budgets) and the
 **session kernel** (a persistent per-session Python REPL whose state survives
 everything shorter than the task itself).
 
-All three are off by default. Enable them in Settings → Autonomy & idle work →
-Autonomy (Gates, Goals, Kernel); each flag registers its tools at
-startup, so flipping one takes a restart. Each is useful alone; the last
-section explains how they compose into an autonomous task.
+Both are off by default. Enable them in Settings → Autonomy & idle work →
+Autonomy; each flag registers its tools at startup, so flipping one takes a
+restart. Each is useful alone; the last section explains how they compose
+into an autonomous task.
 
-## Gates — a finish line the agent can't argue with
+Per-session deterministic gates (`add_gate` / `list_gates` / `remove_gate`,
+`gates_enabled`) were removed. The shell check runner they used lives on in
+`core/checks.py` for canary scoring and worker checks only.
 
-No model grades a turn ([turn close](reflect-and-snooze.md) records what
-programs can check). A **gate** is one such check: a user-authored shell
-command whose exit code is the verdict. `pytest -q`
-either passes or it doesn't.
+## The tool-call gate
 
-With `gates_enabled`, the agent (or a canary, or a worker) registers
-gates via three tools:
-
-- `add_gate(name, command, watch_paths?, cwd?, scope?)` — register a check on
-  this session. Creating one is a `dangerous`-level action: a gate is shell you
-  authored that will run automatically from now on. `scope` is `session`
-  (default) or `goal`; a goal-scoped gate additionally blocks `goal_complete`.
-- `list_gates` / `remove_gate` — inspect and retire them.
-
-Gates run in the post-turn hook chain, just before turn close. If any gate
-fails, the turn's post-mortem records `retry` and the turn re-runs, up to
-`reflect_max_retries` — no amount of confident prose from the agent can close
-a turn whose tests are red. Gate output reaches the retrying attempt through
-the retry directive, so the next attempt knows *which* check failed and how.
-
-Two guardrails keep this honest and cheap:
-
-- **The unchanged-workspace guard.** Gates re-run on every retry attempt —
-  unless nothing under the gate's declared `watch_paths` changed since the
-  last failure, in which case the failure is reused and the transcript says
-  so ("gate `tests` not re-run: no changes under watch_paths"). This scopes
-  by the gate's own paths, not the whole workspace, because the shared
-  workspace churns from unrelated sessions and cron jobs.
-- **The honesty rule.** A passing gate verifies only what that gate checks.
-  Green tests do not mean the feature works; they mean the tests pass.
-
-With `gates_enabled = false` there is zero behavior change.
-
-A different, always-on mechanism shares the name: the **tool-call gate**
+An always-on mechanism: the **tool-call gate**
 (`_ToolCallGate` in `core/agent.py`) type-checks every tool call's arguments
 against its JSON schema before dispatch — coercing numeric strings, `"true"`,
 and bare scalars where a string is expected (tagged
@@ -54,8 +24,7 @@ and bare scalars where a string is expected (tagged
 parameters with a note, and rejecting an uncoercible mismatch in-round with
 the expected type spelled out, enum membership included (checked *after*
 coercion, so `"5"` still matches an integer enum) and per-element array item
-types. It runs on every call regardless of `gates_enabled` — dispatch
-hygiene, not a user-authored check — and emits
+types. It runs on every call — dispatch hygiene, not a user-authored check — and emits
 `tool.call.intercepted {name, action, reason}` so the UI can show what it
 corrected.
 
@@ -69,12 +38,9 @@ and a status that survives turns, compactions, and restarts.
   — goals come from **explicit user intent only**; the agent is instructed
   never to infer one from conversation.
 - `goal_status` — live burn: tokens (worker spend included — workers spawned
-  during an active goal bill to it), wall clock, continuations used, gate
-  states.
+  during an active goal bill to it), wall clock, and continuations used.
 - `goal_update` — pause/resume, adjust budgets, reword the objective.
-- `goal_complete` — **the only path to `complete`**, and it is refused while
-  any goal-scoped gate fails. The gates are the completion criteria; the
-  agent cannot declare victory over a red check.
+- `goal_complete` — **the only path to `complete`**. It runs no checks.
 
 **Continuations** are what make a goal long-running. With
 `continuation_budget > 0`, a turn that ends because it ran out of room — the
@@ -153,7 +119,7 @@ whether the feature is earning its keep with one query.
 
 ### Retry discipline for unattended runs
 
-Retries come only from a failing gate or worker check, capped per turn by
+Retries come only from a failing worker check, capped per turn by
 `reflect_max_retries`. On top of the cap, a **cross-retry circuit breaker**
 in the post-turn hook ([turn close](reflect-and-snooze.md)) compares the last
 two attempts of this turn: both `retry`, same `failure_cause`, and reasoning
@@ -243,7 +209,7 @@ Jobs are wall-clock capped via coreutils `timeout`
 `jobs_max_timeout_s`), capped at `jobs_max_concurrent` (3) running jobs per
 session, and run under the same rlimits as `bash`. The pattern composes with
 everything above: start the solver as a job, keep working the goal, read the
-log when the gate is ready to check it.
+log when you are ready to check it.
 
 Running detached-job records reconcile in pages of 100 on each maintenance tick
 (about 60 seconds), including the first tick after startup. Reconciliation reads
@@ -327,12 +293,10 @@ inventory, so "where do I look" costs a read instead of a guess.
 
 A long-running autonomous task is not one feature — it is:
 
-> **a goal with `continuation_budget > 0` + goal-scoped gates.**
+> **a goal with `continuation_budget > 0`.**
 
 The goal carries intent and budgets across turns; continuations drive
-re-entry when a turn runs out of rounds or clock; gates are the deterministic
-finish line that decides retries and `goal_complete` cannot bypass; and the
-kernel carries working state across every compaction and restart in between.
+re-entry when a turn runs out of rounds or clock; and the kernel carries working state across every compaction and restart in between.
 
 `AWAITING_USER` blocks continuations *by design* — a question to the human is
 a legitimate block. The push-notification path alerts you, the goal stays
@@ -346,4 +310,4 @@ autonomous goal and a post-deploy sweep can share the box.
 
 ## Settings
 
-See [configuration.md](../configuration.md#autonomy-gates-goals-session-kernel).
+See [configuration.md](../configuration.md#autonomy-goals-session-kernel).

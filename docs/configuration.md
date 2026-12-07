@@ -141,7 +141,7 @@ The scout is a fast sub-agent that plans the approach: it reads the preloaded me
 
 ## Retries
 
-Every finished turn writes one post-mortem with no model call: its verdict comes from deterministic gates, worker checks and how the agent loop ended (see [internals/reflect-and-snooze.md](internals/reflect-and-snooze.md)). The only automatic retry is a failing gate or worker check. In Settings this card is **Retries**.
+Every finished turn writes one post-mortem with no model call: its verdict comes from worker checks and how the agent loop ended (see [internals/reflect-and-snooze.md](internals/reflect-and-snooze.md)). The only automatic retry is a failing worker check. In Settings this card is **Retries**.
 
 | Setting | Default | Description |
 |---|---|---|
@@ -211,13 +211,12 @@ Idle-time filing: during Snooze, Pernix reads the last few weeks of ordinary cha
 
 ---
 
-## Autonomy (Gates, Goals, Session Kernel)
+## Autonomy (Goals, Session Kernel)
 
-The long-running-autonomy substrate: deterministic gates that decide retries, persistent cross-turn goals with budgets, and a persistent per-session Python REPL. All off by default; a goal + gates compose into an autonomous task. Toggles live in Settings → Autonomy & idle work → Autonomy. How it works: [internals/autonomy.md](internals/autonomy.md).
+The long-running-autonomy substrate: persistent cross-turn goals with budgets and a persistent per-session Python REPL. Both off by default; a goal with continuations is an autonomous task. Toggles live in Settings → Autonomy & idle work → Autonomy. How it works: [internals/autonomy.md](internals/autonomy.md).
 
 | Setting | Default | Description |
 |---|---|---|
-| `gates_enabled` | `false` | Deterministic gates: user-authored shell checks that run at turn end; a failing gate makes the turn's verdict `retry` and re-runs it, up to `reflect_max_retries`. Registers the `add_gate` / `list_gates` / `remove_gate` tools (restart). |
 | `goals_enabled` | `false` | Persistent cross-turn goals with token/time/continuation budgets; only `goal_complete` finishes one. Registers the `goal_create` / `goal_status` / `goal_update` / `goal_complete` tools (restart). |
 | `session_kernel_enabled` | `false` | Persistent per-session Python REPL (the `repl` tool, registered at startup): variables survive tool rounds, turns, compaction, and — via snapshots — restarts. |
 | `kernel_idle_seconds` | `1500` | Idle seconds before a kernel is snapshotted and reaped. Deliberately below the 1800 s session reap so a kernel never outlives its session as an orphan process. |
@@ -230,7 +229,7 @@ The long-running-autonomy substrate: deterministic gates that decide retries, pe
 
 ## Canary Suite
 
-Golden-task canaries: canned tasks with deterministic gates, run headlessly through the full pipeline (scout → agent → gates → turn close) in isolated, tool-allowlisted temp workspaces. **Change-driven**: the whole suite runs after a deploy or a model swap, and any canary runs when you press Run — never on a schedule. Zero rows, zero behavior change while off. Toggles live in Settings → Autonomy & idle work → Canary Suite; runs and full CRUD (create, edit, retire) surface in the Explorer's Self-tuning → Self-checks tab. How it works: [internals/canary.md](internals/canary.md).
+Golden-task canaries: canned tasks with deterministic gates, run headlessly through the full pipeline (scout → agent → canary checks → turn close) in isolated, tool-allowlisted temp workspaces. **Change-driven**: the whole suite runs after a deploy or a model swap, and any canary runs when you press Run — never on a schedule. Zero rows, zero behavior change while off. Toggles live in Settings → Autonomy & idle work → Canary Suite; runs and full CRUD (create, edit, retire) surface in the Explorer's Self-tuning → Self-checks tab. How it works: [internals/canary.md](internals/canary.md).
 
 | Setting | Default | Description |
 |---|---|---|

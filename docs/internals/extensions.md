@@ -91,19 +91,9 @@ Always enabled.
 
 The server's own project venv (`.venv/` at the repo root) is never touched.
 
-### `evaluation`
+### `evaluation` (removed)
 
-`core/extensions/evaluation/__init__.py`
-
-The agent surface of [deterministic gates](autonomy.md).
-
-| Tool | Safety | Gated on |
-|---|---|---|
-| `add_gate` | dangerous | `gates_enabled` |
-| `list_gates` | safe | `gates_enabled` |
-| `remove_gate` | safe | `gates_enabled` |
-
-The `evaluate` tool and the `eval_auto` post-task hook were removed in 3.2 together with the planning extension (`add_feature` / `mark_feature_passed` / `list_features`): they only ever graded features recorded in `data/registry.json`. Deterministic gates and worker checks cover verification.
+The `evaluation` extension (`add_gate` / `list_gates` / `remove_gate`, gated on `gates_enabled`) was removed with per-session gates. The `evaluate` tool and the `eval_auto` post-task hook went earlier, in 3.2, with the planning extension. Worker checks and canary checks (`core/checks.py`) are what remain of deterministic verification.
 
 ### `model_mgmt`
 
@@ -147,7 +137,6 @@ Native MCP (Model Context Protocol) client (on by default, inert with zero serve
 | scheduling | on | none |
 | session_tools | on | none |
 | packages | on | none |
-| evaluation | gate tools off | `gates_enabled` |
 | model_mgmt | on | none |
 | rlm — `rlm_process` | off | `rlm_enabled` (tool registration restart-gated) |
 | mcp — `mcp_list_servers`, `mcp_add_server`, `mcp_remove_server`, `mcp_reload_server` | on (inert with no servers configured) | `mcp_enabled` (hot both ways; management-tool registration restart-gated) |

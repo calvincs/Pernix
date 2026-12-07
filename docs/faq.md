@@ -30,7 +30,7 @@ There used to be a DuckDuckGo fallback; it was removed because it produced unrel
 
 ### Why does the agent ask me to confirm things like web searches?
 
-That's the **dangerous-tool gate**. A handful of tools (`search_web`, `browse_web`, `browser`, `terminal`, `add_gate`, and any MCP tool whose server marks it destructive) need explicit per-call confirmation. The agent first calls `ask_user` describing exactly what it intends to do; you confirm; it then calls `approve_dangerous_tool(tool_name, scope)` and proceeds.
+That's the **dangerous-tool gate**. A handful of tools (`search_web`, `browse_web`, `browser`, `terminal`, and any MCP tool whose server marks it destructive) need explicit per-call confirmation. The agent first calls `ask_user` describing exactly what it intends to do; you confirm; it then calls `approve_dangerous_tool(tool_name, scope)` and proceeds.
 
 Approvals are remembered in `data/tool_approvals.json` keyed on the scope description, so identical actions in future sessions don't re-prompt. View and clear remembered approvals in **Settings → Tools & safety → Remembered Approvals**.
 
@@ -68,7 +68,7 @@ For the full reaper rules and timeouts, see [internals/state-machine.md §0.7](i
 Two safety nets:
 
 - **`max_tool_rounds`** (default 50) caps the number of tool-call cycles per turn. The loop ends with a `round_ceiling` outcome instead of looping forever. It is a backstop against a runaway loop, not a spending limit — goal token/time budgets and the stuck detector are what actually bound cost. (It defaulted to 10 before the 2026-08 refactor, which was low enough that ordinary long tasks tripped it and had to be papered over by goal continuations.)
-- **Turn close** runs after every turn with no model call. It records an outcome from deterministic gates, worker checks and how the agent loop ended. No model grades the answer. Gates you add with `add_gate` are what force a retry. Lessons come from memory distillation, one per tool failure the transcript shows.
+- **Turn close** runs after every turn with no model call. It records an outcome from worker checks and how the agent loop ended. No model grades the answer; a turn with nothing checked is recorded as `unchecked`. Only a failing worker check forces a retry. Lessons come from memory distillation, one per tool failure the transcript shows.
 
 If the agent is doing something destructive, press **Stop** — the send button becomes it while a turn is running — which triggers a `CANCELLING → IDLE_READY` transition and tears down the loop within ~30 seconds.
 

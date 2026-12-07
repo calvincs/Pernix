@@ -4,7 +4,7 @@
 
 Two non-obvious subsystems that run alongside the agent loop:
 
-- **Turn close** — after every finished turn, a deterministic step records the turn's outcome as a post-mortem. No model call. A failing gate or worker check can request a bounded retry.
+- **Turn close** — after every finished turn, a deterministic step records the turn's outcome as a post-mortem. No model call. A failing worker check can request a bounded retry.
 - **Snooze** — idle-time housekeeping that runs in the background when no sessions are active, deduplicating memory, consolidating clusters, extracting user-profile facts, archiving old post-mortems — and, when enabled, running the [Dream](dream.md) introspection step.
 
 This page explains what each does and where to tune it. The page keeps its old name: until 2026-12 an LLM "reflect" pass graded every turn. That grade was removed; the replay that informed the decision is in [dev/reflect-replay-2026-12.md](../dev/reflect-replay-2026-12.md).
@@ -17,27 +17,27 @@ Defined in `core/turn_close.py`, called from the post-task hooks (`sessions/hook
 
 ### What runs, in order
 
-1. **Deterministic gates** (`gates_enabled`) run against the turn.
-2. **Worker checks** (`worker_checks_enabled`, worker sessions only, `core/worker_checks.py`): named deliverable files exist, a deliverable stays within a size budget the task states, gate results. They fill the worker result header the parent reads. A missing named deliverable or one over its stated budget joins the gates as a failure (`worker_deliverable_retry`).
-3. **Turn close** writes one post-mortem row.
-4. **Gate retry** — if a gate or worker check failed, a retry is requested (see below).
+1. **Worker checks** (`worker_checks_enabled`, worker sessions only, `core/worker_checks.py`): named deliverable files exist and a deliverable stays within a size budget the task states. They fill the worker result header the parent reads. A missing named deliverable or one over its stated budget is a failure (`worker_deliverable_retry`).
+2. **Turn close** writes one post-mortem row.
+3. **Check retry** — if a worker check failed, a retry is requested (see below).
 
 Memory distillation is scheduled separately and never awaited by the turn.
 
 ### The verdict
 
-`derive_outcome` reads only code-checkable evidence: the gate results, the worker checks and the agent loop's `termination_reason`.
+`derive_outcome` reads only code-checkable evidence: the worker checks and the agent loop's `termination_reason`.
 
 | Evidence | Verdict | Cause | Confidence |
 |---|---|---|---|
-| A gate or worker check failed | `retry` | `agent` | 1.0 |
+| A worker check failed | `retry` | `agent` | 1.0 |
 | The turn errored, or ended on `error`, `compaction_failed` or `budget_exhausted` | `escalate` | `env` | 1.0 |
 | The turn ended on a hard wall (`stuck_loop`, `round_ceiling`, `reasoning_cap`) | `retry` | `agent` | 0.8 |
-| Otherwise | `pass` | `none` | 1.0 if a gate or check passed, else 0.5 |
+| A worker check passed | `pass` | `none` | 1.0 |
+| Otherwise | `unchecked` | `none` | 0 |
 
-`verification` is `verified` when deterministic checks failed or passed, and `unknown` when there was nothing deterministic to check or the turn did not finish. A plain chat turn with no gates is therefore a `pass` with `verification=unknown`: nothing claims the answer was right.
+`unchecked` claims no outcome and counts as neither a win nor a loss. A plain chat turn is therefore `unchecked`: nothing claims the answer was right.
 
-The row is stamped `reflect_mode='turn_close'` and `outcome_source='gate'`. A thumb on the turn later re-stamps it `outcome_source='user'` (`core/feedback.py`); a thumb that landed first is carried onto the row when it is written. Older rows keep their `sync`, `deferred` or `debrief` mode and `llm` or `next_turn` source.
+The row is stamped `reflect_mode='turn_close'` and `outcome_source='gate'`. Thumbs are recorded as message feedback and are not stamped onto the post-mortem. Older rows keep their `sync`, `deferred` or `debrief` mode and `llm`, `next_turn` or `user` source.
 
 No row is written when:
 
@@ -47,7 +47,7 @@ No row is written when:
 
 ### Retries
 
-The only automatic retry is a failing gate or worker check (`_apply_gate_retry`). The failure text is appended to the turn's retry directive and the turn re-runs. A queued user message takes priority: the retry is dropped and a notice says so. `AWAITING_USER` and errored turns get no retry.
+The only automatic retry is a failing worker check (`_apply_check_retry`). The failure text is appended to the turn's retry directive and the turn re-runs. A queued user message takes priority: the retry is dropped and a notice says so. `AWAITING_USER` and errored turns get no retry.
 
 Retries are capped per turn by `reflect_max_retries` (default 2) and, for worker sessions, `reflect_max_retries_worker` (default 2). The names keep their old prefix so saved settings carry over. At the cap Pernix emits `reflect.exhausted`.
 
@@ -59,16 +59,15 @@ Lessons no longer come from a grader. Memory distillation (`core/memory/distill.
 
 ### Source stamps
 
-Old documents and memories read as current. `core/source_stamp.py` appends one line to a `file_read` of a `docs/*.md` file or of a file with a dated status header, and to `recall` and `deep_recall` results: the source was written on a given date, describes the past, and live state should be probed before it is stated as current. No model call; the prompt prefix and tool list are untouched.
+Old documents and memories read as current. `core/source_stamp.py` appends one line to a `file_read` of a `docs/*.md` file or of a file with a dated status header (and to shell reads of documents: `cat`/`head`/`tail`/`sed -n`/`less`/`bat` of a `*.md` file, or output with a dated status header), and to `recall` and `deep_recall` results: the source was written on a given date, describes the past, and live state should be probed before it is stated as current. No model call; the prompt prefix and tool list are untouched.
 
 ### Tuning
 
 | Setting | Default | What |
 |---|---|---|
-| `gates_enabled` | `false` | Deterministic gates at turn end. |
 | `worker_checks_enabled` | `true` | Deterministic worker checks fill the worker result header. |
 | `worker_deliverable_retry` | `true` | A worker that never wrote a named output file, or wrote one over a stated size budget, gets an automatic retry. |
-| `reflect_max_retries` | `2` | Retries per turn on a failing gate. |
+| `reflect_max_retries` | `2` | Retries per turn on a failing worker check. |
 | `reflect_max_retries_worker` | `2` | The same cap for worker sessions. |
 | `post_mortem_retention_days` | `90` | Snooze archives post-mortems older than this. |
 
@@ -101,7 +100,7 @@ Each cycle walks an ordered ladder of activities. `core/snooze.py` owns the life
 | 7 | Cron cleanup | Prune old cron runs and their sessions. |
 | 8 | Staleness pruning | Age out stale lessons and superseded facts. |
 | 9 | Skill co-occurrence | Update which skills tend to load together. |
-| 10 | Signal synthesis | Fold post-mortems into tool/skill performance counters (and, per model, into the routing counters behind scout's `[MODEL ROUTING INTEL]` brief). |
+| 10 | Signal synthesis | Fold each post-mortem's `tool_summary` into the tool reliability counters. Skill and per-model win/loss counting from post-mortems is removed. |
 | 11 | Post-mortem TTL | Archive post-mortems past `post_mortem_retention_days` (default 90). |
 | 12a | RLM run cleanup | Delete `data/workspace/rlm/<run_id>/` dirs + `rlm_runs` rows older than `rlm_run_retention_days` (default 30). Running runs are never touched. |
 | 12b | Workspace scratch sweep | At most every 6 h, no LLM, on the background pool: when `workspace_tmp_retention_days` > 0 (default 3), delete each top-level entry of `data/workspace/tmp/` (the agent's `TMPDIR`) whose newest mtime, the entry and everything inside it, is older than that. The folder itself is kept; symlinks are unlinked, never followed; nothing outside the folder is touched (`core/retention.py:prune_workspace_tmp`). |

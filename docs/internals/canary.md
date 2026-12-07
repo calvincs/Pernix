@@ -101,7 +101,7 @@ to guard. The isolation is an enumerated predicate list, not a vibe:
 - **Invisible to search** — canary messages are excluded from session FTS.
 - **Excluded from distill/refine sweeps**.
 - **Post-mortems are written but stamped** `session_type='canary'` and
-  excluded from synthesis and model-routing aggregation.
+  excluded from signal synthesis.
 - **Snooze-transparent** — canary sessions neither cancel a snooze cycle nor
   block its idle gate, so a sweep and idle housekeeping coexist.
 - **Hidden from the session sidebar** like Dream journals.
@@ -132,7 +132,7 @@ audited every path in both directions and turned the list into assertions
 | Refine | `run_for_session` skips with `skipped_reason="canary_session"`, so no lesson and no SKILL.md proposal is ever derived from a scored run. `db.get_unrefined_sessions` excludes the type as well. |
 | User-profile sweep | Snooze's insight extraction excludes canary sessions (it excluded workers only until W5). |
 | Distill-coverage audit | Excludes the type in SQL. |
-| Dream observation, model-routing aggregation | Early-return on the type; post-mortems are written but stamped `session_type='canary'` and skipped by synthesis. |
+| Dream observation, signal synthesis | Early-return on the type; post-mortems are written but stamped `session_type='canary'` and skipped by synthesis. |
 | Space suggestions | The candidate query is `session_type = 'normal'`. |
 | Auto-title | The runner names every session `Canary: <name>` at creation, and the titler only fires on sessions still called `New session`. |
 | Cross-session search | `search_messages_fts` excludes canary rows, so a canary transcript cannot surface in another session's scout. |
@@ -146,7 +146,7 @@ audited every path in both directions and turned the list into assertions
 | Scout tools | `search_memory` is removed from the scout's tool schema, and `_exec_scout_tool` refuses it as a backstop. |
 | Scout fallback | The deterministic fallback report skips its `store.recall` too. |
 | Agent tools | `recall` and `deep_recall` are off `CANARY_TOOL_ALLOWLIST`; the memory-write tools were already denied by `denied_session_types`. |
-| The answer key | `list_gates` is off the allowlist. It prints each gate's command verbatim, and a canary gate command *is* the expected answer (`grep -qx '13' answer.txt`) — one tool call used to turn every scored task into an open-book exam. |
+| The answer key | No tool prints a canary gate command (the old `list_gates` tool did, and is removed). A canary gate command *is* the expected answer (`grep -qx '13' answer.txt`). |
 
 What a canary deliberately *keeps*: bash, the file/search/repl tools, skill
 discovery and loading. Those are the treatment under measurement, not
@@ -191,8 +191,8 @@ files and the gates from that one call.
 
 **Where the expected value lives:** only inside the gate command, built at run
 time. Not in the workspace (input files only), not in the prompt, not in a
-tool result — `list_gates` is off the canary allowlist precisely because it
-printed gate commands verbatim. What *is* persisted is the seed, appended to
+tool result — the removed `list_gates` tool once printed gate commands
+verbatim, which is why none may. What *is* persisted is the seed, appended to
 `gate_results_json` as `{"seed": n, "generated": true}`: enough to reproduce a
 failed run by hand (`generate(seed)`), useless to a model that memorised last
 week's answer. A rerun therefore runs on a *different* fixture, which makes
@@ -335,16 +335,10 @@ block is ignored. Manual skill rollback (`POST
 
 The Explorer's **Self-tuning** group carries a second tab, **Trust**, beside
 Self-checks. Self-checks shows the suite doing its job; Trust answers the
-question underneath it — how much of the grading is grounded in something
-that happened, and how much is the model agreeing with itself. It reads
-`GET /api/trust` and renders counts only, no charts:
+question underneath it with canary stats. It reads `GET /api/trust` and
+renders counts only, no charts (the grader-agreement figure and the
+outcome-source mix were removed):
 
-- **Grader agreement** — how often the turn's recorded verdict matches the
-  user's thumbs on the same turn, over the number of turns that carry both.
-- **Where outcomes come from** — turns whose outcome came from a thumbs
-  (`user`) and from deterministic turn close (`gate`); `llm` and `next_turn`
-  appear only on rows written before the 2026-12 reflect removal. Plus turns
-  graded against turns sent in the last 7 days.
 - **Self-checks (14 days)** — runs, failures, and runs marked contaminated
   (one that reached memory or a file outside its own workspace, and is
   therefore excluded from every measurement).

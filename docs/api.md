@@ -517,13 +517,12 @@ Every event includes `seq` (sequence number), `session_id`, and `timestamp`. The
 #### Retries, Eval, and Gates
 | Event | Description |
 |---|---|
-| `reflect.retry` | A failing gate or worker check started a retry. Fields: `attempt`, `max`, `reasoning`. |
+| `reflect.retry` | A failing worker check started a retry. Fields: `attempt`, `max`, `reasoning`. |
 | `reflect.exhausted` | The retry cap (`reflect_max_retries`, or `reflect_max_retries_worker`) was reached. Fields: `attempts`, `max`. |
 | `reflect.circuit_breaker` | A further retry was refused because the last two attempts failed identically. Fields: `attempts`, `signature`. |
 
 The event names keep their `reflect.` prefix; no model grades the turn. `reflect.start`, `reflect.done`, `reflect.skipped`, `reflect.escalate`, `reflect.budget_exhausted` and the deferred-grade events are no longer emitted.
 | `eval.start` / `eval.pass` / `eval.done` / `eval.retry` / `eval.exhausted` | The optional autonomous evaluation pass. |
-| `gates.done` | Deterministic goal gates finished. Fields: `attempt`, `total`, `failed`, `names_failed`. |
 
 #### Goals
 | Event | Description |
@@ -1039,7 +1038,7 @@ GET    /api/jobs/events       SSE stream of job events
 
 ## Goals & Gates
 
-Read-side surfaces for the [autonomy substrate](internals/autonomy.md). Goals and gates are created by the agent's tools (`goal_create`, `add_gate`, …) when `goals_enabled` / `gates_enabled` are on; these endpoints let clients inspect them.
+Read-side surfaces for the [autonomy substrate](internals/autonomy.md). Goals are created by the agent's `goal_create` tool when `goals_enabled` is on; these endpoints let clients inspect them. Per-session gates and their tools were removed.
 
 ### Get the Session's Active Goal
 ```
@@ -1051,7 +1050,7 @@ Returns `{"goal": null}` when the session has no active goal, otherwise the goal
 ```
 GET /api/sessions/{session_id}/gates
 ```
-Returns the deterministic gates registered on the session: name, command, watch paths, scope, enabled state.
+Returns the check rows stored on the session (canary checks, `scope='canary'`): name, command, watch paths, scope, enabled state.
 
 ---
 
@@ -1105,12 +1104,8 @@ The adaptive layer's `/api/adaptive/*` endpoints were removed in 3.2 with the la
 
 ## Trust
 
-`GET /api/trust` returns `grader`, `outcomes` and `canaries` diagnostic sections.
-`grader` holds `agreement` and `n`: how often a turn's recorded verdict matches
-the user's thumb, over turns that carry both. `outcomes.by_source` counts
-post-mortems by `outcome_source` (`gate`, `user`; `llm` and `next_turn` only on
-rows from before the 2026-12 reflect removal). The nightly grader hold-out and
-its `grader.holdout` field were removed.
+`GET /api/trust` returns canary diagnostics only. The grader-agreement figure,
+the outcome-source mix and the nightly grader hold-out were removed.
 
 ## MCP Servers
 

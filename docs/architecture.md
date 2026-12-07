@@ -21,7 +21,7 @@ When you send a message to Pernix, it goes through five distinct phases:
 1. **Session** — your message is queued onto a session (a persistent conversation thread)
 2. **Scout** — a fast planning agent reads the first request, finds memory and the right skill, drafts an approach (once per session by default)
 3. **Agent Loop** — the main model executes the plan, calling tools and streaming responses
-4. **Turn close** — deterministic gates and checks record the turn's outcome; a failing gate can retry the turn
+4. **Turn close** — worker checks and how the loop ended record the turn's outcome; a failing worker check can retry the turn
 5. **Post-hooks** — auto-titling, memory distillation, worker cleanup happen in the background
 
 The agent is also doing things you don't see: **compaction** trims old messages when context fills up, **workers** can run sub-agents in parallel on different models, and **Snooze** runs maintenance during idle time.
@@ -90,17 +90,18 @@ The main agent is defined in `core/agent.py`.
 
 ### 4. Turn close — the outcome record
 
-After the main agent loop ends, **turn close** writes one post-mortem for the turn. It makes no model call. The verdict comes from what a program can check: the deterministic gates, the worker checks (a named deliverable is missing, or exceeds a size budget the task states) and the agent loop's `termination_reason`.
+After the main agent loop ends, **turn close** writes one post-mortem for the turn. It makes no model call. The verdict comes from what a program can check: the worker checks (a named deliverable is missing, or exceeds a size budget the task states) and the agent loop's `termination_reason`.
 
 | Verdict | When |
 |---|---|
-| `pass` | Nothing failed. `verification` is `verified` if a gate or check passed, `unknown` if there was nothing to check. |
-| `retry` | A gate or worker check failed, or the turn hit a hard wall (stuck loop, round ceiling, reasoning cap). |
+| `pass` | A worker check passed and nothing failed. |
+| `retry` | A worker check failed, or the turn hit a hard wall (stuck loop, round ceiling, reasoning cap). |
 | `escalate` | The turn errored, ran out of budget, or compaction failed. |
+| `unchecked` | Nothing was checked. Confidence 0; counted as neither a win nor a loss. |
 
-The row is stamped `outcome_source='gate'`; a thumb on the turn re-stamps it `user`. A turn suspended on `ask_user` or cancelled writes no row.
+The row is stamped `outcome_source='gate'`. Thumbs are kept as message feedback and do not change the row. A turn suspended on `ask_user` or cancelled writes no row.
 
-The only automatic retry is a failing gate or worker check. It re-runs scout and the agent with the failure text, capped by `reflect_max_retries` (default 2; `reflect_max_retries_worker` for workers), and a circuit breaker stops when the last two attempts failed the same way.
+The only automatic retry is a failing worker check. It re-runs scout and the agent with the failure text, capped by `reflect_max_retries` (default 2; `reflect_max_retries_worker` for workers), and a circuit breaker stops when the last two attempts failed the same way.
 
 No model grades whether the reply was right. Lessons come from memory distillation instead: one `lesson` entry per tool failure whose evidence is verbatim in the transcript.
 

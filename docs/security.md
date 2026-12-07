@@ -192,7 +192,6 @@ Tools classified as `dangerous` require explicit per-invocation user confirmatio
 | Tool | Why |
 |---|---|
 | `search_web`, `browse_web` | Outbound traffic and untrusted page content entering the context |
-| `add_gate` | Registers shell that re-runs unattended at every turn end for the life of the session |
 | `terminal`, `browser` | A program or page held open across calls. Lines typed into `terminal` pass the bash denylist, but the approval is the real boundary |
 
 You can promote or demote any tool via `POST /api/tools/set-safety` or the Explorer → Capabilities → Tools panel.
@@ -278,18 +277,9 @@ MCP servers are third-party software the agent calls as tools ([mcp.md](mcp.md))
 
 ---
 
-## Deterministic Gates
+## Canary and Worker Checks
 
-`add_gate` registers a shell command that runs automatically at **every turn end**, for the life of the session. That persistence — one approval buying repeated unattended execution the user never sees again — is what separates it from a one-shot `bash` call, and it is why `add_gate` is `dangerous`.
-
-Gate commands are held to the same policy as `bash`:
-
-- The command is checked against the shell denylist at **registration** time (so the agent gets the rejection while it can still fix the command) and again at **execution** time (so rows that predate the check, or that reached the table by another route, are still checked).
-- The denylist scan applies in every `shell_security_mode`, including `strict` — `strict`'s first-word allowlist is tuned for interactive commands and would reject ordinary gates like `pytest -q`.
-- `cwd` must resolve inside the workspace. It previously did not, so `add_gate(cwd="/")` relocated the entire policy surface.
-- Gate children get `setsid` and the same `RLIMIT_AS` / `RLIMIT_FSIZE` limits as `bash`, and a timeout kills the whole process group rather than leaving orphans behind every turn.
-
-A gate that policy refuses to run is recorded as a **failure**, not skipped — an unrunnable gate has verified nothing. It is logged and refused individually, so one bad legacy row does not break the turn-end sweep for the session's other gates.
+Per-session gates (`add_gate`) were removed. The shell check runner (`core/checks.py`) now runs only canary checks, declared in canary definitions, and worker checks. Check commands are held to the same policy as `bash`: the shell denylist in every `shell_security_mode`, `cwd` inside the workspace, `setsid` with the same rlimits, and a timeout that kills the whole process group. A check that policy refuses to run is recorded as a failure, not skipped.
 
 ---
 
