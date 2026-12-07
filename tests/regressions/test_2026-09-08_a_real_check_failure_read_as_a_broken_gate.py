@@ -168,5 +168,3 @@ def test_the_three_states_stay_apart():
     assert gates.failing([passed, failed, unavailable]) == [failed]
     assert gates.broken([passed, failed, unavailable]) == [unavailable]
     assert unavailable.to_payload()["state"] == "unavailable"
-
-

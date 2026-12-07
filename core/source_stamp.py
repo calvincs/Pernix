@@ -30,9 +30,7 @@ _HEADER_LINES = 30
 # A shell read of one document: cat/head/tail/less/bat/sed -n with a file
 # operand. Only a simple command qualifies (no pipes, chains or
 # substitutions), so a test run or a build never gets the note.
-_SHELL_READ_RE = re.compile(
-    r"^\s*(?:cat|head|tail|less|bat|sed\s+-n)\b(?P<rest>[^|;&<>`$()]*)$"
-)
+_SHELL_READ_RE = re.compile(r"^\s*(?:cat|head|tail|less|bat|sed\s+-n)\b(?P<rest>[^|;&<>`$()]*)$")
 _MD_OPERAND_RE = re.compile(r"(?:^|\s)['\"]?([^\s'\"]+\.md)['\"]?(?=\s|$)", re.IGNORECASE)
 _DATE_RE = re.compile(r"\b(20\d{2}-\d{2}-\d{2})\b")
 _EPOCH_RE = re.compile(r"@(1\d{9})\b")

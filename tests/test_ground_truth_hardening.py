@@ -254,5 +254,3 @@ async def test_trust_answers_with_zeros_over_empty_tables():
 # thumb on turn 2's answer landed on turn 1's grade, because turn 1's
 # next-turn grade was written inside turn 2's time window)
 # ---------------------------------------------------------------------------
-
-

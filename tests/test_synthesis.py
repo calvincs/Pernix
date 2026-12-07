@@ -200,12 +200,8 @@ def test_run_processes_pending_post_mortems_and_marks_synthesized():
     sid_b = db.create_session(title="run-process-b")
     db.delete_signal("tool", "run-proc-skill-a")
     db.delete_signal("tool", "run-proc-skill-b")
-    pm1 = _seed_post_mortem(
-        sid_a, verdict="pass", tool_summary={"run-proc-skill-a": {"calls": 1, "failures": 0}}
-    )
-    pm2 = _seed_post_mortem(
-        sid_b, verdict="pass", tool_summary={"run-proc-skill-b": {"calls": 1, "failures": 0}}
-    )
+    pm1 = _seed_post_mortem(sid_a, verdict="pass", tool_summary={"run-proc-skill-a": {"calls": 1, "failures": 0}})
+    pm2 = _seed_post_mortem(sid_b, verdict="pass", tool_summary={"run-proc-skill-b": {"calls": 1, "failures": 0}})
 
     stats = synthesis.run()
     assert stats.processed >= 2
@@ -251,12 +247,8 @@ def test_run_continues_after_single_row_failure(monkeypatch):
     sid_good = db.create_session(title="resilient-good")
     sid_bad = db.create_session(title="resilient-bad")
     db.delete_signal("tool", "good-skill")
-    good_pm = _seed_post_mortem(
-        sid_good, verdict="pass", tool_summary={"good-skill": {"calls": 1, "failures": 0}}
-    )
-    bad_pm = _seed_post_mortem(
-        sid_bad, verdict="pass", tool_summary={"bad-skill": {"calls": 1, "failures": 0}}
-    )
+    good_pm = _seed_post_mortem(sid_good, verdict="pass", tool_summary={"good-skill": {"calls": 1, "failures": 0}})
+    bad_pm = _seed_post_mortem(sid_bad, verdict="pass", tool_summary={"bad-skill": {"calls": 1, "failures": 0}})
 
     original_attribute = synthesis.attribute
 
@@ -280,9 +272,7 @@ def test_run_continues_after_single_row_failure(monkeypatch):
 def test_attributions_payload_json_is_parseable_via_from_row():
     sid = db.create_session(title="payload-parse")
     db.delete_signal("tool", "payload-check")
-    _seed_post_mortem(
-        sid, verdict="pass", tool_summary={"payload-check": {"calls": 1, "failures": 0}}
-    )
+    _seed_post_mortem(sid, verdict="pass", tool_summary={"payload-check": {"calls": 1, "failures": 0}})
     synthesis.run()
     row = db.get_signal("tool", "payload-check")
     sig = from_row(row)

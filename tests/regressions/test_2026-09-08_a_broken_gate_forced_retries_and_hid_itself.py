@@ -74,5 +74,3 @@ def test_a_refused_gate_is_broken_not_failing():
 
 
 # ── the agent still has to hear about it ─────────────────────────────────────
-
-

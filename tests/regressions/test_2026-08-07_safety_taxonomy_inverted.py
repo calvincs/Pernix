@@ -139,10 +139,7 @@ def test_legacy_gate_rows_are_refused_at_run_time_not_crashed(monkeypatch):
 
     from types import SimpleNamespace
 
-    results = {
-        r.name: r
-        for r in run_checks(sid, SimpleNamespace(workspace_override=None, workspace_home=None))
-    }
+    results = {r.name: r for r in run_checks(sid, SimpleNamespace(workspace_override=None, workspace_home=None))}
     assert not results["legacy"].passed and "security policy" in results["legacy"].error
     assert not results["escapee"].passed and "workspace" in results["escapee"].error
     assert results["fine"].passed  # unaffected by its neighbours
