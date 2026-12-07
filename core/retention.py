@@ -159,49 +159,6 @@ def prune_notifications(retention_days: int | None = None) -> int:
     return deleted
 
 
-async def prune_sessions_of_type(
-    session_type: str,
-    retention_days: int,
-    *,
-    keep: set[str] | None = None,
-    digest_label: str | None = None,
-) -> int:
-    """Delete sessions of one type not updated within the retention window.
-
-    A direct query by type and age — never a window over the newest rows.
-    The old loop over list_sessions(500) could not see the oldest sessions
-    once the table passed 500 rows (161 outside the window on the live box,
-    one journal already past its retention with no way to be pruned).
-
-    With digest_label set, a one-line-per-session summary lands in memory
-    before deletion (distill-before-delete). Journal callers pass
-    none — synthetic residue earns no memory entry.
-    """
-    days = max(int(retention_days or 0), 1)
-    cutoff = (datetime.now(timezone.utc) - timedelta(days=days)).isoformat()
-    ids = await asyncio.to_thread(db.list_session_ids_by_type_before, session_type, cutoff)
-    pruned = 0
-    digest_lines: list[str] = []
-    for sid in ids:
-        if keep and sid in keep:
-            continue
-        if digest_label:
-            try:
-                row = await asyncio.to_thread(db.get_session, sid)
-                if row:
-                    digest_lines.append(_session_digest_line(row))
-            except Exception:
-                pass
-        try:
-            await asyncio.to_thread(db.delete_session, sid)
-            pruned += 1
-        except Exception as e:
-            logger.warning("Retention: could not delete %s session %s: %s", session_type, sid, e)
-    if digest_label and pruned:
-        await asyncio.to_thread(_digest_pruned, digest_label, digest_lines)
-    return pruned
-
-
 _MANIFEST_RESULT_CHARS = 20_000
 
 

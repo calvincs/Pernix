@@ -1341,15 +1341,6 @@ def _prepend_acquisition_notes(output: str, metas: list[dict]) -> str:
     return f"{notes}\n{output}" if output else notes
 
 
-def _read_capture(f) -> str:
-    """Preview text for one capture, with no artifact written.
-
-    core/checks.py runs its own capture pairs through this and reports a short
-    excerpt; a check does not need a durable evidence copy of its output.
-    """
-    return _capture_evidence(f, "output", persist=False)[0]
-
-
 def bash(command: str, timeout: int | None = None, _context: dict | None = None) -> str | tuple[str, dict]:
     """Execute a shell command in the workspace.
 

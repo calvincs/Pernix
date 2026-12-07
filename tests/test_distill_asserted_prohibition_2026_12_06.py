@@ -6,7 +6,7 @@ import json
 import pytest
 
 from core.llm.types import ChatResponse, TokenUsage
-from core.memory.distill import dispute_turn_entries, distill_session
+from core.memory.distill import distill_session
 
 
 @pytest.fixture
@@ -128,47 +128,6 @@ def test_cap_setting_off_keeps_weight(monkeypatch):
     assert entry["weight"] == "high" and tags == "agent-asserted"
 
 
-async def _stored(mock_llm_client, store, db):
-    sid, u, a, _ = _session(db)
-    mock_llm_client.responses = [
-        _reply(
-            [
-                {
-                    "type": "note",
-                    "content": "The staging folder cannot be written by this agent.",
-                    "file": "pernix.lessons",
-                    "weight": "high",
-                    "source_msgs": [a],
-                }
-            ]
-        )
-    ]
-    await distill_session(sid, title="t", messages=db.get_messages(sid))
-    return sid, u, a
-
-
-async def test_retry_verdict_marks_entry_disputed_and_low(mock_llm_client, store):
-    from db import models as db
-
-    sid, u, a = await _stored(mock_llm_client, store, db)
-    assert dispute_turn_entries(sid, u, a) == 1
-    e = _find(store, "staging folder cannot")
-    assert e.content.startswith('DISPUTED (the turn this came from was graded "retry"): ')
-    assert e.weight == "low" and "retry-graded" in e.tags
-    # Idempotent.
-    assert dispute_turn_entries(sid, u, a) == 0
-
-
-async def test_other_sessions_entries_are_untouched(mock_llm_client, store):
-    from db import models as db
-
-    sid, u, a = await _stored(mock_llm_client, store, db)
-    other = db.create_session(title="other")
-    assert dispute_turn_entries(other, u, a) == 0
-    e = _find(store, "staging folder cannot")
-    assert not e.content.startswith("DISPUTED")
-
-
 async def test_distill_after_a_retry_grade_stores_disputed(mock_llm_client, store):
     from db import models as db
 
@@ -219,36 +178,3 @@ def test_graded_ranges_use_the_grade_own_turn_ids():
         },
     ]
     assert _graded_ranges(msgs) == [(1, 2)]
-
-
-async def test_uncited_entry_after_the_next_user_row_is_not_disputed(mock_llm_client, store):
-    from db import models as db
-
-    sid, u, a, _ = _session(db)
-    mock_llm_client.responses = [
-        _reply([{"type": "note", "content": "A later turn learned this.", "file": "pernix.lessons"}])
-    ]
-    await distill_session(sid, title="t", messages=db.get_messages(sid))
-    e = _find(store, "later turn learned")
-    assert dispute_turn_entries(sid, u, a, after_epoch=e.epoch - 100, before_epoch=e.epoch - 10) == 0
-    assert dispute_turn_entries(sid, u, a, after_epoch=e.epoch - 100, before_epoch=e.epoch + 10) == 1
-
-
-def test_set_entry_weight_updates_markdown_and_index(store):
-    import re as _re
-
-    store.add_entry("weight probe entry about build flags", file_name="pernix.lessons", weight="high", tags="a")
-    raw = store.read_file("pernix.lessons")
-    epoch = int(_re.findall(r"@epoch: (\d+)", raw)[-1])
-    assert store.set_entry_weight("pernix.lessons", epoch, "low", add_tags=("retry-graded",))
-    e = store.get_entry("pernix.lessons", epoch)
-    assert e.weight == "low" and "retry-graded" in e.tags and "a" in e.tags
-    conn = store._connect()
-    try:
-        row = conn.execute(
-            "SELECT weight, tags FROM memory_fts WHERE file_name = ? AND epoch = ?", ("pernix.lessons", str(epoch))
-        ).fetchone()
-    finally:
-        conn.close()
-    assert row[0] == "low" and "retry-graded" in row[1]
-    assert not store.set_entry_weight("pernix.lessons", epoch, "low", add_tags=("retry-graded",))

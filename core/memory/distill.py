@@ -298,7 +298,6 @@ def _apply_prohibition_cap(content: str, tags: str, entry: dict, chunk: _Chunk) 
 
 
 _DISPUTED_PREFIX = 'DISPUTED (the turn this came from was graded "retry"): '
-_PROVENANCE_RE = re.compile(r"\[Provenance: session (\S+), msgs ([^\s—]+)")
 
 
 def _dispute(content: str, tags: str, entry: dict) -> tuple[str, str]:
@@ -343,68 +342,6 @@ def _graded_ranges(messages: list[dict]) -> list[tuple[int, int]]:
             elif row.get("reflect_mode") != "deferred" and start:
                 out.append((start, mid))
     return out
-
-
-def dispute_turn_entries(
-    session_id: str,
-    first_id: int,
-    last_id: int,
-    after_epoch: float | None = None,
-    before_epoch: float | None = None,
-) -> int:
-    """Demote what distill stored from a turn graded retry/escalate (agent fault).
-
-    Touches only entries with @source distill, tagged agent-asserted, whose
-    provenance names this session and either cites a message in
-    [first_id, last_id] or cites none and was written after `after_epoch` (the
-    turn's last message) and before `before_epoch` (the next user row, when
-    there is one). Text gets a DISPUTED prefix, weight goes to low, tag
-    retry-graded. Never deletes. Blocking: run in a thread. Returns the count.
-    """
-    from core.memory.format import parse_entries_from_markdown
-    from core.memory.store import get_memory_store
-
-    store = get_memory_store()
-    if not store:
-        return 0
-    from core import incognito
-
-    if incognito.is_incognito(session_id):
-        return 0
-    needle = f"[Provenance: session {session_id},"
-    done = 0
-    for f in store.list_files():
-        raw = store.read_file(f.name) or ""
-        if needle not in raw:
-            continue
-        for e in parse_entries_from_markdown(f.name, raw):
-            if e.source != "distill" or "agent-asserted" not in e.tags or "retry-graded" in e.tags:
-                continue
-            m = _PROVENANCE_RE.search(e.content)
-            if not m or m.group(1) != session_id:
-                continue
-            cite = m.group(2)
-            ids = {int(x) for x in cite.split(",") if x.isdigit()}
-            if ids:
-                hit = any(first_id <= i <= last_id for i in ids)
-            else:
-                hit = (
-                    after_epoch is not None
-                    and e.epoch >= after_epoch
-                    and (before_epoch is None or e.epoch < before_epoch)
-                )
-            if not hit:
-                continue
-            try:
-                if not e.content.startswith("DISPUTED"):
-                    store.update_entry(f.name, e.epoch, _DISPUTED_PREFIX + e.content)
-                store.set_entry_weight(f.name, e.epoch, "low", add_tags=("retry-graded",))
-                done += 1
-            except Exception as err:
-                logger.warning("Dispute of %s@%d failed: %s", f.name, e.epoch, err)
-    if done:
-        logger.info("Disputed %d distilled entr(y/ies) from %s msgs %d-%d", done, session_id, first_id, last_id)
-    return done
 
 
 def _apply_provenance(entry: dict, chunk: _Chunk, session_id: str) -> tuple[str, str]:

@@ -18,7 +18,6 @@ class CheckResult:
     exit_code: int | None = None
     output_tail: str = ""
     error: str = ""  # runner-level problem (timeout, spawn failure)
-    fingerprint: str = ""
     scope: str = "session"
     # The gate never actually ran: its command or working directory does not
     # resolve on this host. That is a broken gate, not failing work, and it
@@ -39,20 +38,6 @@ class CheckResult:
         if self.passed:
             return "passed"
         return "unavailable" if self.broken else "failed"
-
-    def to_payload(self) -> dict:
-        return {
-            "kind": "gate",
-            "name": self.name,
-            "command": self.command,
-            "passed": self.passed,
-            "state": self.state,
-            "exit_code": self.exit_code,
-            "output_tail": self.output_tail[-1500:],
-            "error": self.error,
-            "broken": self.broken,
-            "cwd": self.cwd,
-        }
 
 
 def failing(results: list[CheckResult]) -> list[CheckResult]:

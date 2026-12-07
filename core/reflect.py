@@ -33,27 +33,6 @@ class Deliverable:
     evidence_ref: str = ""  # path, task_id, worker_id, or free-form pointer
 
 
-# Valid values for ReflectResult.failure_cause.
-# Kept as a frozen set so callers can check membership without importing Literal.
-FAILURE_CAUSES: frozenset = frozenset(
-    {
-        "none",  # no failure — verdict was pass
-        "scout",  # scout's plan was wrong or incomplete
-        "agent",  # agent executed the plan poorly
-        "skill",  # a recommended skill was broken/outdated
-        "task",  # task was ambiguous or impossible as stated
-        "env",  # environmental issue (network, permissions, missing files, rate limit)
-    }
-)
-
-
-# Valid values for ReflectResult.verification — the channel that answers "was
-# the deliverable actually checked?", which `verdict` (a retry disposition)
-# cannot. "" means the grade never said, and every consumer treats that as the
-# pre-H11 status quo rather than inventing an answer for it.
-VERIFICATION_STATES: frozenset = frozenset({"verified", "partial", "unknown"})
-
-
 @dataclass
 class ReflectResult:
     """Result from Reflect verification.
@@ -106,13 +85,6 @@ class ReflectResult:
     # turn close). Empty dict when absent.
     # Schema documented in REFLECT_PROMPT.
     turn_digest: dict = field(default_factory=dict)
-
-    # Mechanical lesson effector (audit P1f): tools reflect wants disabled on
-    # the retry attempt. Advisory-prose lessons demonstrably don't stop the
-    # agent from repeating a tool misuse (field case 2072ab68cfd4: ten retries,
-    # each spawning workers against explicit instructions); this is enforced by
-    # the executor and the active-tool filter instead.
-    retry_without_tools: list = field(default_factory=list)
 
     # Experience read — the intangibles of the interaction (sentiment,
     # friction, per-turn user observations). Emitted on EVERY verdict: pass

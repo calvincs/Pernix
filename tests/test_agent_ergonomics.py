@@ -178,26 +178,6 @@ def test_federated_sections_skip_retired_adaptive_entries():
 # ---------------------------------------------------------------------------
 
 
-async def test_worker_prune_digests_before_delete(monkeypatch):
-    from core import retention
-
-    captured = {}
-
-    def fake_digest(label, lines):
-        captured["label"] = label
-        captured["lines"] = list(lines)
-
-    monkeypatch.setattr(retention, "_digest_pruned", fake_digest)
-    wid = db.create_session(title="Old worker", session_type="worker")
-    with db.connect_sessions() as conn:
-        conn.execute("UPDATE sessions SET updated_at = ? WHERE id = ?", (_iso(30), wid))
-    pruned = await retention.prune_sessions_of_type("worker", 7, digest_label="worker")
-    assert pruned == 1
-    assert captured["label"] == "worker"
-    assert any(wid in line and "Old worker" in line for line in captured["lines"])
-    assert db.get_session(wid) is None  # actually deleted after the digest
-
-
 def test_digest_pruned_writes_memory_entry(monkeypatch):
     from core import retention
 
