@@ -308,7 +308,7 @@ Concurrency is controlled per-provider via semaphores: `llm_max_concurrent` for 
 | Sessions, messages, tool calls | `data/sessions.db` | SQLite |
 | State machine transition log | `data/sessions.db` (`session_state_log` table) | SQLite |
 | RLM run index + residue | `data/sessions.db` (`rlm_runs` table) + `data/workspace/rlm/<run_id>/` | SQLite + filesystem |
-| Dream hypotheses + report index (when enabled) | `data/sessions.db` (`dream_hypotheses`, `dream_reports` tables) | SQLite |
+| Dream hypotheses (when enabled) | `data/sessions.db` (`dream_hypotheses` table) | SQLite |
 | Memory entries (long-term) | `data/memories/*.md` | Markdown |
 | Memory search index | `data/memories/_index.db` | SQLite FTS5 |
 | Workspace files (agent's working dir) | `data/workspace/` | Filesystem |

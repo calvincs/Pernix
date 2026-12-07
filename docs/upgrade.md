@@ -8,7 +8,10 @@ For the full list of changes by date, see [changelog.md](changelog.md). For DB s
 
 ## Upcoming: reflect grade and canaries removed (unreleased)
 
-Migrations **v50**, **v51** and **v52** run on startup. Update and restart.
+Migrations **v50** to **v53** run on startup, followed by a cleanup of
+files the removed features left behind (see
+[Leftovers removed on upgrade](#leftovers-removed-on-upgrade)). Update and
+restart.
 
 - **No model grades turns any more.** Every finished turn writes one
   post-mortem from worker checks and how the agent loop ended
@@ -88,6 +91,17 @@ Migrations **v50**, **v51** and **v52** run on startup. Update and restart.
   `grader_holdout_schedule`, `gates_enabled`, `canary_enabled`,
   `canaries_dir`, `canary_retention_days`, `canary_purge_after_days`.
   A `canary` key in `notify_tier_overrides` is dropped on the next save.
+
+### Leftovers removed on upgrade
+
+Nothing here needs a manual step. Every install gets the same cleanup at
+its first start on the new version.
+
+- **Migration v53** drops the `dream_reports` table (the index of the
+  removed periodic dream report) and deletes the `snooze_state` keys that
+  only removed features used: `dream_last_report`, `dream_last_probe`,
+  `dream_pm_cursor`, `dream_mem_cursor`, `dream_replays:*` and
+  `trust.grader_holdout`.
 
 ## Upgrading to 3.5.1
 

@@ -755,6 +755,7 @@ MIGRATIONS: list[tuple[int, str, list[str]]] = [
             # pending -> validated | refuted | expired -> promoted | archived.
             # Dropping both tables is safe (nothing else joins to them);
             # watermarks live in snooze_state under dream_* keys.
+            # dream_reports is dropped again by v53: the report was removed.
             """CREATE TABLE IF NOT EXISTS dream_hypotheses (
                 id TEXT PRIMARY KEY,
                 kind TEXT NOT NULL,
@@ -1459,6 +1460,23 @@ MIGRATIONS: list[tuple[int, str, list[str]]] = [
             # The Skills panel showed them as live. Tool counters are still
             # measured per call and stay.
             "DELETE FROM scout_signals WHERE signal_type = 'skill'",
+        ],
+    ),
+    (
+        53,
+        "drop the dream report index and the state keys of removed features",
+        [
+            # The periodic dream report was removed; nothing reads or writes
+            # its index table. The index on it goes with the table.
+            "DROP TABLE IF EXISTS dream_reports",
+            # Watermarks and cached results whose only readers were the
+            # dream report, the deep probe, dream's post-mortem and
+            # per-file intake, scout-replay validation and the grader
+            # hold-out. Keys still in use are not named here.
+            """DELETE FROM snooze_state
+               WHERE key IN ('dream_last_report', 'dream_last_probe', 'dream_pm_cursor',
+                             'dream_mem_cursor', 'trust.grader_holdout')
+                  OR key LIKE 'dream_replays:%'""",
         ],
     ),
 ]
