@@ -9,6 +9,13 @@ empty on failure). Two hard filters before anything is stored:
     file + epoch + content hash) is already recorded under ANY status,
     refuted included, is dropped without an LLM call: the same evidence is
     never judged twice, and a refuted idea stays dead until an entry changes.
+  - a paraphrase is caught too: a candidate whose cited entries, as
+    (file, epoch) pairs, overlap a refuted or promoted row's by Jaccard >= 0.5
+    is dropped with zero LLM calls. Jaccard was chosen over a recall-neighbour
+    rule because it needs no embedding lookup (one indexed SELECT plus set
+    arithmetic) and is sound: two claims sharing at least half their cited
+    entries restate the same ground, while a disjoint conflict in the same
+    file shares none and is kept.
 A kind-specific gate on top: a contradiction must cite at least two memory
 refs (M#), checked in parse_hypotheses. Retired kinds (RETIRED_KINDS) are
 dropped at parse; they stay in db.DREAM_HYPOTHESIS_KINDS for historical rows.
@@ -151,6 +158,26 @@ def evidence_key_from_json(evidence_json: str | None) -> str | None:
     return evidence_key(ev if isinstance(ev, list) else [])
 
 
+_OVERLAP_MIN = 0.5
+
+
+def _entry_pairs(key: str | None) -> frozenset[str]:
+    """(file, epoch) pairs of an evidence key; the content hash is dropped so a
+    re-worded cite of the same entries still matches."""
+    return frozenset(part.split("#", 1)[0] for part in (key or "").split("|") if part)
+
+
+def overlaps_settled(key: str | None, settled: list[frozenset[str]]) -> bool:
+    """True when the key's entries overlap any settled set by Jaccard >= 0.5."""
+    mine = _entry_pairs(key)
+    if not mine:
+        return False
+    for other in settled:
+        if other and len(mine & other) / len(mine | other) >= _OVERLAP_MIN:
+            return True
+    return False
+
+
 async def generate(store, is_cancelled) -> int:
     """One generation unit: build pack, one LLM call, persist survivors.
 
@@ -216,6 +243,7 @@ async def generate(store, is_cancelled) -> int:
         db.backfill_dream_evidence_keys(evidence_key_from_json)
         db.set_snooze_state("dream_evidence_keys_backfilled", "1")
 
+    settled = [p for p in (_entry_pairs(k) for k in db.dream_settled_evidence_keys()) if p]
     saved = 0
     for h in candidates:
         if is_cancelled():
@@ -231,6 +259,9 @@ async def generate(store, is_cancelled) -> int:
         key = evidence_key(evidence)
         if key and db.dream_evidence_key_exists(key):
             logger.debug("dream: evidence set already judged: %s", key)
+            continue
+        if overlaps_settled(key, settled):
+            logger.debug("dream: evidence overlaps a settled hypothesis: %s", key)
             continue
         db.add_dream_hypothesis(
             kind=h["kind"],

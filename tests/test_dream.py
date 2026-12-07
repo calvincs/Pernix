@@ -997,3 +997,36 @@ async def test_unchanged_corpus_after_backfill_makes_no_llm_call(store, dream_on
 @pytest.mark.parametrize("case", _CASES["parse_cases"], ids=lambda c: c["name"])
 def test_parse_cases(case):
     assert bool(parse_hypotheses(json.dumps([case["item"]]))) == case["kept"]
+
+
+async def test_paraphrase_over_overlapping_entries_is_dropped(store, dream_on, monkeypatch):
+    """A refuted conflict restated over an overlapping entry set (Jaccard >= 0.5
+    on file+epoch) is dropped with no LLM call; a disjoint conflict is kept."""
+    case = _CASES["ledger_cases"]
+    pack = _ledger_pack(store)
+
+    async def fake_build_pack(_store):
+        return pack
+
+    monkeypatch.setattr("core.dream.observe.build_pack", fake_build_pack)
+    first = FakeLLMClient(responses=[_resp(json.dumps([case["first"]]))])
+    monkeypatch.setattr("core.llm.client.get_llm_client", lambda: first)
+    assert await generate(store, _never_cancelled) == 1
+    db.update_dream_hypothesis(db.list_dream_hypotheses()[0]["id"], status="refuted")
+
+    paraphrase = {**case["repeat"], "evidence": ["M1", "M2", "M3"]}
+    fake = FakeLLMClient(responses=[_resp(json.dumps([paraphrase, case["second"]]))])
+    monkeypatch.setattr("core.llm.client.get_llm_client", lambda: fake)
+    assert await generate(store, _never_cancelled) == 1
+    pending = db.list_dream_hypotheses(status="pending")
+    assert [r["statement"] for r in pending] == [case["second"]["statement"]]
+
+
+def test_overlap_rule_is_jaccard_on_file_and_epoch():
+    from core.dream.hypothesize import _entry_pairs, overlaps_settled
+
+    settled = [_entry_pairs("f@1#a|f@2#b")]
+    assert overlaps_settled("f@1#x|f@2#y", settled)  # same entries, new hashes
+    assert overlaps_settled("f@1#a|f@2#b|f@3#c", settled)  # 2/3
+    assert not overlaps_settled("f@1#a|f@3#c|f@4#d", settled)  # 1/4
+    assert not overlaps_settled("f@3#c|f@4#d", settled)

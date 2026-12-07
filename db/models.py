@@ -5420,6 +5420,21 @@ def dream_evidence_key_exists(evidence_key: str) -> bool:
         return row is not None
 
 
+def dream_settled_evidence_keys(statuses: Iterable[str] = ("refuted", "promoted")) -> list[str]:
+    """Evidence keys of hypotheses already settled (refuted or promoted), for
+    the overlap check at generation."""
+    statuses = [s for s in statuses if s in DREAM_HYPOTHESIS_STATUSES]
+    if not statuses:
+        return []
+    marks = ",".join("?" * len(statuses))
+    with connect_sessions() as conn:
+        rows = conn.execute(
+            f"SELECT evidence_key FROM dream_hypotheses WHERE status IN ({marks}) AND evidence_key != ''",
+            statuses,
+        ).fetchall()
+        return [r["evidence_key"] for r in rows if r["evidence_key"]]
+
+
 def backfill_dream_evidence_keys(key_fn, limit: int = 5000) -> int:
     """Compute evidence_key for rows written before the ledger existed.
     `key_fn(evidence_json) -> str | None`. Returns rows updated."""
