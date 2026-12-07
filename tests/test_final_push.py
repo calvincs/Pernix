@@ -263,25 +263,6 @@ async def test_auto_title_title_already_set(mock_llm_client):
     assert s["title"] == "Test Title"
 
 
-async def test_broadcast_reflect_notification():
-    """_broadcast_reflect_notification emits events without crashing."""
-    from db import models as db
-    from sessions.hooks import _broadcast_reflect_notification
-    from sessions.manager import get_manager
-
-    sid = db.create_session(title="Notify Test")
-    session = db.get_session(sid)
-    get_manager().create_session(title="Notify Test")  # ensure in memory
-
-    # Should not raise
-    _broadcast_reflect_notification(
-        sid,
-        session,
-        title="Test Alert",
-        body="Something happened",
-    )
-
-
 # ===========================================================================
 # More reflect coverage
 # ===========================================================================

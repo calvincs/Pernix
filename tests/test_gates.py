@@ -246,25 +246,25 @@ async def test_reflect_passing_gates_do_not_clamp(monkeypatch):
 # ---------------------------------------------------------------------------
 
 
-def test_gate_retry_fallback_sets_retry_and_lessons(monkeypatch):
-    from sessions.hooks import _apply_gate_retry_fallback
+async def test_gate_retry_sets_retry_and_lessons(monkeypatch):
+    from sessions.hooks import _apply_gate_retry
 
     monkeypatch.setattr("config.settings.reflect_max_retries", 2)
     obj = SimpleNamespace(turn=TurnState())
     bad = GateResult(name="build", command="make", passed=False, exit_code=2, output_tail="link error")
-    _apply_gate_retry_fallback("sid", {"session_type": "normal"}, obj, [bad])
+    await _apply_gate_retry("sid", {"session_type": "normal"}, obj, [bad])
     assert obj.turn.reflect_retry_requested
     assert obj.turn.reflect_count == 1
     assert "build" in obj.turn.reflect_lessons and "link error" in obj.turn.reflect_lessons
 
     # At the cap: no further retry requested.
     obj2 = SimpleNamespace(turn=TurnState(reflect_count=2))
-    _apply_gate_retry_fallback("sid", {"session_type": "normal"}, obj2, [bad])
+    await _apply_gate_retry("sid", {"session_type": "normal"}, obj2, [bad])
     assert not obj2.turn.reflect_retry_requested
 
     # All passing: untouched.
     obj3 = SimpleNamespace(turn=TurnState())
-    _apply_gate_retry_fallback("sid", {"session_type": "normal"}, obj3, [GateResult("t", "true", True, 0)])
+    await _apply_gate_retry("sid", {"session_type": "normal"}, obj3, [GateResult("t", "true", True, 0)])
     assert not obj3.turn.reflect_retry_requested
 
 

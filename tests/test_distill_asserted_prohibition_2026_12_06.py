@@ -159,42 +159,6 @@ async def test_retry_verdict_marks_entry_disputed_and_low(mock_llm_client, store
     assert dispute_turn_entries(sid, u, a) == 0
 
 
-async def _grade(monkeypatch, sid, u, a, verdict, cause):
-    from core.reflect import ReflectResult
-    from sessions.hooks import _DeferredGrade, _run_deferred_reflect
-    from sessions.state import AgentSession
-
-    async def _reflect(*args, **kw):
-        return ReflectResult(verdict=verdict, reasoning="r", failure_cause=cause)
-
-    async def _no_lessons(*args, **kw):
-        return ""
-
-    monkeypatch.setattr("core.reflect.reflect_on_session", _reflect)
-    monkeypatch.setattr("sessions.hooks._recall_lesson_evidence", _no_lessons)
-    monkeypatch.setattr("sessions.hooks._deferred_verdict_notification", lambda *x, **k: None)
-    snap = _DeferredGrade(session_id=sid, ticket=1, turn_id=1, turn_user_msg_id=u, attempt=1, turn_last_msg_id=a)
-    await _run_deferred_reflect(AgentSession(session_id=sid), snap)
-
-
-async def test_pass_verdict_changes_nothing(mock_llm_client, store, monkeypatch):
-    from db import models as db
-
-    sid, u, a = await _stored(mock_llm_client, store, db)
-    await _grade(monkeypatch, sid, u, a, "pass", "")
-    e = _find(store, "staging folder cannot")
-    assert not e.content.startswith("DISPUTED") and e.weight == "high"
-
-
-async def test_deferred_retry_grade_disputes_the_entry(mock_llm_client, store, monkeypatch):
-    from db import models as db
-
-    sid, u, a = await _stored(mock_llm_client, store, db)
-    await _grade(monkeypatch, sid, u, a, "retry", "agent")
-    e = _find(store, "staging folder cannot")
-    assert e.content.startswith("DISPUTED") and e.weight == "low"
-
-
 async def test_other_sessions_entries_are_untouched(mock_llm_client, store):
     from db import models as db
 
@@ -268,15 +232,6 @@ async def test_uncited_entry_after_the_next_user_row_is_not_disputed(mock_llm_cl
     e = _find(store, "later turn learned")
     assert dispute_turn_entries(sid, u, a, after_epoch=e.epoch - 100, before_epoch=e.epoch - 10) == 0
     assert dispute_turn_entries(sid, u, a, after_epoch=e.epoch - 100, before_epoch=e.epoch + 10) == 1
-
-
-async def test_deferred_event_records_its_turn_window(mock_llm_client, store, monkeypatch):
-    from db import models as db
-
-    sid, u, a = await _stored(mock_llm_client, store, db)
-    await _grade(monkeypatch, sid, u, a, "pass", "")
-    row = json.loads([m for m in db.get_messages(sid) if m["role"] == "reflect"][-1]["content"])
-    assert row["turn_user_msg_id"] == u and row["turn_last_msg_id"] == a
 
 
 def test_set_entry_weight_updates_markdown_and_index(store):

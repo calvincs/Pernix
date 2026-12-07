@@ -355,26 +355,6 @@ class AgentSession:
     # emitted by orchestration.await_workers, which logs at most once a minute.
     _await_stalled_logged_at: float = 0.0
 
-    # Deferred-reflect ticket counter (sessions/hooks.py). Bumped every time a
-    # deferred grade is scheduled; the sleeping task compares the ticket it was
-    # issued against this value and skips grading if it no longer matches.
-    # Session-scoped on purpose — TurnState is replaced at every turn boundary,
-    # and this counter's whole job is to outlive the turn it was issued for.
-    _deferred_reflect_seq: int = 0
-    # Ticket of the deferred grade still waiting to run, 0 when none is. A
-    # worker-resume turn skips its own grade only when one is: a turn that
-    # suspended on await_workers schedules nothing, and skipping the resume
-    # too left the whole task ungraded (field case, session 2bf19276665e).
-    _deferred_grade_pending: int = 0
-
-    # One-at-a-time gate for this session's deferred grades (sessions/hooks.py).
-    # Next-turn grading means a rapid-fire burst schedules a grade per turn
-    # instead of one for the last of them; the lock is what keeps that queued
-    # rather than concurrent. Created on first use, not at construction: an
-    # asyncio.Lock binds to the loop that makes it, and sessions are built off
-    # the event loop. Typed Any so state.py stays import-cheap.
-    _deferred_grade_lock: Any = field(default=None)
-
     # Activity tracking
     last_activity_time: float = field(default_factory=time.time)
 

@@ -615,39 +615,8 @@ _GROUNDING_MAX_LISTED = 12
 
 # The user's next message, capped before it reaches the evidence blob AND
 # before the deterministic pre-check below — both read the same text, so a
-# post-mortem's `next_msg_correction` always describes what the verifier saw.
+# grader and the evidence blob read the same text.
 NEXT_MSG_CHAR_CAP = 1200
-
-# Deliberately small and literal. This is a mechanical tripwire, not a
-# sentiment model: it exists so a post-mortem records "the user pushed back"
-# even when the LLM grade says otherwise, and a false positive here is a
-# wrong ground-truth label, so the list stays conservative and word-bounded.
-_NEXT_MSG_CORRECTION_PATTERNS = (
-    r"\bno,",
-    r"\bthat['’]s wrong\b",
-    r"\bnot what i asked\b",
-    r"\byou didn['’]t\b",
-    r"\btry again\b",
-    r"\bstill broken\b",
-    r"\bwrong\b",
-    r"\bincorrect\b",
-    r"\bredo\b",
-)
-
-_NEXT_MSG_CORRECTION_RE = re.compile("|".join(_NEXT_MSG_CORRECTION_PATTERNS), re.IGNORECASE)
-
-
-def next_msg_correction(text: str) -> bool:
-    """True when the user's next message reads as a correction or complaint.
-
-    Runs on the same `NEXT_MSG_CHAR_CAP`-truncated text the evidence blob
-    carries, independently of the reflect LLM, and is stored on the
-    post-mortem either way — so the share of turns the user pushed back on
-    is measurable without trusting the grader that graded them.
-    """
-    if not text:
-        return False
-    return bool(_NEXT_MSG_CORRECTION_RE.search(text[:NEXT_MSG_CHAR_CAP]))
 
 
 def _grounding_tokens(text: str) -> tuple[list[str], list[str]]:
@@ -2059,7 +2028,6 @@ async def reflect_on_session(
     # Ground-truth stamps, computed before the grade so every write path
     # below records the same pair — including the parse-failure soft pass.
     outcome_source = "next_turn" if next_user_message else "llm"
-    correction = next_msg_correction(next_user_message) if next_user_message else None
     # Off-loop: evidence assembly loads the full transcript from the DB.
     grounding: dict = {}
     tool_view: dict = {}
@@ -2091,7 +2059,6 @@ async def reflect_on_session(
             tool_summary_attempts=tool_summary_attempts,
             turn_user_msg_id=turn_user_msg_id,
             outcome_source=outcome_source,
-            next_msg_correction=correction,
         )
         return r
 
@@ -2399,7 +2366,6 @@ async def reflect_on_session(
                 tool_summary_attempts=tool_summary_attempts,
                 turn_user_msg_id=turn_user_msg_id,
                 outcome_source=outcome_source,
-                next_msg_correction=correction,
             )
             await _save_user_observations(session_id, result)
             if debrief and result.lessons:
@@ -2453,7 +2419,6 @@ async def reflect_on_session(
             tool_summary_attempts=tool_summary_attempts,
             turn_user_msg_id=turn_user_msg_id,
             outcome_source=outcome_source,
-            next_msg_correction=correction,
         )
         return r
 
@@ -2471,6 +2436,5 @@ async def reflect_on_session(
             tool_summary_attempts=tool_summary_attempts,
             turn_user_msg_id=turn_user_msg_id,
             outcome_source=outcome_source,
-            next_msg_correction=correction,
         )
         return r

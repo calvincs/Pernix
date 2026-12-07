@@ -8,12 +8,7 @@ arrived. There was also nowhere for the user to simply say "no".
 
 What these tests pin:
 
-* a real turn N+1 no longer costs turn N its grade, and turn N's evidence
-  carries the user's next message while its transcript slice stays clamped to
-  the turn that was actually snapshotted;
-* the deterministic `next_msg_correction` reading of that message, recorded
-  whatever the grader concluded;
-* `outcome_source` — llm < next_turn < user — on every write path;
+* `outcome_source` — gate (turn close) / llm / next_turn (legacy rows) < user;
 * migration v36 on a fresh database and on a v35 one;
 * the feedback API contract W3 renders against;
 * thumbs correcting the per-entry credit a verdict handed out, idempotently;
@@ -33,25 +28,9 @@ from httpx import ASGITransport, AsyncClient
 from core.llm.types import ChatResponse, TokenUsage
 from db import models as db
 
-# Pre-2026-11-05 grade-and-retry mode (reflect_llm_retry=True) — see conftest.legacy_reflect.
-pytestmark = pytest.mark.usefixtures("legacy_reflect")
-
 # ---------------------------------------------------------------------------
 # Fixtures and factories
 # ---------------------------------------------------------------------------
-
-
-def _verdict(**overrides) -> ChatResponse:
-    payload = {"verdict": "pass", "reasoning": "Task completed", "failure_cause": "none"}
-    payload.update(overrides)
-    return ChatResponse(
-        content=json.dumps(payload),
-        tool_calls=None,
-        usage=TokenUsage(10, 5, 15),
-        model="test",
-        provider="fake",
-        finish_reason="stop",
-    )
 
 
 def _turn(title: str = "Ground truth") -> tuple[str, int, int]:
@@ -62,41 +41,6 @@ def _turn(title: str = "Ground truth") -> tuple[str, int, int]:
     db.add_message(sid, "assistant", "Fixed it in auth.py", metadata=meta)
     last = db.add_message(sid, "tool", "file written", metadata=meta)
     return sid, uid, last
-
-
-def _snapshot(sid: str, uid: int, last: int, turn_id: int = 4):
-    from sessions.hooks import _DeferredGrade
-
-    return _DeferredGrade(
-        session_id=sid,
-        ticket=1,
-        turn_id=turn_id,
-        turn_user_msg_id=uid,
-        attempt=1,
-        turn_last_msg_id=last,
-    )
-
-
-def _session(sid: str, turn_id: int = 5):
-    from sessions.state import AgentSession
-
-    obj = AgentSession(session_id=sid)
-    obj._deferred_reflect_seq = 1
-    obj._turn_id = turn_id  # a real turn N+1 has started
-    return obj
-
-
-@pytest.fixture
-def graded_now(monkeypatch):
-    """Grade without waiting, and without pinning the memory-store singleton."""
-    monkeypatch.setattr("config.settings.reflect_defer_idle_s", 0)
-    monkeypatch.setattr("config.settings.reflect_next_turn_grading", True)
-    monkeypatch.setattr("core.memory.store.get_memory_store", lambda: None)
-
-
-def _evidence(mock_llm_client) -> str:
-    """The evidence blob the last reflect call was handed."""
-    return mock_llm_client.calls[-1]["messages"][1]["content"]
 
 
 def _post_mortem(sid: str) -> dict:
@@ -110,198 +54,9 @@ def _post_mortem(sid: str) -> dict:
 # ---------------------------------------------------------------------------
 
 
-async def test_a_reply_no_longer_costs_the_turn_its_grade(mock_llm_client, monkeypatch, graded_now):
-    """The old rule dropped this grade as "turn counter advanced". The user's
-    reply is the single best piece of evidence the loop ever gets about that
-    turn — dropping the grade on arrival threw it away."""
-    from sessions.hooks import _deferred_reflect_task
-
-    sid, uid, last = _turn()
-    db.add_message(sid, "user", "No, that's not what I asked for — the bug is in the session cookie.")
-    mock_llm_client.responses = [_verdict(verdict="retry", failure_cause="agent", reasoning="missed intent")]
-
-    await _deferred_reflect_task(_session(sid), _snapshot(sid, uid, last))
-
-    pm = _post_mortem(sid)
-    assert pm["verdict"] == "retry"
-    assert pm["outcome_source"] == "next_turn"
-    evidence = _evidence(mock_llm_client)
-    assert "USER'S NEXT MESSAGE (arrived after this turn" in evidence
-    assert "the bug is in the session cookie" in evidence
-
-
-async def test_the_next_message_is_read_deterministically_too(mock_llm_client, monkeypatch, graded_now):
-    """The grader may call this a pass. The regex reading of the same text is
-    stored either way, so the share of turns the user pushed back on is
-    measurable without trusting the grade that graded them."""
-    from sessions.hooks import _deferred_reflect_task
-
-    sid, uid, last = _turn()
-    db.add_message(sid, "user", "No, that's wrong.")
-    mock_llm_client.responses = [_verdict()]  # grader says pass
-
-    await _deferred_reflect_task(_session(sid), _snapshot(sid, uid, last))
-
-    payload = json.loads(_post_mortem(sid)["payload_json"])
-    assert payload["verdict"] == "pass"
-    assert payload["next_msg_correction"] is True
-    assert payload["outcome_source"] == "next_turn"
-
-
-async def test_the_evidence_stops_at_the_turn_being_graded(mock_llm_client, monkeypatch, graded_now):
-    """The grade now runs while turn N+1 is writing to the same transcript.
-    Without the captured message-id window, reflect's "slice back to the last
-    scout marker" would walk into that newer turn and grade the wrong work."""
-    from sessions.hooks import _deferred_reflect_task
-
-    sid, uid, last = _turn()
-    db.add_message(sid, "user", "Try again please")
-    nmeta = json.dumps({"parent_user_msg_id": last + 1})
-    db.add_message(sid, "assistant", "ZEBRAFISH — the next turn's own answer", metadata=nmeta)
-    mock_llm_client.responses = [_verdict()]
-
-    await _deferred_reflect_task(_session(sid), _snapshot(sid, uid, last))
-
-    evidence = _evidence(mock_llm_client)
-    assert "Fixed it in auth.py" in evidence, "the graded turn's own work must be in the evidence"
-    assert "ZEBRAFISH" not in evidence, "the next turn's transcript leaked into the graded turn"
-    assert "AGENT FINAL RESPONSE:\nFixed it in auth.py" in evidence
-
-
-async def test_a_worker_resume_is_not_the_user_replying(mock_llm_client, monkeypatch, graded_now):
-    """The harness talking to itself is neither a trigger nor evidence — the
-    2026-09-03 field case (session 3dc5a307d751) in its new home."""
-    from sessions.hooks import _deferred_reflect_task, _real_turn_started
-    from sessions.manager import _WORKER_RESUME_PREFIX
-
-    sid, uid, last = _turn()
-    db.add_message(sid, "user", f"{_WORKER_RESUME_PREFIX} — 2 total]")
-    mock_llm_client.responses = [_verdict()]
-
-    session_obj = _session(sid, turn_id=5)
-    session_obj._synthetic_turn_ids.add(5)
-    snap = _snapshot(sid, uid, last, turn_id=4)
-    assert _real_turn_started(session_obj, snap) is False
-
-    await _deferred_reflect_task(session_obj, snap)
-
-    pm = _post_mortem(sid)
-    assert pm["outcome_source"] == "llm", "a resume injection is not the user's next message"
-    assert "USER'S NEXT MESSAGE" not in _evidence(mock_llm_client)
-
-
-async def test_a_turn_nobody_answered_is_graded_by_the_llm_alone(mock_llm_client, monkeypatch, graded_now):
-    from sessions.hooks import _deferred_reflect_task
-
-    sid, uid, last = _turn()
-    mock_llm_client.responses = [_verdict()]
-
-    await _deferred_reflect_task(_session(sid, turn_id=4), _snapshot(sid, uid, last))
-
-    pm = _post_mortem(sid)
-    assert pm["outcome_source"] == "llm"
-    assert "next_msg_correction" not in json.loads(pm["payload_json"])
-
-
-async def test_the_legacy_rule_still_drops_the_grade_when_the_flag_is_off(mock_llm_client, monkeypatch, graded_now):
-    from sessions.hooks import _deferred_reflect_task
-
-    monkeypatch.setattr("config.settings.reflect_next_turn_grading", False)
-    sid, uid, last = _turn()
-    db.add_message(sid, "user", "and now the logout bug")
-
-    await _deferred_reflect_task(_session(sid), _snapshot(sid, uid, last))
-
-    assert db.list_post_mortems(session_id=sid) == []
-    assert mock_llm_client.call_count == 0
-    assert any("superseded by a newer turn" in m["content"] for m in db.get_messages(sid) if m["role"] == "notice")
-
-
-async def test_one_deferred_grade_at_a_time_per_session(monkeypatch, graded_now):
-    """ "Every real turn gets graded" is only affordable if a rapid-fire burst
-    queues rather than fans out. The session's lock is that bound."""
-    from sessions.hooks import _deferred_reflect_task
-
-    sid, uid, last = _turn()
-    session_obj = _session(sid)
-    events: list = []
-    inside: list = []
-
-    async def _fake_run(session_obj, snap, next_user_message=""):
-        assert not inside, "two deferred grades ran into the same session at once"
-        inside.append(snap.turn_id)
-        events.append(("enter", snap.turn_id))
-        await asyncio.sleep(0)  # a real grade awaits; so must the fake
-        events.append(("exit", snap.turn_id))
-        inside.pop()
-
-    monkeypatch.setattr("sessions.hooks._run_deferred_reflect", _fake_run)
-
-    await asyncio.gather(
-        _deferred_reflect_task(session_obj, _snapshot(sid, uid, last, turn_id=1)),
-        _deferred_reflect_task(session_obj, _snapshot(sid, uid, last, turn_id=2)),
-    )
-
-    # Both turns were graded, and neither grade started before the other
-    # finished. Which of the two goes first is scheduling, not policy.
-    assert sorted(turn for kind, turn in events if kind == "enter") == [1, 2]
-    assert [kind for kind, _ in events] == ["enter", "exit", "enter", "exit"]
-    assert events[0][1] == events[1][1] and events[2][1] == events[3][1]
-
-
 # ---------------------------------------------------------------------------
 # The deterministic pre-check
 # ---------------------------------------------------------------------------
-
-
-@pytest.mark.parametrize(
-    "message",
-    [
-        "No, I wanted the other one",
-        "that's wrong",
-        "That’s wrong — check the log",  # curly apostrophe
-        "This is not what I asked for",
-        "you didn't run the tests",
-        "you didn’t read the file",
-        "try again with the real data",
-        "it's still broken",
-        "the second column is wrong",
-        "That total is incorrect",
-        "please redo the summary",
-        "TRY AGAIN",
-    ],
-)
-def test_next_msg_correction_catches_a_push_back(message):
-    from core.reflect import next_msg_correction
-
-    assert next_msg_correction(message) is True
-
-
-@pytest.mark.parametrize(
-    "message",
-    [
-        "thanks, that's perfect",
-        "now also add a test for the logout path",
-        "great — next let's look at the deploy script",
-        "no worries, I'll take it from here",
-        "can you explain why the token expires?",
-        "Nowhere in the docs does it say that",  # 'no' without the comma
-        "the wrongdoing report is unrelated",  # substring, not a word
-        "",
-    ],
-)
-def test_next_msg_correction_leaves_moving_on_alone(message):
-    from core.reflect import next_msg_correction
-
-    assert next_msg_correction(message) is False
-
-
-def test_next_msg_correction_reads_what_the_verifier_reads():
-    """The flag describes the same text the evidence carries, so a post-mortem
-    can never claim a push-back the grader was never shown."""
-    from core.reflect import NEXT_MSG_CHAR_CAP, next_msg_correction
-
-    assert next_msg_correction("ok " * NEXT_MSG_CHAR_CAP + "wrong") is False
 
 
 # ---------------------------------------------------------------------------
@@ -660,21 +415,16 @@ def test_a_thumb_before_synthesis_waits_for_synthesis():
     assert pm["user_signal"] == "down" and pm["outcome_source"] == "user", "the stamp is what synthesis will read"
 
 
-async def test_a_thumb_that_landed_before_the_grade_rides_on_it(mock_llm_client, monkeypatch, graded_now):
-    """The usual order: the user reacts right away, the grade arrives with
-    the next message or after the idle wait. The grade must pick the thumb
-    up, or most thumbs would never reach a post-mortem."""
-    from sessions.hooks import _deferred_reflect_task
+def test_a_thumb_that_landed_before_the_turn_close_rides_on_it():
+    """The user reacts before the turn-close row is written: the row must
+    pick the thumb up, or the thumb never reaches a post-mortem."""
+    from core.turn_close import close_turn
 
     sid, uid, last = _turn()
     aid = [m["id"] for m in db.get_messages(sid) if m["role"] == "assistant"][0]
     db.upsert_message_feedback(sid, aid, "down", "not it")
-    db.add_message(sid, "user", "Moving on — what about the logout flow?")
-    mock_llm_client.responses = [_verdict()]  # grader says pass
-
-    await _deferred_reflect_task(_session(sid), _snapshot(sid, uid, last))
-
-    pm = _post_mortem(sid)
+    close_turn(sid, attempt=1, gate_results=[], termination_reason="complete", turn_user_msg_id=uid)
+    pm = db.list_post_mortems(session_id=sid)[0]
     assert pm["verdict"] == "pass"
     assert pm["user_signal"] == "down"
     assert pm["outcome_source"] == "user"

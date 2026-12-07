@@ -57,36 +57,6 @@ def _session(session_type: str) -> str:
 # --- reflect ----------------------------------------------------------------
 
 
-@pytest.mark.parametrize(
-    "session_type,tier", [("normal", "interrupt"), ("cron", "bell"), ("canary", None), ("worker", None)]
-)
-def test_reflect_attention_tier_by_session_type(wired, session_type, tier):
-    from sessions.hooks import _broadcast_reflect_notification
-
-    rec, bus = wired
-    sid = _session(session_type)
-    _broadcast_reflect_notification(sid, {"title": "T", "session_type": session_type}, "Needs attention", "why")
-    rows = _all_rows()
-    if tier is None:
-        assert rows == [] and rec.broadcasts == [] and bus.emits == []
-        return
-    assert [(r["category"], r["tier"]) for r in rows] == [("sessions.reflect_attention", tier)]
-    assert rows[0]["title"] == "T: Needs attention"
-    assert len(bus.emits) == (1 if tier == "interrupt" else 0)
-
-
-def test_deferred_verdict_is_a_quiet_followup(wired):
-    from sessions.hooks import _deferred_verdict_notification
-
-    rec, bus = wired
-    sid = _session("normal")
-    _deferred_verdict_notification(sid, SimpleNamespace(verdict="retry", strategy="finish x", missing="", reasoning=""))
-    rows = _all_rows()
-    assert [(r["category"], r["tier"]) for r in rows] == [("sessions.reflect_followup", "bell")]
-    assert "graded 'retry' after delivery" in rows[0]["title"]
-    assert bus.emits == []  # a bell item never pushes
-
-
 # --- timeout / stream error -------------------------------------------------
 
 

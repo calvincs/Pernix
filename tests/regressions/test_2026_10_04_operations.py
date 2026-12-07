@@ -183,7 +183,6 @@ def provenance():
 )
 def test_recovered_fetch_cannot_produce_false_correction(citations, monkeypatch):
     from core.reflect import ReflectResult, guard_factual_correction
-    from sessions.hooks import _deferred_verdict_notification
 
     result = ReflectResult(
         verdict="retry",
@@ -199,10 +198,6 @@ def test_recovered_fetch_cannot_produce_false_correction(citations, monkeypatch)
     assert result.verification == "unknown"
     assert result.correction_rejected
     assert result.strategy == result.what_failed == ""
-    notify = MagicMock()
-    monkeypatch.setattr("sessions.hooks._broadcast_reflect_notification", notify)
-    _deferred_verdict_notification("synthetic", result)
-    notify.assert_not_called()
 
 
 def test_attributed_later_verification_can_support_a_correction():

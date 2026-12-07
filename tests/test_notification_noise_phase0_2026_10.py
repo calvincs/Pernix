@@ -44,28 +44,6 @@ def wired(monkeypatch):
     return rec, bus
 
 
-@pytest.mark.parametrize("session_type", ["canary", "worker"])
-def test_reflect_alert_is_silent_for_synthetic_sessions(wired, session_type):
-    from sessions.hooks import _broadcast_reflect_notification
-
-    rec, bus = wired
-    _broadcast_reflect_notification(
-        "s1", {"title": "Canary: x", "session_type": session_type}, "Needs attention", "why"
-    )
-    assert db.get_notifications() == []
-    assert rec.broadcasts == [] and bus.emits == []
-
-
-def test_reflect_alert_still_fires_for_a_normal_session(wired):
-    from sessions.hooks import _broadcast_reflect_notification
-
-    rec, bus = wired
-    _broadcast_reflect_notification("s1", {"title": "My chat", "session_type": "normal"}, "Needs attention", "why")
-    rows = db.get_notifications()
-    assert len(rows) == 1 and rows[0]["urgency"] == "high"
-    assert len(rec.broadcasts) == 1 and len(bus.emits) == 1
-
-
 def test_user_rollback_still_notifies(tmp_path, monkeypatch):
     from core.skills.proposals import restore_skill_backup
 

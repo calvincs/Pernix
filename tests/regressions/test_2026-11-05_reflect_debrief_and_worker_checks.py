@@ -77,52 +77,20 @@ async def _drain(predicate, tries=50):
 # --- 1/3. debrief: no LLM retry, detached, lessons ---------------------------
 
 
-async def test_a_worker_retry_verdict_no_longer_reruns_the_turn(mgr, mock_llm_client, monkeypatch):
-    from sessions.hooks import _maybe_reflect
-    from sessions.state import AgentSession
-
-    monkeypatch.setattr("config.settings.reflect_min_messages", 2)
-    monkeypatch.setattr("config.settings.memory_recall", False)
-    sid = db.create_session(title="W", session_type="worker")
-    db.add_message(sid, "user", "Look up the RDAP record")
-    db.add_message(sid, "assistant", "Org is Squarespace")
-    db.add_message(sid, "tool", "output")
-    mock_llm_client.responses = [_resp(_DEBRIEF)]
-    s = AgentSession(session_id=sid, session_type="worker")
-
-    await _maybe_reflect(sid, db.get_session(sid), session_obj=s)
-
-    assert s.turn.reflect_retry_requested is False
-    assert s.turn.reflect_count == 0
-    rows = lambda: [json.loads(m["content"]) for m in db.get_messages(sid) if m["role"] == "reflect"]  # noqa: E731
-    assert await _drain(lambda: rows())
-    row = rows()[-1]
-    assert row["reflect_mode"] == "debrief"
-    assert row["outcome"] == "partial"
-    # The unevidenced, generic lesson is dropped; the concrete one kept.
-    assert [lesson["kind"] for lesson in row["lessons"]] == ["tool"]
-    # JSON-constrained decoding was requested, with the debrief prompt.
-    call = mock_llm_client.calls[-1]
-    assert call["response_format"] == {"type": "json_object"}
-    assert "Debrief step" in call["messages"][0]["content"]
-
-
 async def test_a_failing_gate_is_still_the_retry_trigger(mgr, mock_llm_client, monkeypatch):
     from core.gates import GateResult
-    from sessions.hooks import _maybe_reflect
+    from sessions.hooks import _apply_gate_retry
     from sessions.state import AgentSession
 
-    monkeypatch.setattr("config.settings.reflect_min_messages", 2)
-    monkeypatch.setattr("config.settings.memory_recall", False)
     sid = db.create_session(title="W", session_type="worker")
     db.add_message(sid, "user", "Make the tests pass")
     db.add_message(sid, "assistant", "Done")
     db.add_message(sid, "tool", "output")
-    mock_llm_client.responses = [_resp({**_DEBRIEF, "outcome": "done"})]
     s = AgentSession(session_id=sid, session_type="worker")
     gate = GateResult(name="tests", command="pytest", passed=False, exit_code=1)
 
-    await _maybe_reflect(sid, db.get_session(sid), session_obj=s, gate_results=[gate])
+    await _apply_gate_retry(sid, db.get_session(sid), s, [gate])
+    assert mock_llm_client.call_count == 0
 
     assert s.turn.reflect_retry_requested is True
     assert s.turn.reflect_count == 1
@@ -175,15 +143,6 @@ def test_outcome_maps_to_the_verdict_column():
 
 
 # --- 2. bells off ------------------------------------------------------------
-
-
-def test_reflect_bells_are_off_by_default(monkeypatch):
-    from sessions.hooks import _broadcast_reflect_notification
-
-    sent = []
-    monkeypatch.setattr("core.notices.notify", lambda *a, **k: sent.append(a))
-    _broadcast_reflect_notification("s1", {"title": "T", "session_type": "normal"}, "Needs attention", "x")
-    assert sent == []
 
 
 # --- JSON mode reaches the wire --------------------------------------------

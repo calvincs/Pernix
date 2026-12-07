@@ -132,7 +132,6 @@ def write_post_mortem(
     tool_summary_attempts: list | None = None,
     turn_user_msg_id: int | None = None,
     outcome_source: str = "llm",
-    next_msg_correction: bool | None = None,
 ) -> None:
     """Persist a post-mortem artifact for this reflect invocation (Phase 2c).
 
@@ -142,16 +141,13 @@ def write_post_mortem(
 
     extra_payload merges into the JSON payload (e.g. parse_error markers).
 
-    reflect_mode stamps which grading regime produced this row ("sync" =
-    blocking, retry-capable; "deferred" = observe-only background grade).
-    The verdict sample now spans both, and a rate computed across the two
-    without splitting them is meaningless.
+    reflect_mode stamps what produced the row: "turn_close" for every row
+    written since the LLM grade was removed ("sync", "deferred" and
+    "debrief" remain on older rows).
 
-    outcome_source names what the verdict rests on: "llm" (the grader alone)
-    or "next_turn" (the grader plus the user's reply as evidence). A third
-    value, "user", is written later by core/feedback.py when a thumb lands on
-    the turn. next_msg_correction is the deterministic reading of that reply,
-    recorded whatever the grader concluded.
+    outcome_source names what the verdict rests on: "gate" (turn close).
+    "user" is written later by core/feedback.py when a thumb lands on the
+    turn; "llm" and "next_turn" remain on older rows.
 
     Not written for an incognito session. The row holds a digest of the
     transcript, and scout, synthesis and dream all read these rows; with no
@@ -297,8 +293,6 @@ def write_post_mortem(
                 "from_cache": bool(getattr(scout_report, "from_cache", False)),
                 "from_fallback": bool(getattr(scout_report, "from_fallback", False)),
             }
-        if next_msg_correction is not None:
-            payload["next_msg_correction"] = bool(next_msg_correction)
         # Turn anchor: the only handle that ties this grade to the message the
         # user can put a thumb on. The time-window match it replaces stopped
         # being reliable the moment a grade could land after the next turn's

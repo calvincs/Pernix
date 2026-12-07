@@ -3409,7 +3409,7 @@ def record_tool_outcome(turn, result) -> None:
 
     # Per-attempt view (C2): reflect_count is the number of retries granted
     # so far, so it doubles as this attempt's zero-based index — it is
-    # incremented by _maybe_reflect BEFORE the retry attempt re-enters here.
+    # incremented by the gate retry (sessions/hooks.py) BEFORE the retry attempt re-enters here.
     attempt_idx = turn.reflect_count
     attempts = turn.tool_summary_attempts
     while len(attempts) <= attempt_idx:

@@ -84,10 +84,8 @@ const EVENT_TYPES = [
     // Browse (visible web-tool activity)
     'browse.start', 'browse.done',
     // Reflect (post-turn verification)
-    'reflect.start', 'reflect.done', 'reflect.skipped',
-    'reflect.retry', 'reflect.exhausted', 'reflect.escalate',
-    'reflect.budget_exhausted', 'reflect.circuit_breaker',
-    'reflect.deferred_scheduled', 'reflect.deferred',
+    'reflect.start', 'reflect.done',
+    'reflect.retry', 'reflect.exhausted', 'reflect.circuit_breaker',
     // Eval (autonomous evaluation pass) + goal gates
     'eval.start', 'eval.pass', 'eval.done', 'eval.retry', 'eval.exhausted',
     'gates.done',
