@@ -1,0 +1,73 @@
+{
+  "_comment": "Synthetic, paraphrased dream cases. No real memory content.",
+  "judge_cases": [
+    {
+      "name": "circular_restatement",
+      "kind": "contradiction",
+      "statement": "Two entries give conflicting accounts of how the nightly export is scheduled.",
+      "entries": [
+        "The nightly export job runs at 02:00 and writes its archive to the shared folder.",
+        "Summary: the export job is scheduled nightly at 02:00, archive goes to the shared folder."
+      ],
+      "judge": {"relation": "same_claim", "quote_a": "runs at 02:00", "quote_b": "nightly at 02:00", "loser": "E1", "winner": "E2", "basis": "newer", "note": "both say the same"},
+      "expect": "refuted"
+    },
+    {
+      "name": "circular_restatement_judge_says_incompatible_with_invented_quote",
+      "kind": "contradiction",
+      "statement": "Two entries give conflicting accounts of how the nightly export is scheduled.",
+      "entries": [
+        "The nightly export job runs at 02:00 and writes its archive to the shared folder.",
+        "Summary: the export job is scheduled nightly at 02:00, archive goes to the shared folder."
+      ],
+      "judge": {"relation": "incompatible", "quote_a": "runs at 02:00", "quote_b": "runs at 03:00", "loser": "E1", "winner": "E2", "basis": "newer", "note": "times differ"},
+      "expect": "refuted"
+    },
+    {
+      "name": "conditional_fallback_vs_working_feature",
+      "kind": "contradiction",
+      "statement": "One entry says image search works while another says to fall back to text search.",
+      "entries": [
+        "If the image search tool times out, fall back to plain text search and say so.",
+        "Image search works reliably for product lookups as of the last check."
+      ],
+      "judge": {"relation": "conditional_vs_fact", "quote_a": "If the image search tool times out", "quote_b": "Image search works reliably", "loser": "E1", "winner": "E2", "basis": "newer", "note": "a fallback rule and a working feature can both hold"},
+      "expect": "refuted"
+    },
+    {
+      "name": "real_conflict",
+      "kind": "contradiction",
+      "statement": "Two entries disagree about which port the local API listens on.",
+      "entries": [
+        "The local API listens on port 7001 for all requests.",
+        "After the config change the local API listens on port 7002."
+      ],
+      "judge": {"relation": "incompatible", "quote_a": "listens on port 7001", "quote_b": "listens on port 7002", "loser": "E1", "winner": "E2", "basis": "newer", "note": "port changed"},
+      "expect": "validated"
+    }
+  ],
+  "ledger_cases": {
+    "file": "demo.settings",
+    "entries": [
+      "The backup script keeps seven daily copies of the database.",
+      "The backup script keeps fourteen daily copies of the database.",
+      "The reminder service sends its digest at eight in the morning.",
+      "The reminder service sends its digest at nine in the evening."
+    ],
+    "first": {"kind": "contradiction", "statement": "Two entries disagree about how many daily backup copies are kept.", "evidence": ["M1", "M2"]},
+    "second": {"kind": "contradiction", "statement": "Two entries disagree about when the reminder digest is sent.", "evidence": ["M3", "M4"]},
+    "repeat": {"kind": "contradiction", "statement": "The backup retention count is stated two different ways.", "evidence": ["M1", "M2"]}
+  },
+  "parse_cases": [
+    {"name": "post_mortem_only_contradiction", "item": {"kind": "contradiction", "statement": "Two recorded failures disagree about the cause of the timeout.", "evidence": ["P1", "P2"]}, "kept": false},
+    {"name": "one_memory_plus_post_mortem_contradiction", "item": {"kind": "contradiction", "statement": "A stored entry conflicts with a recorded failure about retries.", "evidence": ["M1", "P1"]}, "kept": false},
+    {"name": "two_memory_contradiction", "item": {"kind": "contradiction", "statement": "Two entries disagree about the retry limit for uploads.", "evidence": ["M1", "M2"]}, "kept": true}
+  ],
+  "secret_cases": [
+    {"text": "Service login uses password=Hunter2Example! on the test host.", "masked": true},
+    {"text": "Example token for the sandbox: {SK_KEY}", "masked": true},
+    {"text": "Clone with https://demo:s3cretPass@git.example.test/repo.git", "masked": true},
+    {"text": "The password policy requires twelve characters.", "masked": false},
+    {"text": "Use the token budget wisely; the key point is brevity.", "masked": false}
+  ]
+}

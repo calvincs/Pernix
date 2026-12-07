@@ -157,6 +157,17 @@ def _seed_memory(store):
     )
 
 
+_PORT_CONFLICT_VERDICT = {
+    "relation": "incompatible",
+    "quote_a": "listens on port 8090",
+    "quote_b": "listens on port 9090",
+    "loser": "E1",
+    "winner": "E2",
+    "basis": "newer",
+    "note": "8090 vs 9090",
+}
+
+
 def _seed_failed_session() -> str:
     sid = db.create_session(title="failed one")
     db.add_message(sid, "user", "Summarize the weekly report please")
@@ -300,14 +311,25 @@ async def test_validate_contradiction_holds(store, dream_on, monkeypatch):
     _seed_memory(store)
     ev = [_mem_evidence(store, "pernix.config", 1000), _mem_evidence(store, "pernix.config", 2000)]
     hid = db.add_dream_hypothesis("contradiction", "Port claims conflict between two entries.", json.dumps(ev))
-    fake = FakeLLMClient(responses=[_resp('{"verdict": "holds", "note": "8090 vs 9090"}')])
+    verdict = {
+        "relation": "incompatible",
+        "quote_a": "listens on port 8090",
+        "quote_b": "listens on   port 9090",  # whitespace-normalized match
+        "loser": "E1",
+        "winner": "E2",
+        "basis": "newer",
+        "note": "8090 vs 9090",
+    }
+    fake = FakeLLMClient(responses=[_resp(json.dumps(verdict))])
     monkeypatch.setattr("core.llm.client.get_llm_client", lambda: fake)
 
     outcome, expired = await validate_one(store, db.list_dream_hypotheses(status="pending"), _never_cancelled)
     assert outcome == "validated" and expired == 0
     row = db.list_dream_hypotheses()[0]
     assert row["status"] == "validated"
-    assert json.loads(row["validation_json"])["method"] == "evidence_judge"
+    v = json.loads(row["validation_json"])
+    assert v["method"] == "structured_judge"
+    assert v["loser"]["epoch"] == 1000 and v["winner"]["epoch"] == 2000
     assert row["confidence"] >= 0.75
 
 
@@ -342,7 +364,9 @@ async def test_validate_tool_pattern_expires_now_candor_is_retired(store, dream_
 
 def test_contradiction_needs_two_memory_refs_at_parse():
     def _c(ev):
-        return json.dumps([{"kind": "contradiction", "statement": "Two entries disagree about the same setting.", "evidence": ev}])
+        return json.dumps(
+            [{"kind": "contradiction", "statement": "Two entries disagree about the same setting.", "evidence": ev}]
+        )
 
     assert parse_hypotheses(_c(["M1", "P1"])) == []
     assert parse_hypotheses(_c(["P1", "P2"])) == []
@@ -543,7 +567,7 @@ async def test_open_questions_cannot_starve_the_validation_window(store, dream_o
     window = db.list_dream_hypotheses(status="pending", limit=200, oldest_first=True, exclude_kinds=("open_question",))
     assert [r["kind"] for r in window] == ["contradiction"]
 
-    fake = FakeLLMClient(responses=[_resp('{"verdict": "holds", "note": "8090 vs 9090"}')])
+    fake = FakeLLMClient(responses=[_resp(json.dumps(_PORT_CONFLICT_VERDICT))])
     monkeypatch.setattr("core.llm.client.get_llm_client", lambda: fake)
     result = await run_step(_never_cancelled)
     assert result["dream_validated"] == 1
@@ -763,7 +787,7 @@ async def test_validate_refutes_when_judge_does_not_hold(store, dream_on, monkey
     assert outcome == "refuted" and expired == 0
     row = db.list_dream_hypotheses()[0]
     assert row["status"] == "refuted"
-    assert json.loads(row["validation_json"])["method"] == "evidence_judge"
+    assert json.loads(row["validation_json"])["method"] == "structured_judge"
 
 
 # ---------------------------------------------------------------------------
@@ -803,3 +827,52 @@ def test_promotion_health_quiet_on_fresh_validated_rows():
     _check_promotion_health()
     titles = [n.get("title", "") for n in db.list_notifications("log")]
     assert not any("not reaching promotion" in t for t in titles)
+
+
+# ---------------------------------------------------------------------------
+# Structured judge (fixture cases)
+# ---------------------------------------------------------------------------
+
+_CASES = json.loads((Path(__file__).parent / "fixtures" / "dream_cases.json").read_text())
+
+
+@pytest.mark.parametrize("case", _CASES["judge_cases"], ids=lambda c: c["name"])
+async def test_structured_judge_cases(store, dream_on, monkeypatch, case):
+    for i, text in enumerate(case["entries"]):
+        store.add_entry(text, file_name="demo.cases", epoch=1000 * (i + 1), skip_dedup=True)
+    ev = [_mem_evidence(store, "demo.cases", 1000 * (i + 1)) for i in range(len(case["entries"]))]
+    db.add_dream_hypothesis(case["kind"], case["statement"], json.dumps(ev))
+    fake = FakeLLMClient(responses=[_resp(json.dumps(case["judge"]))])
+    monkeypatch.setattr("core.llm.client.get_llm_client", lambda: fake)
+
+    outcome, _ = await validate_one(store, db.list_dream_hypotheses(status="pending"), _never_cancelled)
+    assert outcome == case["expect"]
+
+
+def test_structured_verdict_mechanical_checks():
+    from core.dream.validate import check_structured_verdict
+
+    items = {
+        "E1": {"text": "The cache expires after ten minutes.", "memory": True},
+        "E2": {"text": "The cache now expires after one hour.", "memory": True},
+        "E3": {"text": "post-mortem: cache expiry caused stale reads", "memory": False},
+    }
+    good = {
+        "relation": "incompatible",
+        "quote_a": "expires after ten minutes",
+        "quote_b": "expires after one hour",
+        "loser": "E1",
+        "winner": "E2",
+        "basis": "newer",
+    }
+    assert check_structured_verdict(good, items)[0]
+    assert not check_structured_verdict({**good, "loser": "E2"}, items)[0]  # same item
+    assert not check_structured_verdict({**good, "winner": "E9"}, items)[0]  # not cited
+    assert not check_structured_verdict({**good, "loser": "E3", "winner": "E1"}, items)[0]  # loser not memory
+    assert not check_structured_verdict({**good, "basis": "vibes"}, items)[0]
+    assert not check_structured_verdict({**good, "quote_b": "expires after two hours"}, items)[0]
+    assert not check_structured_verdict({**good, "relation": "different_scope"}, items)[0]
+    assert not check_structured_verdict({"verdict": "holds"}, items)[0]
+    # a post-mortem can be the winner (memory_stale)
+    pm_win = {**good, "winner": "E3", "quote_b": "cache expiry caused stale reads"}
+    assert check_structured_verdict(pm_win, items)[0]
