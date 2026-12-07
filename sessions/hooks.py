@@ -89,8 +89,14 @@ async def run_post_task_hooks(session_id: str, emit=None, session_obj=None) -> N
 
     # Deterministic worker checks: they fill the result header the parent
     # reads, and a missing named deliverable joins the gates as a failure.
+    checks: dict = {}
     if session_obj and settings.worker_checks_enabled and session.get("session_type") == "worker":
-        gate_results = await _run_worker_checks(session_id, session_obj, gate_results)
+        gate_results = await _run_worker_checks(session_id, session_obj, gate_results, out=checks)
+
+    # Turn close: one post-mortem per attempt, derived from the gates, the
+    # worker checks and the termination reason. No model call.
+    if session_obj:
+        await _close_turn(session_id, session_obj, gate_results, checks)
 
     # Reflect: post-execution verification. For interactive sessions this may
     # only schedule the grade (see _reflect_is_deferred) — the gates above are
@@ -99,6 +105,36 @@ async def run_post_task_hooks(session_id: str, emit=None, session_obj=None) -> N
         await _maybe_reflect(session_id, session, emit=emit, session_obj=session_obj, gate_results=gate_results)
     elif gate_results and session_obj:
         _apply_gate_retry_fallback(session_id, session, session_obj, gate_results, emit=emit)
+
+
+async def _close_turn(session_id: str, session_obj, gate_results: list, checks: dict) -> None:
+    """Write the turn's deterministic post-mortem. A turn suspended on the
+    user or cancelled has no outcome to record yet."""
+    from core.turn_close import close_turn
+    from sessions import state_v2 as sv2
+
+    reason = getattr(session_obj, "termination_reason", None)
+    try:
+        if sv2._current_state(session_obj) is sv2.SessionStateV2.AWAITING_USER or reason == "cancelled":
+            return
+    except Exception as e:
+        logger.debug("turn close state probe failed for %s: %s", session_id, e)
+    turn = getattr(session_obj, "turn", None)
+    if turn is None:
+        return
+    await asyncio.to_thread(
+        close_turn,
+        session_id,
+        attempt=turn.reflect_count + 1,
+        gate_results=gate_results,
+        checks=checks or None,
+        termination_reason=reason,
+        errored=bool(getattr(session_obj, "error", None)),
+        scout_report=getattr(session_obj, "last_scout_report", None),
+        tool_summary=dict(turn.tool_summary or {}) or None,
+        tool_summary_attempts=[dict(a) for a in (turn.tool_summary_attempts or [])] or None,
+        turn_user_msg_id=getattr(session_obj, "current_turn_user_msg_id", None),
+    )
 
 
 def _worker_task_text(session_id: str, tail: list[dict], turn_msg_id: int | None) -> tuple[str, str]:
@@ -151,7 +187,7 @@ def _worker_check_scope(session_id: str, ws: Path, override: bool) -> tuple[list
     return roots, created, run_start
 
 
-async def _run_worker_checks(session_id: str, session_obj, gate_results: list) -> list:
+async def _run_worker_checks(session_id: str, session_obj, gate_results: list, out: dict | None = None) -> list:
     """Run core.worker_checks for this turn, record the result, and return the
     gate list — plus a synthetic failing gate when a named deliverable is
     missing on the first attempt (one automatic retry, never more)."""
@@ -184,6 +220,8 @@ async def _run_worker_checks(session_id: str, session_obj, gate_results: list) -
     except Exception as e:
         logger.warning("Worker checks failed for %s: %s", session_id, e)
         return gate_results
+    if out is not None:
+        out.update(checks)
     gates = list(gate_results or [])
     if checks["deliverables_missing"] and settings.worker_deliverable_retry and session_obj.turn.reflect_count == 0:
         gates.append(wc.missing_deliverable_gate(checks["deliverables_missing"], checks.get("deliverables_stale")))

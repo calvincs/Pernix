@@ -526,7 +526,7 @@ async def test_trust_answers_with_zeros_over_empty_tables():
     them land."""
     assert await _trust() == {
         "grader": {"agreement": 0.0, "n": 0, "holdout": None},
-        "outcomes": {"by_source": {"llm": 0, "next_turn": 0, "user": 0}, "graded_7d": 0, "user_turns_7d": 0},
+        "outcomes": {"by_source": {"gate": 0, "llm": 0, "next_turn": 0, "user": 0}, "graded_7d": 0, "user_turns_7d": 0},
         "canaries": {"contaminated_14d": 0, "runs_14d": 0, "fails_14d": 0},
     }
 
@@ -552,7 +552,7 @@ async def test_trust_reports_the_outcome_mix_and_the_graders_report_card():
 
     body = await _trust()
 
-    assert body["outcomes"]["by_source"] == {"llm": 0, "next_turn": 1, "user": 1}
+    assert body["outcomes"]["by_source"] == {"gate": 0, "llm": 0, "next_turn": 1, "user": 1}
     assert body["outcomes"]["graded_7d"] == 2
     assert body["outcomes"]["user_turns_7d"] == 1
     assert body["grader"] == {"agreement": 0.0, "n": 1, "holdout": None}

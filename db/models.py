@@ -4689,7 +4689,7 @@ def update_post_mortem_payload(pm_id: str, payload: dict) -> None:
 
 def post_mortem_outcome_counts(since_iso: str) -> dict:
     """Graded turns in the window, split by what their outcome rests on."""
-    counts = {"llm": 0, "next_turn": 0, "user": 0}
+    counts = {"gate": 0, "llm": 0, "next_turn": 0, "user": 0}
     total = 0
     try:
         with connect_sessions() as conn:
