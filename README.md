@@ -60,7 +60,6 @@ Read the [change summary](docs/changelog.md#v351--2026-12-05),
 ### Experimental Add-ons (all off by default)
 - **RLM — recursive processing** ([docs](docs/internals/rlm.md)) — analyze inputs far larger than any model's context window: a root model writes code in a sandboxed REPL that holds the input as a variable, delegating chunks to budgeted sub-model calls. No new model roles — the root runs on Primary and sub-calls on Background, sharing one concurrency limiter across every recursion depth. Each run gets a live chip above the composer, a read-only trace session nested in the sidebar, and a row in the Explorer's Automation → Jobs tab
 - **Dream — introspection** ([docs](docs/internals/dream.md)) — during idle time the agent raises typed hypotheses about its own memory and behavior, then tries to falsify them against recorded outcomes; keeps a read-only daily journal in the sidebar and writes a periodic dream report
-- **Canary suite** ([docs](docs/internals/canary.md)) — four generated golden tasks with deterministic checks (instruction following, a JSON transform, reading a served link, a YouTube caption digest) run headlessly in isolated, tool-allowlisted workspaces **after a deploy, after a model swap, or when you press Run** — never on a schedule; create, edit and retire them from the Explorer → Self-tuning → Self-checks (Canary) tab
 
 ### Access & UI
 - **Built-in web UI** — PWA with real-time streaming, a Monaco code editor, a file explorer with thumbnails, a grid view and multi-select zip/move/archive/delete, a light/dark/system theme, accessibility as a floor (keyboard-operable, screen-reader announcements, visible focus), a real phone-and-tablet layout tier, and a resizable sidebar
@@ -181,7 +180,7 @@ Pernix ships with a full progressive web app (PWA) at the root URL. Key panels:
 | **Session sidebar** | Create, switch between, and manage sessions — Spaces group long-lived work above the time buckets with their own color and directives; full-text search; a legend to filter by type (chat, cron, worker, Dream, Archived); drag the right edge to resize |
 | **Chat** | Real-time conversation with streamed responses and tool call visibility |
 | **Settings** | Six tabs — Providers & models, Agent behaviour, Autonomy & idle work, Tools & safety, Integrations, Environment & network — plus Storage, with a search that spans all of them |
-| **Explorer** | One panel with a group strip and a tab strip: Files (Workspace), Knowledge (Memory), Capabilities (Skills, Tools, Servers (MCP)), Automation (Jobs), Self-tuning (Self-checks, Trust) |
+| **Explorer** | One panel with a group strip and a tab strip: Files (Workspace), Knowledge (Memory), Capabilities (Skills, Tools, Servers (MCP)), Automation (Jobs) |
 | **Jobs** | Explorer → Automation → Jobs: scheduled jobs, live snooze activity, and recent RLM runs |
 | **State timeline** | A Lane of turns, the Story behind the one you pick, and a Map of the state machine — opened from the state badge in the status bar |
 | **Notifications bell** | Alert when the agent is waiting for your input |

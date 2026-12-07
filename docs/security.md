@@ -154,7 +154,7 @@ Most locked settings are locked **unconditionally**: `POST /api/settings` reject
 
 Server-Side Request Forgery (SSRF) is a class of attack where a server is tricked into making requests to internal resources. Pernix includes:
 
-- **Egress proxy for web tools**: `http_get`, `browse_web`, `browser` and the notification webhook connect through a local proxy that resolves each name once and connects only to an address it checked, so a name cannot answer with a public address for the check and a private one for the connect. Every address that is not globally routable is refused: private ranges, link-local, 100.64.0.0/10, documentation ranges, multicast, `0.0.0.0` and the NAT64 prefix. Loopback is allowed only in localhost mode. On this server's own port only `/workspace/` paths are reachable, in both modes, so the agent cannot reach its own API this way (it uses `bash` for that). If the proxy cannot start, the tools refuse to fetch. The webhook does not follow redirects.
+- **Egress proxy for web tools**: `http_get`, `browse_web`, `browser` and the notification webhook connect through a local proxy that resolves each name once and connects only to an address it checked, so a name cannot answer with a public address for the check and a private one for the connect. Every address that is not globally routable is refused: private ranges, link-local, 100.64.0.0/10, documentation ranges, multicast, `0.0.0.0` and the NAT64 prefix. Loopback is allowed only in localhost mode. On this server's own port only `/workspace/` and `/wsview/` paths are reachable, in both modes, so the agent cannot reach its own API this way (it uses `bash` for that). Those are answered from disk, from the same files the server serves for the URL: the shared workspace, an incognito session's own folder only for that session, and a view grant's signed folder only while the grant is valid. Never a session's sandbox, and never a path that resolves outside the workspace (`..`, a symlink out, a protected name). If the proxy cannot start, the tools refuse to fetch. The webhook does not follow redirects.
 - **Locked LLM base URLs**: Cannot be redirected to internal addresses remotely
 - **Playwright SSRF intercept**: `browse_web` and `browser` also filter internal address requests at the page-load level, and their pages cannot install a service worker
 
@@ -219,7 +219,7 @@ The agent must go through a two-step handshake for every distinct dangerous acti
 
 Approved scopes are persisted to `data/tool_approvals.json`. If you've confirmed an action before (e.g. "run ps aux to list processes"), the `ask_user` step is skipped automatically on future occurrences. View and clear remembered approvals in **Settings → Tools & safety → Remembered Approvals**.
 
-Workers spawned from interactive sessions face the same gate — the agent cannot escalate privilege by spawning sub-agents. The exception is unattended runs: cron-scheduled and canary sessions (and workers spawned from them) skip the gate, because no user is present to answer `ask_user` prompts.
+Workers spawned from interactive sessions face the same gate — the agent cannot escalate privilege by spawning sub-agents. The exception is unattended runs: cron-scheduled sessions (and workers spawned from them) skip the gate, because no user is present to answer `ask_user` prompts.
 
 ### Run Dangerously mode (`--dangerous` startup flag)
 
@@ -233,7 +233,7 @@ Start the server with `python run.py --dangerous` to bypass the approval gate en
 
 ## Shell Denylist
 
-In every `shell_security_mode`, `bash`, `job_start`, gates and lines typed into `terminal` pass a denylist scan: system-altering commands, `sudo`, and an `rm -rf` check. The scan walks a line the way the shell does and checks the command word of every command in it (`;`, `&&`, `||`, pipes, newlines, subshells, `{ }` groups, `$( )`, backticks, `eval`). Each `rm` is judged on its own flags. `rm -rf` is allowed only on workspace paths, and a `cd` that leaves the workspace voids that exemption for relative paths. Use `data/workspace/tmp/` for scratch files; it is the `TMPDIR` of every bash call, job, terminal and gate.
+In every `shell_security_mode`, `bash`, `job_start` and lines typed into `terminal` pass a denylist scan: system-altering commands, `sudo`, and an `rm -rf` check. The scan walks a line the way the shell does and checks the command word of every command in it (`;`, `&&`, `||`, pipes, newlines, subshells, `{ }` groups, `$( )`, backticks, `eval`). Each `rm` is judged on its own flags. `rm -rf` is allowed only on workspace paths, and a `cd` that leaves the workspace voids that exemption for relative paths. Use `data/workspace/tmp/` for scratch files; it is the `TMPDIR` of every bash call, job and terminal.
 
 It is a guard against careless commands, not a boundary. It does not see variable indirection (`x=reboot; $x`) or commands passed to another program as data (`find -exec`, `trap`, a script piped into a shell).
 
@@ -271,15 +271,15 @@ MCP servers are third-party software the agent calls as tools ([mcp.md](mcp.md))
 
 - **Supply chain (stdio).** A stdio server entry is a command Pernix executes — arbitrary local code. `mcp_add_server` is `dangerous` (always confirmed), the Explorer add path is an explicit human action, and `mcp_stdio_enabled=false` turns stdio off entirely (remote-only mode). Pin versions in stdio commands (`npx -y pkg@1.2.3`): an unpinned `npx -y` runs whatever was published most recently.
 - **Prompt injection via tool metadata.** Server-supplied names, descriptions, and schemas end up in the model's prompt. Descriptions are length-capped (`mcp_max_description_chars`) and provenance-prefixed `[MCP:<server>]` so the model always sees where a tool came from. Treat a server you add as able to talk to your agent.
-- **Overbroad access.** Default safety is `caution`, a server-sent `destructiveHint` escalates to `dangerous` (never the reverse), per-server `tool_allowlist` narrows what registers, individual tools can be disabled in Capabilities → Tools, and canary sessions are denied MCP tools outright.
+- **Overbroad access.** Default safety is `caution`, a server-sent `destructiveHint` escalates to `dangerous` (never the reverse), per-server `tool_allowlist` narrows what registers and individual tools can be disabled in Capabilities → Tools.
 - **Credentials.** Secrets live only in `.env` and are referenced as `${VAR}` in `mcp_servers.json`; literal-looking tokens in config are rejected. Pernix never forwards its own auth token or provider keys to an MCP server.
 - **Network scope.** MCP URLs are operator-configured and not subject to the fetch tools' SSRF blocklist — that is deliberate (private, docker-network-local servers are a supported pattern), and it means adding a server URL is trusted input. Only a confirmed `mcp_add_server` call or an authenticated REST/UI action can add one.
 
 ---
 
-## Canary and Worker Checks
+## Worker Checks
 
-Per-session gates (`add_gate`) were removed. The shell check runner (`core/checks.py`) now runs only canary checks, declared in canary definitions, and worker checks. Check commands are held to the same policy as `bash`: the shell denylist in every `shell_security_mode`, `cwd` inside the workspace, `setsid` with the same rlimits, and a timeout that kills the whole process group. A check that policy refuses to run is recorded as a failure, not skipped.
+Per-session gates (`add_gate`), the canary suite and the shell check runner they shared were removed. Worker checks (`core/worker_checks.py`) run no commands: they look for the files a task named and compare the reply with tool results.
 
 ---
 

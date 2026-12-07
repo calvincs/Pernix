@@ -6,9 +6,9 @@ For the full list of changes by date, see [changelog.md](changelog.md). For DB s
 
 ---
 
-## Upcoming: reflect grade removed (unreleased)
+## Upcoming: reflect grade and canaries removed (unreleased)
 
-No migrations. Update and restart.
+Migration **v50** runs on startup. Update and restart.
 
 - **No model grades turns any more.** Every finished turn writes one
   post-mortem from worker checks and how the agent loop ended
@@ -28,11 +28,24 @@ No migrations. Update and restart.
   `sessions.reflect_attention` and `sessions.reflect_followup` notice
   categories, per-model and skill win/loss counting from post-mortems (and
   scout's `[MODEL ROUTING INTEL]` brief), and the Trust tab's grader-agreement
-  and outcome-source figures (`/api/trust` keeps canary stats only).
+  and outcome-source figures.
 - **Per-session gates are gone:** the `add_gate`, `list_gates` and
-  `remove_gate` tools, the turn-end gate hook, the `gates.done` event and the
-  gate check in `goal_complete`. `goal_complete` now runs no checks. Canaries
-  still declare and score their own checks.
+  `remove_gate` tools, the turn-end gate hook, the `gates.done` event, the
+  gate check in `goal_complete`, the gate runner and
+  `GET /api/sessions/{id}/gates`. `goal_complete` now runs no checks.
+- **The canary suite is gone:** `core/canary/`, `data/canaries/`, the
+  Self-checks and Trust tabs (the whole Self-tuning group of the Explorer),
+  `/api/canary/*`, `/api/trust`, the `canary_status` tool, the deploy and
+  model-swap sweeps, the `canary.*` notice categories and the `Self-check`
+  session type in the sidebar legend. Migration v50 deletes every canary
+  session with its messages, post-mortems and token usage, deletes the
+  `canary.*` notices, and drops the `canary_runs` and `gates` tables. The
+  worker-session, worker-manifest and dream-hypothesis retention sweeps
+  that ran inside the canary cleanup now run on every snooze cycle.
+- **Own workspace pages over http/https.** `http_get`, `browse_web` and the
+  `browser` tool answer `/workspace/...` and `/wsview/...` URLs on Pernix's
+  own address from the files the server serves for that URL, never from a
+  session's sandbox, and refuse anything outside the workspace.
 - **Shell reads of documents** (`cat`, `head`, `tail`, `sed -n`, `less`, `bat`
   of a `*.md` file) get the same source-stamp note as `file_read`.
 - **Removed settings** (ignored if still in `data/settings.json`):
@@ -43,7 +56,9 @@ No migrations. Update and restart.
   `reflect_json_mode`, `reflect_max_lessons`, `reflect_next_turn_grading`,
   `reflect_defer_idle_s`, `reflect_digest_max_chars_per_excerpt`,
   `reflect_retry_budget_cap_s`, `grader_holdout_enabled`,
-  `grader_holdout_schedule`, `gates_enabled`.
+  `grader_holdout_schedule`, `gates_enabled`, `canary_enabled`,
+  `canaries_dir`, `canary_retention_days`, `canary_purge_after_days`.
+  A `canary` key in `notify_tier_overrides` is dropped on the next save.
 
 ## Upgrading to 3.5.1
 
@@ -395,7 +410,7 @@ These are the upgrade points where something the user might have set up needs at
 
 - **Telos** (the operational question loop) is gone: the `telos_status` and `telos_ask` tools, `/api/telos/*`, the Explorer's Self-tuning → Goals tab, the Settings section, snooze Activity 16, the daily slow-loop job, the post-task hook and the `[TELOS]` line in the agent's current-state block. Every `telos_*` setting is removed; an old `data/settings.json` that still carries them loads fine (unknown keys are ignored). `data/telos/` is no longer read or written; move it aside or delete it. Old adaptive entries with `source: telos` stay in the (now retired) adaptive tables as history.
 - **Candor** (calibrated operational memory) is gone: the `predict_reliability`, `why_reliability` and `reliability_questions` tools, scout's `[OPERATIONAL INTEL]` brief, turn-end and memory-store emission, snooze Activity 12b and its adaptive routing-hint producer, dream's Candor evidence and `tool_pattern` hypotheses (a pending one expires with `method: candor_retired`), and the vendored wheel (`vendor/` is gone; `pip install -r requirements.txt` no longer installs `candor`). `http_get` no longer refuses domains with a poor logged fetch rate, and its `force` argument is gone (an old call that passes it still works; the argument is dropped). Settings removed: `candor_enabled`, `candor_scout_brief`, `candor_max_obs_per_turn`, `candor_store_dir`, `fetch_routing_enabled`, `fetch_routing_min_obs`, `fetch_routing_threshold`. `data/candor/` is no longer read or written; move it aside or delete it. Per-tool success and failure logging is unchanged: tool-message metadata, `post_mortems.tool_summary` and the scout's tool signals never went through Candor.
-- **The adaptive layer** (machine-written routing hints, prompt notes and policies, their proposal queue, trials and tripwire) is gone: `core/adaptive/`, `/api/adaptive/*`, the `adaptive_note`, `adaptive_proposals` and `adaptive_proposal_decide` tools, the Explorer's Self-tuning → Learning tab, the Settings section, snooze Activity 15, scout's routing hints and `search_adaptive` tool, reflect's `cited_policies`, refine's `adaptive_edits`, the canary post-batch probe, and the `adaptive.*` notice categories. Removed settings: every `adaptive_*` key, plus `canary_baseline_runs`, `canary_regression_delta` and `canary_post_batch_max` (stale keys in `data/settings.json` are ignored; a saved `adaptive` notification-tier override is dropped on the next save). **Before you upgrade**, if you want a readable record of the rules that were live, run `python scripts/export_adaptive_entries.py` (it writes `data/adaptive/ACTIVE-AT-RETIREMENT.md`; raw SQLite only, so it also works after the upgrade). The `adaptive_entries`, `adaptive_events`, `adaptive_batches` and `adaptive_proposals` tables and rows stay as history; data-only migration **v43** resolves any open `adaptive.*` bell row. What changes in behavior: Dream's validated contradiction and stale-memory findings still write their memory corrections (now directly, no proposal), while its tool-pattern and lesson findings are report-only; refine no longer proposes canaries at all (see **Canaries** below); the "N proposals wait for your decision" bell item counts skill proposals only and opens the Skills tab; `/api/trust` no longer returns `entries` or `trials`. The canary docs moved to [internals/canary.md](internals/canary.md).
+- **The adaptive layer** (machine-written routing hints, prompt notes and policies, their proposal queue, trials and tripwire) is gone: `core/adaptive/`, `/api/adaptive/*`, the `adaptive_note`, `adaptive_proposals` and `adaptive_proposal_decide` tools, the Explorer's Self-tuning → Learning tab, the Settings section, snooze Activity 15, scout's routing hints and `search_adaptive` tool, reflect's `cited_policies`, refine's `adaptive_edits`, the canary post-batch probe, and the `adaptive.*` notice categories. Removed settings: every `adaptive_*` key, plus `canary_baseline_runs`, `canary_regression_delta` and `canary_post_batch_max` (stale keys in `data/settings.json` are ignored; a saved `adaptive` notification-tier override is dropped on the next save). **Before you upgrade**, if you want a readable record of the rules that were live, run `python scripts/export_adaptive_entries.py` (it writes `data/adaptive/ACTIVE-AT-RETIREMENT.md`; raw SQLite only, so it also works after the upgrade). The `adaptive_entries`, `adaptive_events`, `adaptive_batches` and `adaptive_proposals` tables and rows stay as history; data-only migration **v43** resolves any open `adaptive.*` bell row. What changes in behavior: Dream's validated contradiction and stale-memory findings still write their memory corrections (now directly, no proposal), while its tool-pattern and lesson findings are report-only; refine no longer proposes canaries at all (see **Canaries** below); the "N proposals wait for your decision" bell item counts skill proposals only and opens the Skills tab; `/api/trust` no longer returns `entries` or `trials`. (The canary suite was removed later.)
 - **Toolmaker.** `create_tool`, `update_tool`, `list_custom_tools` and `restore_tool_packages` are removed. Leftover agent-written tool files (`core/tools/builtin/custom_*.py`, gitignored, so a pull leaves them in place) are **not loaded**: the server logs `legacy custom tool <name> ignored` and skips each one. Delete them when convenient. `install_package` still exists.
 - **Skillmaker.** The six skill-authoring tools are removed. Skills are files: edit them in Explorer → Capabilities → Skills, or let the agent write `data/skills/<name>/SKILL.md` with `bash`. Your existing skills load as before.
 - **Planning and feature evaluation.** `add_feature`, `mark_feature_passed`, `list_features` and `evaluate` are removed, along with the `eval_auto` hook. `data/registry.json` is no longer read or written; delete it if you like (`--rebuild` still cleans it up).
@@ -509,7 +524,7 @@ Two smaller defaults changed: `max_tool_rounds` is now **50** (was 10 — low en
 
 Nothing to do on upgrade: migrations v21–v25 run automatically at startup — v21 adds `cron_runs.fire_time` (claim-before-deliver scheduling), v22 the `gates` table, v23 `session_goals` plus `token_usage.goal_id`, v24 `canary_runs`, and v25 the `adaptive_*` tables. Every new feature is behind a flag that defaults **off** (`gates_enabled`, `goals_enabled`, `heartbeats_enabled`, `session_kernel_enabled`, `canary_enabled`, `adaptive_enabled`; semantic retrieval activates only when `embedding_model` is set), so behavior is unchanged until you opt in. The new OpenAI-compatible provider likewise stays invisible until `OPENAI_API_KEY` is set.
 
-(The adaptive layer was retired in 3.2; see [What's gone in 3.2](#whats-gone-in-32). The canary suite is described in [internals/canary.md](internals/canary.md).)
+(The adaptive layer was retired in 3.2; see [What's gone in 3.2](#whats-gone-in-32). The canary suite was removed later; see [Upcoming](#upcoming-reflect-grade-and-canaries-removed-unreleased).)
 
 ### 2026-07 — RLM (recursive processing) add-on, off by default
 

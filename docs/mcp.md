@@ -77,8 +77,6 @@ Three equivalent ways:
   scout can also point at one in the first turn's briefing. With
   `scout_first_turn_only = false`, scout-recommended MCP tools enter the
   turn's schema directly, as before.
-- **Sessions**: canary sessions never call MCP tools (external side effects
-  in synthetic runs).
 - **Results**: text comes back inline; images/audio are saved under
   `workspace/mcp/<server>/` (view images with `view_image`); huge outputs go
   through the normal truncation + kernel-binding machinery.

@@ -371,8 +371,9 @@ same turn record:
 - **Act** — the turn's tool calls, errors first, then the token bill. A
   `cost_estimate` of `null` prints *nothing*: an unpriced local model has no
   cost, which is not a cost of zero.
-- **Verify** — the `reflect` chain with its verdict chips, then the `eval`
-  gates with their commands, exit codes and folded output tails.
+- **Verify** — the `reflect` chain with its verdict chips, then any `eval`
+  gate rows (written before gates were removed) with their commands, exit
+  codes and folded output tails.
 - **Remembers** — compactions and notices. Omitted entirely when there are
   none.
 
@@ -582,7 +583,7 @@ The panel has two tabs (`role="tablist"`, arrow keys move between them):
 
 A row's `link` becomes an Open button: a session opens through the same
 `selectSession` the session chip uses; a tab opens its owner —
-`openFilePanel({tab})` for `learning` (→ the Self-tuning group; rows from before 3.2), `canary`, `skills`,
+`openFilePanel({tab})` for `skills`,
 `jobs`, `mcp` and `dream` (→ `memory`), `openSettings()` for `settings`.
 
 `notifications.js` raises an OS notification for a `dialog.notification`

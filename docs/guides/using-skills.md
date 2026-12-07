@@ -107,7 +107,7 @@ recovered with **Roll back**. Applications made before exact backup tracking was
 introduced require manual restoration; Pernix will not guess which old backup
 belongs to them. If a backup cannot be created, the skill is left unchanged.
 
-A `verify:` block in `SKILL.md` used to become a managed canary (`skill--<name>`). Since 3.2 nothing syncs those blocks into the canary suite (the canary maintenance sweep that did is gone); a block in an old skill is harmless and ignored. See [../authoring/writing-skills.md](../authoring/writing-skills.md).
+A `verify:` block in `SKILL.md` used to become a managed canary (`skill--<name>`). Since 3.2 nothing syncs those blocks, and the canary suite itself is gone; a block in an old skill is harmless and ignored. See [../authoring/writing-skills.md](../authoring/writing-skills.md).
 
 ---
 

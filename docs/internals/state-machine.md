@@ -213,7 +213,7 @@ Three ways a request lands in a session:
 
 When the turn finishes, `_process_pending()` (`manager.py:2359`) drains the next queued message under the same lock.
 
-Note: `manager.prompt()` also **cancels snooze** (`manager.py:963`: `get_snooze().request_cancel()`) — user work preempts background consolidation, except for snooze-transparent sessions (`SNOOZE_TRANSPARENT_TYPES = {"canary"}`, `core/snooze.py:57`), which coexist with snooze by design and must not cancel the cycle they're part of.
+Note: `manager.prompt()` also **cancels snooze** (`manager.py:963`: `get_snooze().request_cancel()`) — user work preempts background consolidation.
 
 ### 1.3 Full turn timeline (with every phase)
 

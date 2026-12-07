@@ -11,8 +11,8 @@ restart. Each is useful alone; the last section explains how they compose
 into an autonomous task.
 
 Per-session deterministic gates (`add_gate` / `list_gates` / `remove_gate`,
-`gates_enabled`) were removed. The shell check runner they used lives on in
-`core/checks.py` for canary scoring and worker checks only.
+`gates_enabled`) were removed, and so was the shell check runner they used.
+`core/checks.py` keeps only the result type worker checks report through.
 
 ## The tool-call gate
 
@@ -273,17 +273,16 @@ Every turn on a `normal` or `cron` session opens with a
 `core/context/compiler.py`, gated on `turn_ledger_enabled`, on by default):
 workers and background jobs that finished since the agent last looked, the
 failed check on the agent's *own* previous turn, if it had one, questions it asked that are
-still open, canary regressions, platform restarts. It is delta-based and
+still open, platform restarts. It is delta-based and
 silent when nothing changed — a quiet system renders nothing, and the block
-is the empty string when the setting is off. Canary sessions never see it
-(platform state leaking into a synthetic measurement turn would contaminate
-it); worker sessions stay lean by design; Dream and RLM views take no turns.
+is the empty string when the setting is off. Worker sessions stay lean by
+design; Dream and RLM views take no turns.
 
 The `agent_state` tool (`core/extensions/session_tools/__init__.py`) is the
 on-demand companion for everything the ledger doesn't push automatically:
 one call answers what used to take several separate lookups — work in
 flight (sessions, background jobs, RLM runs), this session's recent turn
-verdicts, recent notifications, recent canary gate-fails, cron health and memory-store size.
+verdicts, recent notifications, cron health and memory-store size.
 `data/workspace/SYSTEM-MAP.md` (`core/context/system_map.py`, regenerated at
 every boot) goes deeper still: the real schema of the tables the agent is
 likely to query, the data-directory layout, and the live FastAPI route
@@ -303,10 +302,6 @@ a legitimate block. The push-notification path alerts you, the goal stays
 `active`, and work resumes when you answer. During an active goal the agent
 is guided to prefer `notify_user` for progress reports and reserve `ask_user`
 for genuine decisions.
-
-The [canary suite](canary.md) is built to coexist with this:
-canary sweeps are snooze-transparent and workspace-isolated, so an overnight
-autonomous goal and a post-deploy sweep can share the box.
 
 ## Settings
 

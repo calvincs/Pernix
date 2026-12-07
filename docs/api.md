@@ -66,15 +66,15 @@ Where the session's text goes: each model endpoint with its host and whether it 
 
 ### List Sessions
 ```
-GET /api/sessions?limit=50&offset=0&archived=false&exclude_types=canary,worker
+GET /api/sessions?limit=50&offset=0&archived=false&exclude_types=cron,worker
 ```
 One page of sessions, most recent first. Alongside `items`/`count`/`spaces` the response carries `total` (every session in the population being listed) and `has_more` (`offset + limit < total`) — the pair is what lets a client offer the page *behind* the one it is showing instead of stopping at a recency horizon. `has_more` is measured against the requested window rather than the rows returned, because space sessions are unioned back in past that horizon and can make a page longer than `limit`.
 
 **Archived sessions are absent by default** — leaving this list is what archiving *is*. `?archived=1` returns the same shape over that set instead, and `total`/`has_more` then count only it. Both answers also carry `archived_count` (how many sessions are archived in total) so a client can offer "Archived (N)" without a second round trip, and `archived` (which population it just returned). The archived page does **not** union space sessions back in: an archived session has left its space group.
 
-**`exclude_types`** is a comma-separated list of session types to leave out of the page entirely: `normal`, `worker`, `cron`, `rlm`, `snooze`, `canary`. Unknown names are ignored rather than rejected, and the applied list comes back as `excluded_types`. The filter is applied in SQL *before* the `LIMIT` — including in the never-roll-off space union — so the page **refills** with what is left rather than merely getting shorter, and `total`/`has_more` count the same narrowed population. This is what keeps a machine-heavy instance usable: where the 500 most recently updated sessions are mostly canary self-checks, workers and cron runs, excluding those types is the difference between a third of the user's chats fitting on page one and all of them. It works on `?archived=1` too.
+**`exclude_types`** is a comma-separated list of session types to leave out of the page entirely: `normal`, `worker`, `cron`, `rlm`, `snooze`. Unknown names are ignored rather than rejected, and the applied list comes back as `excluded_types`. The filter is applied in SQL *before* the `LIMIT` — including in the never-roll-off space union — so the page **refills** with what is left rather than merely getting shorter, and `total`/`has_more` count the same narrowed population. This is what keeps a machine-heavy instance usable: where the 500 most recently updated sessions are mostly canary self-checks, workers and cron runs, excluding those types is the difference between a third of the user's chats fitting on page one and all of them. It works on `?archived=1` too.
 
-Both answers also carry **`type_counts`** — how many *live* sessions wear each type, over the whole unfiltered, unarchived population, e.g. `{"normal": 310, "worker": 47, "cron": 33, "rlm": 23, "snooze": 14, "canary": 277}`. It is deliberately *not* narrowed by `exclude_types`: a client offering the filter has to keep naming what it is hiding, or the control that turns a type back on reads zero. The six known types are always present; a type this build does not recognise is reported under its own name.
+Both answers also carry **`type_counts`** — how many *live* sessions wear each type, over the whole unfiltered, unarchived population, e.g. `{"normal": 310, "worker": 47, "cron": 33, "rlm": 23, "snooze": 14}`. It is deliberately *not* narrowed by `exclude_types`: a client offering the filter has to keep naming what it is hiding, or the control that turns a type back on reads zero. The six known types are always present; a type this build does not recognise is reported under its own name.
 
 ### Get Session (with messages)
 ```
@@ -217,7 +217,7 @@ Bulk-deletes stale ordinary sessions. All three keys are optional and shown with
 
 A **candidate** is a session that is all of: `session_type` `normal`, not pinned, not in a space, and last updated before the cutoff. The scan covers the whole table, not a recency window. The newest `keep_min` candidates are always kept; the rest are deleted (or, with `dry_run: true`, only counted).
 
-Sessions older than the cutoff that are *not* candidates are counted under `skipped`, each one under the first rule that spared it — `other_types`, then `pinned`, then `in_space`. Typed sessions (canary, worker, cron, rlm, snooze) are never purged here; each has its own retention horizon.
+Sessions older than the cutoff that are *not* candidates are counted under `skipped`, each one under the first rule that spared it — `other_types`, then `pinned`, then `in_space`. Typed sessions (worker, cron, rlm, snooze) are never purged here; each has its own retention horizon.
 
 Response (identical shape in both modes):
 ```json
@@ -744,7 +744,7 @@ Returns `{"status": "healthy", ...}` with the release version, build id, current
 
 | Key | Meaning |
 |---|---|
-| `sessions_active` | Sessions doing work right now — a turn running, scouting, compacting, finalizing, or holding a background task. Canary sessions are never counted. |
+| `sessions_active` | Sessions doing work right now — a turn running, scouting, compacting, finalizing, or holding a background task. |
 | `sessions_loaded` | Sessions held in memory, busy or not. A session stays loaded for about 30 minutes after its last turn before the reaper drops it, so this is a memory figure, not a load figure. |
 
 `sessions_active` is always ≤ `sessions_loaded`. Watch the first for load and the second for footprint; a large gap just means recent conversations have not been reaped yet.
@@ -1036,7 +1036,7 @@ GET    /api/jobs/events       SSE stream of job events
 
 ---
 
-## Goals & Gates
+## Goals
 
 Read-side surfaces for the [autonomy substrate](internals/autonomy.md). Goals are created by the agent's `goal_create` tool when `goals_enabled` is on; these endpoints let clients inspect them. Per-session gates and their tools were removed.
 
@@ -1046,66 +1046,11 @@ GET /api/sessions/{session_id}/goal
 ```
 Returns `{"goal": null}` when the session has no active goal, otherwise the goal row (objective, status, budgets, continuation counters) plus live `tokens_used` (worker spend included).
 
-### List the Session's Gates
-```
-GET /api/sessions/{session_id}/gates
-```
-Returns the check rows stored on the session (canary checks, `scope='canary'`): name, command, watch paths, scope, enabled state.
-
----
-
-## Canary Suite
-
-Golden-task canaries — see [internals/canary.md](internals/canary.md). Listing works even when `canary_enabled` is off; triggering a run requires it on.
-
-### List the Suite
-```
-GET /api/canary
-```
-Returns `enabled` and every canary definition (name, tags, `covers`, `flaky`, `generated`, gate names, timeout, `last_reviewed`) with per-task stats over the retention window (`runs`, `passed`, `last_run` including its `outcome`).
-
-### List Runs
-```
-GET /api/canary/runs?task=&batch_id=&limit=50
-```
-Run history, newest first (limit clamped to 500). Filter by task name, or by `batch_id` for rows written before 3.2, when post-batch sweeps of the retired adaptive layer tagged their runs with one.
-
-### Trigger a Run
-```
-POST /api/canary/run
-```
-```json
-{ "name": "fix-failing-test" }
-```
-Queues one canary by name, or a **full sweep** (every canary, recorded as trigger `manual`, reported with one notice) with `"name": "*"`. Returns `{"queued": ...}`; `400` when `canary_enabled` is off, `404` for an unknown name.
-
-### Create a Canary
-```
-POST /api/canary
-```
-```json
-{ "raw": "---\nname: my-canary\nprompt: ...\ngates: [...]\n---\nnotes" }
-```
-Raw `CANARY.md` text (or a structured spec: `name`, `prompt`, `gates`, optional `files`/`tags`/`timeout`). Validated by a parse round-trip; gate commands are checked against the allowlist proof and the verdicts returned as `warnings` — advisory, never a blocker. `400` on invalid content or a duplicate name.
-
-### Read / Edit / Review / Retire
-```
-GET    /api/canary/{name}            → full definition + raw_content
-PUT    /api/canary/{name}            {"raw": "..."} — replace, validated; the frontmatter name must match
-POST   /api/canary/{name}/reviewed   → bumps last_reviewed to today
-DELETE /api/canary/{name}            → moves to .retired/ (purged after canary_purge_after_days — reversible until then)
-```
-
-The canary suite emits no SSE events: poll the endpoints above. Its only push signal is a row in the notifications feed.
+The gates endpoint (`GET /api/sessions/{session_id}/gates`), the canary suite's `/api/canary/*` endpoints and `GET /api/trust` were removed with the canary suite.
 
 The adaptive layer's `/api/adaptive/*` endpoints were removed in 3.2 with the layer itself; its tables stay in the database as history.
 
 ---
-
-## Trust
-
-`GET /api/trust` returns canary diagnostics only. The grader-agreement figure,
-the outcome-source mix and the nightly grader hold-out were removed.
 
 ## MCP Servers
 

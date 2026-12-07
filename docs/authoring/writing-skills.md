@@ -232,7 +232,7 @@ verify:
   timeout: 300
 ```
 
-**Ignored since 3.2.** A `verify:` block used to be materialised as a managed canary named `skill--<name>` and fed the automatic skill rollback; both were removed in 3.2, so the block is parsed and ignored. To test a skill behaviourally, write a canary for it by hand (see `youtube-captions-digest` in [canary.md](../internals/canary.md)).
+**Ignored since 3.2.** A `verify:` block used to be materialised as a managed canary named `skill--<name>` and fed the automatic skill rollback; both were removed in 3.2, so the block is parsed and ignored. The canary suite has since been removed too.
 
 ### How a skill improves itself (refine + self-healing)
 

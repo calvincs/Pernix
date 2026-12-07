@@ -95,7 +95,7 @@ Context is **auto-managed by default** (`context_auto`): the harness reads each 
 | `compaction_keep_tokens` | `51000` | How many tokens to preserve verbatim after compaction. Recent messages and tool results are kept. |
 | `context_critical_threshold` | `0.85` | Show a visual warning in the UI when context fills to this fraction. |
 | `max_inline_attach_bytes` | `33554432` (32 MB) | Ceiling on the total base64 attachment bytes inlined into a single compile. Past it, the oldest attachments fall back to text markers. 32 MB fits audio (a 19 MB WAV expands to ~25 MB base64). |
-| `turn_ledger_enabled` | `true` | The `[SINCE YOUR LAST TURN]` block in the volatile tail: a delta of what changed since the agent's previous turn — finished workers/jobs/RLM runs, its previous turn's failed check, if any, open questions, canary regressions, platform restarts/updates. Normal and cron sessions only (canaries excluded by isolation, workers stay lean). Renders nothing when nothing changed; `false` makes the tail byte-identical to the pre-ledger shape. |
+| `turn_ledger_enabled` | `true` | The `[SINCE YOUR LAST TURN]` block in the volatile tail: a delta of what changed since the agent's previous turn — finished workers/jobs/RLM runs, its previous turn's failed check, if any, open questions, platform restarts/updates. Normal and cron sessions only (workers stay lean). Renders nothing when nothing changed; `false` makes the tail byte-identical to the pre-ledger shape. |
 
 ### View pruning
 
@@ -224,19 +224,6 @@ The long-running-autonomy substrate: persistent cross-turn goals with budgets an
 | `kernel_max_concurrent` | `3` | Live kernels across all sessions; beyond the cap the least-recently-used idle kernel is snapshotted and reaped. |
 | `large_result_bind_threshold` | `20000` | Tool results larger than this (chars) are loaded into the kernel as `tool_result_<n>` variables, with only a head/tail stub in context. Applies to every tool except `repl`, `rlm_process`, and the conversational ones. |
 | `kernel_rss_warn_bytes` | `4294967296` | Kernel RSS above this (4 GB) appends a memory-watermark warning to cell results, so the agent sees the pressure before the hard 8 GB rlimit kills the process. |
-
----
-
-## Canary Suite
-
-Golden-task canaries: canned tasks with deterministic gates, run headlessly through the full pipeline (scout → agent → canary checks → turn close) in isolated, tool-allowlisted temp workspaces. **Change-driven**: the whole suite runs after a deploy or a model swap, and any canary runs when you press Run — never on a schedule. Zero rows, zero behavior change while off. Toggles live in Settings → Autonomy & idle work → Canary Suite; runs and full CRUD (create, edit, retire) surface in the Explorer's Self-tuning → Self-checks tab. How it works: [internals/canary.md](internals/canary.md).
-
-| Setting | Default | Description |
-|---|---|---|
-| `canary_enabled` | `false` | Master switch for the suite: sweeps (after a deploy, after a model swap, or on Run), the read-only `canary_status` tool, and the run endpoint. |
-| `canaries_dir` | `data/canaries` | Directory scanned for `<name>/CANARY.md` task definitions. |
-| `canary_retention_days` | `30` | Age after which Snooze prunes `canary_runs` rows and their sessions. |
-| `canary_purge_after_days` | `30` | Retired canaries (`DELETE /api/canary/{name}`) sit in `.retired/` this long before snooze retention deletes them — the undo window. |
 
 ---
 
@@ -437,7 +424,7 @@ Esc cancels a recording without transcribing.
 | `vapid_public_key` | *(auto-generated)* | VAPID public key shared with service worker subscriptions. |
 | `vapid_subject` | `mailto:admin@localhost` | VAPID subject identifying the push sender. Must be a real contact: a `mailto:` address or an `https:` URL. Not localhost — Apple's push service rejects placeholder subjects, so the default silently breaks push to iPhones and iPads. |
 | `notify_tiers_enabled` | `true` | Tiered notifications. Every notice has a category, and each category one tier: `interrupt` (bell badge + phone push), `bell` (quiet item, never a buzz), `log` (activity log only), `drop` (not recorded). `false` is the kill switch: every notice goes back to the old bell with its old urgency and channels. |
-| `notify_tier_overrides` | `{}` | Per-area or per-category tier: `{"canary": "drop", "jobs.test_failed": "interrupt"}`. Keys are an area (`agent`, `external`, `sessions`, `jobs`, `canary`, `skills`, `review`, `dream`, `spaces`, `system`) or a full category name from `core/notices.py`; values are `interrupt`, `bell`, `log` or `drop`. A category override beats its area's. The API rejects (HTTP 400) unknown keys and tiers, except that a key in a retired area (`adaptive`) is dropped silently; `""` or `"default"` removes an entry. Empty = registry defaults, no tuning needed. Settings → Integrations → Notification tiers has one row per area. |
+| `notify_tier_overrides` | `{}` | Per-area or per-category tier: `{"dream": "log", "jobs.test_failed": "interrupt"}`. Keys are an area (`agent`, `external`, `sessions`, `jobs`, `skills`, `review`, `dream`, `spaces`, `system`) or a full category name from `core/notices.py`; values are `interrupt`, `bell`, `log` or `drop`. A category override beats its area's. The API rejects (HTTP 400) unknown keys and tiers, except that a key in a retired area (`adaptive`, `canary`) is dropped silently; `""` or `"default"` removes an entry. Empty = registry defaults, no tuning needed. Settings → Integrations → Notification tiers has one row per area. |
 | `push_urgency_floor` | `normal` | Web Push floor: only notifications at or above this urgency (`low`, `normal`, `high`, `urgent`) reach a phone. Agent questions always push. The in-app bell still shows everything. |
 | `notification_retention_days` | `30` | Notifications older than this are pruned (snooze Activity 11 + the maintenance 24h tier) — the bell is a recent-events surface, not an archive. `0` = keep forever. |
 
@@ -488,7 +475,7 @@ never swept; leaving the knobs set is what makes it happen on its own.
 
 | Setting | Default | Description |
 |---|---|---|
-| `workspace_tmp_retention_days` | `3` | Days a top-level entry of the agent's scratch folder `data/workspace/tmp/` (its `TMPDIR` for bash, jobs, terminals and gates) may go untouched before the snooze sweep deletes it. Judged by the newest mtime inside the entry; symlinks are unlinked, never followed. `0` never sweeps. Range 0–365. |
+| `workspace_tmp_retention_days` | `3` | Days a top-level entry of the agent's scratch folder `data/workspace/tmp/` (its `TMPDIR` for bash, jobs and terminals) may go untouched before the snooze sweep deletes it. Judged by the newest mtime inside the entry; symlinks are unlinked, never followed. `0` never sweeps. Range 0–365. |
 | `workspace_scratch_dirs` | `obscura-tmp` | Other top-level scratch folders in the workspace (comma-separated names, no paths), aged out like `tmp/` by the daily maintenance tier. |
 | `workspace_scratch_retention_days` | `14` | Days an entry in those folders may go untouched before it is deleted. `0` off. Range 0–365. |
 | `workspace_stale_venv_days` | `7` | Virtualenvs nested in workspace projects (a `.venv*` folder with a `pyvenv.cfg`, two or three levels down, such as `summaries/<id>/.venv-diar`) unchanged this long are deleted daily. The workspace's own top-level `.venv` is never touched. `0` off. |
@@ -530,7 +517,7 @@ is always something you ask for.
 
 **Session cleanup** permanently deletes old *plain chats*. Pinned sessions,
 anything filed in a space, and every automation session (workers, scheduled
-runs, canaries, idle work) are skipped — each of those has its own retention.
+runs, idle work) are skipped — each of those has its own retention.
 **Preview** asks the server exactly what it would delete and reports the count,
 what is being left alone and why, and the first few titles; **Prune now**
 re-runs that preview and names the number in the confirmation before deleting.

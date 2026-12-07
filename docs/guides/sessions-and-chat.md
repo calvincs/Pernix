@@ -86,7 +86,6 @@ Not every session in the sidebar is a chat you started. Each carries a colored d
 | **Worker** | A sub-agent spawned by another session. |
 | **Dream** | The idle-time introspection journal (see below). |
 | **Large-input** | A live view of one `rlm_process` run (internally: *RLM*), nested under the session that launched it (see below). |
-| **Self-check** | A canary run — only present once the canary suite is enabled. |
 
 Click a legend entry to hide or show that type — useful when scheduled runs start to crowd out your own threads. **Hiding a type changes what is fetched, not just what is drawn.** The list holds the 500 most recently updated sessions, and on an instance that runs canaries, workers and scheduled jobs, most of those 500 are machinery: switching a type off used to blank its rows and leave the page that much shorter, with your own older chats still stranded behind **Load older sessions**. Now the request itself leaves the type out, the page refills with what is left, and the count on the legend entry keeps naming the whole population so you can always switch it back on. The filter persists across reloads and applies to the archived group too.
 
