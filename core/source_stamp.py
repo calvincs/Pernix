@@ -1,0 +1,76 @@
+"""Pernix — source stamp on tool results that read the past.
+
+A document or a memory entry describes the state of things when it was
+written. Read back later, its present tense ("X is not yet exercised") is
+easy to repeat as if it were current. When a tool result is a read of a
+document (file_read of docs/*.md, or any file with a dated status header) or
+a memory recall, one line is appended to it saying when the source was
+written and to probe live state before stating it as current.
+
+Deterministic and small: no model, one line, appended to the tool result (the
+prompt prefix and tool list are untouched, like the lesson hints).
+"""
+
+from __future__ import annotations
+
+import re
+import time
+from datetime import date, datetime, timezone
+
+_MEMORY_TOOLS = frozenset({"recall", "deep_recall"})
+_DOC_PATH_RE = re.compile(r"(?:^|/)docs/(?:[^/]+/)*[^/]+\.md$", re.IGNORECASE)
+# "Status (2026-03-02): ...", "**Status:** 2026-03-02", "Last updated: 2026-03-02",
+# "Updated 2026-03-02", "Date: 2026-03-02" within the first lines of a file.
+_HEADER_RE = re.compile(
+    r"^\W{0,6}(?:status|last[ -]updated|updated|date|as of)\b[^\n]{0,40}?(\d{4}-\d{2}-\d{2})",
+    re.IGNORECASE | re.MULTILINE,
+)
+_HEADER_LINES = 30
+_DATE_RE = re.compile(r"\b(20\d{2}-\d{2}-\d{2})\b")
+_EPOCH_RE = re.compile(r"@(1\d{9})\b")
+
+
+def _parse(d: str) -> date | None:
+    try:
+        return datetime.strptime(d, "%Y-%m-%d").date()
+    except ValueError:
+        return None
+
+
+def _when(d: date | None, today: date) -> str:
+    if d is None:
+        return "at an earlier date"
+    days = (today - d).days
+    if days <= 0:
+        return f"on {d.isoformat()}"
+    return f"on {d.isoformat()} ({days} day{'s' if days != 1 else ''} ago)"
+
+
+def _line(kind: str, when: str) -> str:
+    return (
+        f"Note: this {kind} was written {when}; it describes the past. "
+        "Probe live state before stating it as current."
+    )
+
+
+def stamp(tool_name: str, args: dict | None, content: str, now: float | None = None) -> str:
+    """The note line for this tool result, or "" when it reads nothing dated."""
+    if not content:
+        return ""
+    today = datetime.fromtimestamp(now if now is not None else time.time(), timezone.utc).date()
+    if tool_name == "file_read":
+        path = str((args or {}).get("path") or "")
+        head = "\n".join(content.splitlines()[:_HEADER_LINES])
+        m = _HEADER_RE.search(head)
+        if m:
+            return _line("document", _when(_parse(m.group(1)), today))
+        if _DOC_PATH_RE.search(path):
+            dates = [d for d in (_parse(x) for x in _DATE_RE.findall(head)) if d and d <= today]
+            return _line("document", _when(max(dates) if dates else None, today))
+        return ""
+    if tool_name in _MEMORY_TOOLS:
+        found: list[date] = [datetime.fromtimestamp(int(e), timezone.utc).date() for e in _EPOCH_RE.findall(content)]
+        found += [d for d in (_parse(x) for x in _DATE_RE.findall(content)) if d]
+        found = [d for d in found if d <= today]
+        return _line("memory", _when(max(found) if found else None, today))
+    return ""
