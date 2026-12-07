@@ -168,7 +168,8 @@ def grader_agreement(since_iso: str | None = None) -> dict:
     Returns {"agreement": float, "n": int}. With no signals yet the answer is
     an honest zero over n=0; read the share only once n is worth reading.
     """
-    rows = db.post_mortems_with_user_signal(since_iso)
+    # An 'unchecked' row claimed no outcome, so it neither agrees nor disagrees.
+    rows = [r for r in db.post_mortems_with_user_signal(since_iso) if r.get("verdict") != "unchecked"]
     n = len(rows)
     if not n:
         return {"agreement": 0.0, "n": 0}

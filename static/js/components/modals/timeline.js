@@ -912,7 +912,7 @@ function _buildActRow(call) {
 
 // --- Verify ------------------------------------------------------------
 
-const _VERDICT_CLASS = { pass: 'tl-chip-pass', retry: 'tl-chip-retry', escalate: 'tl-chip-escalate' };
+const _VERDICT_CLASS = { pass: 'tl-chip-pass', retry: 'tl-chip-retry', escalate: 'tl-chip-escalate', unchecked: 'tl-chip' };
 
 function _verifyCard(turn) {
     const reflects = turn.reflect || [];

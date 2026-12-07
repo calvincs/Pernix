@@ -413,6 +413,6 @@ def test_a_thumb_that_landed_before_the_turn_close_rides_on_it():
     db.upsert_message_feedback(sid, aid, "down", "not it")
     close_turn(sid, attempt=1, gate_results=[], termination_reason="complete", turn_user_msg_id=uid)
     pm = db.list_post_mortems(session_id=sid)[0]
-    assert pm["verdict"] == "pass"
+    assert pm["verdict"] == "unchecked"
     assert pm["user_signal"] == "down"
     assert pm["outcome_source"] == "user"

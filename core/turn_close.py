@@ -40,8 +40,8 @@ def derive_outcome(
     failing gate or worker-check flag -> retry/agent (confidence 1.0)
     agent hit a hard wall              -> retry/agent (0.8)
     error / budget / compaction        -> escalate/env (1.0)
-    otherwise                          -> pass; verification 'verified' when a
-                                          gate or check passed, else 'unknown'
+    a gate or check passed             -> pass (1.0)
+    otherwise                          -> unchecked (0.0): no outcome claimed
     """
     from core.gates import failing
     from core.reflect import Deliverable, ReflectResult
@@ -74,12 +74,17 @@ def derive_outcome(
         r.verification, r.verification_reason = "unknown", "the turn hit a hard wall"
     else:
         passed = sum(1 for g in gates if getattr(g, "passed", False)) + len(found)
-        r.verdict, r.failure_cause = "pass", "none"
-        r.confidence = 1.0 if passed else 0.5
-        r.verification = "verified" if passed else "unknown"
-        r.verification_reason = (
-            f"{passed} deterministic check(s) passed" if passed else "nothing deterministic to check"
-        )
+        if passed:
+            r.verdict, r.failure_cause, r.confidence = "pass", "none", 1.0
+            r.verification = "verified"
+            r.verification_reason = f"{passed} deterministic check(s) passed"
+        else:
+            # Nothing was checked: the row still exists (a thumb lands on it
+            # and the turn ledger anchors to it) but it claims no outcome.
+            # Every consumer reads 'unchecked' as neither a win nor a loss.
+            r.verdict, r.failure_cause, r.confidence = "unchecked", "none", 0.0
+            r.verification = "unknown"
+            r.verification_reason = "nothing deterministic to check"
         r.reasoning = r.verification_reason
     return r
 

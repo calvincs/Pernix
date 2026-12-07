@@ -85,6 +85,9 @@ def attribute(pm_row: dict) -> list[Attribution]:
     if scout_summary.get("from_fallback"):
         return []
 
+    # 'unchecked' (turn close found nothing to check) matches no branch
+    # below: it credits and blames no skill or model route. Tool counters
+    # read tool_summary and stay independent of the verdict.
     verdict = pm_row.get("verdict", "pass")
     failure_cause = pm_row.get("failure_cause", "none")
 
@@ -105,7 +108,7 @@ def attribute(pm_row: dict) -> list[Attribution]:
         confidence = float(pm_row.get("confidence") or 0.0)
     except (TypeError, ValueError):
         confidence = 0.0
-    if user_signal is None and confidence < 0.5 and verdict != "pass":
+    if user_signal is None and confidence < 0.5 and verdict in ("retry", "escalate"):
         return []
 
     attributions: list[Attribution] = []

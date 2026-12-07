@@ -4688,14 +4688,17 @@ def update_post_mortem_payload(pm_id: str, payload: dict) -> None:
 
 
 def post_mortem_outcome_counts(since_iso: str) -> dict:
-    """Graded turns in the window, split by what their outcome rests on."""
+    """Graded turns in the window, split by what their outcome rests on.
+    An 'unchecked' row without a thumb graded nothing and is left out."""
     counts = {"gate": 0, "llm": 0, "next_turn": 0, "user": 0}
     total = 0
     try:
         with connect_sessions() as conn:
             rows = conn.execute(
                 """SELECT COALESCE(outcome_source, 'llm') AS src, COUNT(*) AS n
-                   FROM post_mortems WHERE created_at >= ? GROUP BY src""",
+                   FROM post_mortems WHERE created_at >= ?
+                     AND (verdict != 'unchecked' OR user_signal IS NOT NULL)
+                   GROUP BY src""",
                 (since_iso,),
             ).fetchall()
     except sqlite3.Error as e:

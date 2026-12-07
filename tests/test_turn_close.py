@@ -32,7 +32,29 @@ def test_derive_outcome_from_code_checkable_evidence():
     assert derive_outcome([], None, "budget_exhausted").verdict == "escalate"
     assert derive_outcome([], None, "stuck_loop").verdict == "retry"
     r = derive_outcome([], None, "complete")
-    assert r.verdict == "pass" and r.verification == "unknown" and r.confidence == 0.5
+    assert r.verdict == "unchecked" and r.verification == "unknown" and r.confidence == 0.0
+
+
+def test_unchecked_turn_is_neither_a_win_nor_a_loss():
+    from core import synthesis
+    from core.metrics import grader_agreement
+    from core.turn_close import close_turn
+
+    sid, uid, aid = _turn()
+    payload_extra = {"bash": {"calls": 2, "failures": 0}}
+    close_turn(sid, attempt=1, gate_results=[], termination_reason="complete",
+               tool_summary=payload_extra, turn_user_msg_id=uid)
+    pm = db.list_post_mortems(session_id=sid)[0]
+    assert pm["verdict"] == "unchecked"
+    pm = {**pm, "payload_json": json.dumps({**json.loads(pm["payload_json"]),
+          "agent_model": "m", "scout_summary": {"recommended_skills": ["s"]}})}
+    attrs = synthesis.attribute(pm)
+    assert {a.signal_type for a in attrs} == {"tool"}  # no skill or model credit or blame
+    before = db.post_mortem_outcome_counts("1970-01-01")["graded"]
+    assert before == 0
+    db.stamp_post_mortem_user_signal(pm["id"], "down")
+    assert grader_agreement()["n"] == 0
+    assert db.post_mortem_outcome_counts("1970-01-01")["graded"] == 1
 
 
 def test_gate_row_feeds_synthesis_trust_and_thumbs():

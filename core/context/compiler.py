@@ -1082,7 +1082,7 @@ def _format_turn_ledger(snap: dict, anchor: str, sess: dict) -> str:
     # derived from deterministic checks only (core/turn_close.py); older
     # rows may still carry an LLM grade's strategy.
     lv = snap.get("last_verdict")
-    if lv and lv.get("verdict") and lv["verdict"] != "pass":
+    if lv and lv.get("verdict") in ("retry", "escalate"):
         lesson = ""
         strategy = ""
         try:
