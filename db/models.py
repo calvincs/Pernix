@@ -3802,7 +3802,7 @@ def mark_worker_abandoned(worker_id: str) -> None:
         )
 
 
-def list_prunable_worker_ids(cutoff_iso: str, horizon_iso: str) -> list[str]:
+def list_prunable_worker_ids(cutoff_iso: str, horizon_iso: str, hold_cap_iso: str) -> list[str]:
     """Worker ids whose transcript may be deleted, oldest first.
 
     Age was the whole test before this: `session_type = 'worker' AND
@@ -3827,6 +3827,12 @@ def list_prunable_worker_ids(cutoff_iso: str, horizon_iso: str) -> list[str]:
     the user at its transcript, and the sweep runs on every snooze cycle, so
     the worker's own age is not enough. The window for these workers opens
     once the parent has gone quiet too.
+
+    The parent hold is bounded: it covers only a worker last active at or
+    after ``hold_cap_iso``. A parent row can look busy for ever (a state that
+    was never settled, a chat that is opened once a month), and without the
+    bound each of its workers was kept for as long as it did. Past the cap a
+    worker is judged on its own again. The reference hold is not affected.
     """
     referenced = referenced_worker_ids()
     placeholders = ",".join("?" * len(_WORKER_STATES_AT_REST))
@@ -3839,14 +3845,24 @@ def list_prunable_worker_ids(cutoff_iso: str, horizon_iso: str) -> list[str]:
                         OR (COALESCE(w.state_v2, '') IN ({placeholders}, '')
                             AND (w.result_consumed_at IS NOT NULL OR w.abandoned_at IS NOT NULL))
                    )
-                   AND NOT EXISTS (
-                        SELECT 1 FROM sessions p
-                         WHERE p.id = w.parent_session_id
-                           AND (p.updated_at >= ?
-                                OR COALESCE(p.state_v2, '') NOT IN ({placeholders}, ''))
+                   AND (
+                        w.updated_at < ?
+                        OR NOT EXISTS (
+                            SELECT 1 FROM sessions p
+                             WHERE p.id = w.parent_session_id
+                               AND (p.updated_at >= ?
+                                    OR COALESCE(p.state_v2, '') NOT IN ({placeholders}, ''))
+                        )
                    )
                  ORDER BY w.updated_at""",
-            (cutoff_iso, horizon_iso, *_WORKER_STATES_AT_REST, cutoff_iso, *_WORKER_STATES_AT_REST),
+            (
+                cutoff_iso,
+                horizon_iso,
+                *_WORKER_STATES_AT_REST,
+                hold_cap_iso,
+                cutoff_iso,
+                *_WORKER_STATES_AT_REST,
+            ),
         ).fetchall()
     return [r["id"] for r in rows if r["id"] not in referenced]
 

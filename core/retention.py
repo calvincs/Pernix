@@ -215,6 +215,14 @@ def _worker_result_manifest(worker_id: str, workspace: Path) -> dict:
     }
 
 
+# How long past the transcript window a parent that still looks in use can
+# keep a worker. A parent is rarely active for more than a day, so a week
+# covers a paused or waiting task with room to spare; beyond it the parent's
+# state says more about a row nobody settled than about work in progress.
+# A constant on purpose: it is a bound on a hold, not a knob.
+WORKER_PARENT_HOLD_CAP_DAYS = 7
+
+
 async def prune_worker_sessions(retention_days: int | None = None) -> int:
     """Delete worker TRANSCRIPTS whose work has come to rest.
 
@@ -229,16 +237,20 @@ async def prune_worker_sessions(retention_days: int | None = None) -> int:
     ``list_prunable_worker_ids`` answers whether the work reached a resting
     place; this function makes the result durable before the transcript goes,
     and a failed archive cancels that deletion instead of being logged past.
+
+    A parent that is still in use holds its workers, for at most
+    ``WORKER_PARENT_HOLD_CAP_DAYS`` past the window.
     """
     days = max(int((retention_days if retention_days is not None else settings.worker_session_retention_days) or 0), 1)
     horizon = max(int(getattr(settings, "worker_abandoned_after_days", 180) or 0), days)
     now = datetime.now(timezone.utc)
     cutoff = (now - timedelta(days=days)).isoformat()
     horizon_cutoff = (now - timedelta(days=horizon)).isoformat()
+    hold_cap = (now - timedelta(days=days + WORKER_PARENT_HOLD_CAP_DAYS)).isoformat()
     workspace = Path(settings.workspace_dir)
 
     try:
-        ids = await asyncio.to_thread(db.list_prunable_worker_ids, cutoff, horizon_cutoff)
+        ids = await asyncio.to_thread(db.list_prunable_worker_ids, cutoff, horizon_cutoff, hold_cap)
     except Exception as e:
         logger.warning("Snooze worker-session cleanup failed: %s", e)
         return 0

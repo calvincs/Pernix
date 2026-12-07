@@ -51,6 +51,11 @@ Migrations **v50**, **v51** and **v52** run on startup. Update and restart.
   `canary.*` notices, and drops the `canary_runs` and `gates` tables. The
   worker-session, worker-manifest and dream-hypothesis retention sweeps
   that ran inside the canary cleanup now run on every snooze cycle.
+- **Worker transcripts and busy parents.** A parent that is mid-turn,
+  paused, waiting or recently active keeps its workers' transcripts, for at
+  most 7 days past `worker_session_retention_days`. After that a worker is
+  judged on its own (at rest and read, or past
+  `worker_abandoned_after_days`). The cap is fixed, not a setting.
 - **Own workspace pages over http/https.** `http_get`, `browse_web` and the
   `browser` tool answer `/workspace/...` and `/wsview/...` URLs on Pernix's
   own address from the files the server serves for that URL, never from a

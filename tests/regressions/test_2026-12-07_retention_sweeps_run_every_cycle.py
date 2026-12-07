@@ -18,6 +18,12 @@ more than it did. Two gaps in the selection:
 Pinned here: a live or recently active parent holds its workers, a quiet
 parent does not, and ledger rows outlive the hypothesis window while the
 rest of the terminal rows still go.
+
+3. The parent hold had no upper bound. A parent row left in a busy state, or
+   a chat opened once a month, kept every one of its workers for as long as
+   it looked that way. The hold now ends a fixed number of days past the
+   transcript window (WORKER_PARENT_HOLD_CAP_DAYS); after that the worker is
+   judged on its own.
 """
 
 from __future__ import annotations
@@ -67,8 +73,8 @@ async def test_a_live_parent_holds_its_workers(windows, state):
     from core.retention import prune_worker_sessions
 
     parent = _parent(state, idle_days=90)
-    worker = _read_worker(parent, idle_days=90)
-    assert db.list_prunable_worker_ids(_ago(30), _ago(180)) == []
+    worker = _read_worker(parent, idle_days=33)
+    assert db.list_prunable_worker_ids(_ago(30), _ago(180), _ago(37)) == []
     assert await prune_worker_sessions() == 0
     assert db.get_session(worker) is not None
 
@@ -77,11 +83,44 @@ async def test_a_recently_active_parent_holds_its_workers(windows):
     from core.retention import prune_worker_sessions
 
     parent = _parent("idle_ready", idle_days=2)
-    read_long_ago = _read_worker(parent, idle_days=90)
-    past_the_horizon = _read_worker(parent, idle_days=400, state="paused")
+    read_a_while_ago = _read_worker(parent, idle_days=33)
     assert await prune_worker_sessions() == 0
-    assert db.get_session(read_long_ago) is not None
-    assert db.get_session(past_the_horizon) is not None
+    assert db.get_session(read_a_while_ago) is not None
+
+
+@pytest.mark.parametrize("state", ["processing", "awaiting_workers", "awaiting_user", "paused", "idle_ready"])
+async def test_the_parent_hold_ends_at_its_cap(windows, state):
+    """A parent that looks in use, in any state or simply recent, stops
+    holding a worker once the worker is past the window plus the cap."""
+    from core.retention import WORKER_PARENT_HOLD_CAP_DAYS, prune_worker_sessions
+
+    assert 1 <= WORKER_PARENT_HOLD_CAP_DAYS <= 14
+    parent = _parent(state, idle_days=0)
+    inside_the_cap = _read_worker(parent, idle_days=30 + WORKER_PARENT_HOLD_CAP_DAYS - 1)
+    past_the_cap = _read_worker(parent, idle_days=30 + WORKER_PARENT_HOLD_CAP_DAYS + 1)
+    past_the_horizon = _read_worker(parent, idle_days=400, state="paused")
+    unread_past_the_cap = db.create_session(title="Unread worker", session_type="worker", parent_session_id=parent)
+    db.update_session(unread_past_the_cap, state_v2="idle_ready")
+    _backdate(unread_past_the_cap, 90)
+
+    assert await prune_worker_sessions() == 2
+    assert db.get_session(inside_the_cap) is not None
+    assert db.get_session(past_the_cap) is None
+    assert db.get_worker_manifest(past_the_cap) is not None
+    assert db.get_session(past_the_horizon) is None
+    # The cap ends the parent hold only. Work nobody read is still kept
+    # until the abandonment horizon.
+    assert db.get_session(unread_past_the_cap) is not None
+
+
+async def test_a_referenced_worker_outlives_the_cap(windows):
+    from core.retention import prune_worker_sessions
+
+    parent = _parent("awaiting_workers", idle_days=0)
+    worker = _read_worker(parent, idle_days=90)
+    db.update_session(parent, watched_worker_ids=f'["{worker}"]')
+    assert await prune_worker_sessions() == 0
+    assert db.get_session(worker) is not None
 
 
 async def test_a_quiet_parent_releases_its_workers(windows):
