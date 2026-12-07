@@ -224,41 +224,6 @@ def _graded_turn(verdict: str) -> tuple[str, int]:
     return sid, aid
 
 
-def test_a_thumb_stamps_the_grade_and_touches_no_entry_counters():
-    from core.feedback import apply_user_signal
-
-    db.delete_signal("adaptive_entry", "pol-old")
-    db.delete_signal("adaptive_entry", "hint-old")
-    sid, aid = _graded_turn("pass")
-
-    report = apply_user_signal(sid, aid, "down")
-
-    pm = db.list_post_mortems(session_id=sid)[0]
-    assert report["post_mortem_id"] == pm["id"]
-    assert report["applied"] == {} and report["entries"] == []
-    assert pm["user_signal"] == "down"
-    assert pm["outcome_source"] == "user"
-    assert db.get_signal("adaptive_entry", "pol-old") is None
-    assert db.get_signal("adaptive_entry", "hint-old") is None
-
-    apply_user_signal(sid, aid, None)
-    pm = db.list_post_mortems(session_id=sid)[0]
-    assert pm["user_signal"] is None
-    assert pm["outcome_source"] == "llm", "withdrawing a thumb restores the grade's own source"
-
-
-def test_a_thumb_on_an_ungraded_turn_is_still_recorded():
-    from core.feedback import apply_user_signal
-
-    sid, uid, last = _turn()
-    aid = [m["id"] for m in db.get_messages(sid) if m["role"] == "assistant"][0]
-
-    report = apply_user_signal(sid, aid, "down")
-
-    assert report["post_mortem_id"] is None
-    assert report["applied"] == {}
-
-
 # ---------------------------------------------------------------------------
 # /api/trust
 # ---------------------------------------------------------------------------
@@ -280,37 +245,8 @@ async def test_trust_answers_with_zeros_over_empty_tables():
     dashboard that 500s until the last of them lands cannot be used to watch
     them land."""
     assert await _trust() == {
-        "grader": {"agreement": 0.0, "n": 0},
-        "outcomes": {"by_source": {"gate": 0, "llm": 0, "next_turn": 0, "user": 0}, "graded_7d": 0, "user_turns_7d": 0},
         "canaries": {"contaminated_14d": 0, "runs_14d": 0, "fails_14d": 0},
     }
-
-
-async def test_trust_reports_the_outcome_mix_and_the_graders_report_card():
-    from core.feedback import apply_user_signal
-
-    sid, aid = _graded_turn("pass")
-    apply_user_signal(sid, aid, "down")  # the user disagrees with the grader
-    db.add_post_mortem(
-        session_id=sid,
-        attempt=1,
-        verdict="pass",
-        failure_cause="none",
-        confidence=0.9,
-        reflect_model="m",
-        reflect_latency_ms=1,
-        scout_viability=None,
-        execution_mode=None,
-        payload_json="{}",
-        outcome_source="next_turn",
-    )
-
-    body = await _trust()
-
-    assert body["outcomes"]["by_source"] == {"gate": 0, "llm": 0, "next_turn": 1, "user": 1}
-    assert body["outcomes"]["graded_7d"] == 2
-    assert body["outcomes"]["user_turns_7d"] == 1
-    assert body["grader"] == {"agreement": 0.0, "n": 1}
 
 
 # ---------------------------------------------------------------------------
@@ -320,72 +256,3 @@ async def test_trust_reports_the_outcome_mix_and_the_graders_report_card():
 # ---------------------------------------------------------------------------
 
 
-def test_a_grade_written_during_the_next_turn_is_not_the_next_turns_grade():
-    """Turn 1 is graded once turn 2's message arrives, so its post-mortem is
-    created inside turn 2's window. The window fallback exists for rows
-    written before turn anchors existed; an anchored row is never a match
-    for a different turn."""
-    sid, uid1, _ = _turn()
-    uid2 = db.add_message(sid, "user", "No, that's wrong. Try again.")
-    meta2 = json.dumps({"parent_user_msg_id": uid2})
-    aid2 = db.add_message(sid, "assistant", "Sorry, here it is.", metadata=meta2)
-    db.add_post_mortem(
-        session_id=sid,
-        attempt=1,
-        verdict="retry",
-        failure_cause="agent",
-        confidence=0.7,
-        reflect_model="m",
-        reflect_latency_ms=1,
-        scout_viability=None,
-        execution_mode=None,
-        payload_json=json.dumps({"turn_user_msg_id": uid1, "outcome_source": "next_turn"}),
-        outcome_source="next_turn",
-    )
-
-    assert db.latest_post_mortem_for_turn(sid, uid1)["verdict"] == "retry"
-    assert db.latest_post_mortem_for_turn(sid, uid2) is None, "turn 2 has no grade yet"
-    assert db.set_post_mortem_user_signal(sid, aid2, "down") is None
-    assert db.latest_post_mortem_for_turn(sid, uid1)["user_signal"] is None, "turn 1's grade is untouched"
-
-
-def test_a_thumb_before_synthesis_waits_for_synthesis():
-    """Correcting credit that was never handed out would count the thumb
-    twice once synthesis reads user_signal itself."""
-    from core.feedback import apply_user_signal
-
-    sid, uid, _ = _turn()
-    aid = [m["id"] for m in db.get_messages(sid) if m["role"] == "assistant"][0]
-    db.add_post_mortem(
-        session_id=sid,
-        attempt=1,
-        verdict="pass",
-        failure_cause="none",
-        confidence=0.8,
-        reflect_model="m",
-        reflect_latency_ms=1,
-        scout_viability=None,
-        execution_mode=None,
-        payload_json=json.dumps({"turn_user_msg_id": uid, "cited_policies": ["pol-y"]}),
-    )
-
-    report = apply_user_signal(sid, aid, "down")
-
-    assert report["applied"] == {}
-    pm = db.list_post_mortems(session_id=sid)[0]
-    assert pm["user_signal"] == "down" and pm["outcome_source"] == "user", "the stamp is what synthesis will read"
-
-
-def test_a_thumb_that_landed_before_the_turn_close_rides_on_it():
-    """The user reacts before the turn-close row is written: the row must
-    pick the thumb up, or the thumb never reaches a post-mortem."""
-    from core.turn_close import close_turn
-
-    sid, uid, last = _turn()
-    aid = [m["id"] for m in db.get_messages(sid) if m["role"] == "assistant"][0]
-    db.upsert_message_feedback(sid, aid, "down", "not it")
-    close_turn(sid, attempt=1, gate_results=[], termination_reason="complete", turn_user_msg_id=uid)
-    pm = db.list_post_mortems(session_id=sid)[0]
-    assert pm["verdict"] == "unchecked"
-    assert pm["user_signal"] == "down"
-    assert pm["outcome_source"] == "user"

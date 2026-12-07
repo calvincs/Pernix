@@ -1,9 +1,8 @@
-// Pernix — Trust tab (Explorer): is the learning loop measuring anything real?
+// Pernix — Trust tab (Explorer): canary self-check counts.
 //
-// The Self-checks tab shows the canary suite doing its job. It does not answer
-// the question underneath it — how much of what the grader concludes is
-// grounded in something that actually happened, and how much is the model
-// agreeing with itself.
+// It used to show grader agreement and where each turn's outcome came from.
+// Both left with the model grade: most turns are now 'unchecked', so there was
+// nothing real to count. What stays is whether the self-checks ran clean.
 //
 // So this tab is deliberately the plainest surface in the app: counts, in
 // sections, with no chart anywhere. A chart would invite reading a trend into
@@ -29,35 +28,10 @@ function section(title) {
     return el('div', { class: 'adaptive-section-title' }, [text(title)]);
 }
 
-function relTime(isoStr) {
-    if (!isoStr) return '';
-    let s = String(isoStr).replace(/\+00:00$/, 'Z');
-    if (!/[Z+-]\d{2}/.test(s)) s += 'Z';
-    const d = new Date(s);
-    if (isNaN(d.getTime())) return isoStr;
-    const sec = Math.floor((Date.now() - d.getTime()) / 1000);
-    if (sec < 60) return 'just now';
-    if (sec < 3600) return `${Math.floor(sec / 60)}m ago`;
-    if (sec < 86400) return `${Math.floor(sec / 3600)}h ago`;
-    return `${Math.floor(sec / 86400)}d ago`;
-}
-
 /** A count, however the server spelled "nothing here". */
 function num(value) {
     const n = Number(value);
     return Number.isFinite(n) ? n : 0;
-}
-
-/**
- * A share as a percentage. Agreement and hold-out accuracy are fractions
- * (0..1); a server that has already multiplied by 100 still reads correctly
- * because nothing above 1 can be a fraction.
- */
-function pct(value) {
-    if (value == null || value === '') return null;
-    const n = Number(value);
-    if (!Number.isFinite(n)) return null;
-    return `${Math.round((n <= 1 ? n * 100 : n))}%`;
 }
 
 /**
@@ -76,59 +50,9 @@ function stat(label, value, note = '') {
     ]);
 }
 
-function plural(n, one, many) {
-    return `${n} ${n === 1 ? one : many}`;
-}
-
 // ---------------------------------------------------------------------------
 // Sections
 // ---------------------------------------------------------------------------
-
-function graderSection(grader) {
-    const out = [section('Grader agreement')];
-    const n = num(grader.n);
-    const agreement = pct(grader.agreement);
-    out.push(stat(
-        'Reflect agrees with the user',
-        n ? (agreement ?? '—') : '—',
-        n
-            ? `over ${plural(n, 'turn', 'turns')} that carry both a verdict and a thumbs`
-            : 'no turn carries both a verdict and a thumbs yet',
-    ));
-
-    const holdout = grader.holdout;
-    if (holdout && typeof holdout === 'object') {
-        const parts = [];
-        if (holdout.n != null) parts.push(`${plural(num(holdout.n), 'fixture', 'fixtures')}`);
-        if (holdout.model) parts.push(String(holdout.model));
-        if (holdout.ran_at) parts.push(relTime(holdout.ran_at));
-        out.push(stat('Accuracy on graded cases', pct(holdout.accuracy) ?? '—', parts.join(' · ')));
-        if (holdout.total != null) {
-            out.push(stat('Whole-suite success', pct(holdout.success_rate) ?? '—', `${holdout.correct}/${holdout.total} correct · ${holdout.ungradable} ungradable`));
-            out.push(stat('Grading completion', pct(holdout.completion_rate) ?? '—', `${holdout.graded}/${holdout.total} graded`));
-        }
-    }
-    return out;
-}
-
-function outcomesSection(outcomes) {
-    const bySource = outcomes.by_source || {};
-    const user = num(bySource.user);
-    const nextTurn = num(bySource.next_turn);
-    const llm = num(bySource.llm);
-    const graded = num(outcomes.graded_7d);
-    const userTurns = num(outcomes.user_turns_7d);
-
-    return [
-        section('Where outcomes come from'),
-        // In the order the plan ranks them: a thumbs outranks the next
-        // message, which outranks the model's own verdict.
-        stat('You said so', user, 'an explicit thumbs on the answer'),
-        stat('Your next message', nextTurn, 'read as a correction, a repeat, or moving on'),
-        stat('Reflect said so', llm, 'the model grading its own turn'),
-        stat('Turns graded (7d)', graded, `out of ${plural(userTurns, 'turn you sent', 'turns you sent')}`),
-    ];
-}
 
 function canariesSection(canaries) {
     return [
@@ -163,9 +87,9 @@ export async function renderTrustTab(container) {
     }
 
     container.appendChild(tabGlossary(
-        'How much of the grading is grounded in something that happened: how '
-        + 'often the grader agrees with you, where each turn’s verdict came from, '
-        + 'and whether the self-checks stayed clean.',
+        'Whether the self-checks stayed clean. The grader-agreement and '
+        + 'outcome-source figures left with the model grade: most turns are '
+        + 'now unchecked, so they had nothing real to count.',
     ));
 
     container.appendChild(el('div', { class: 'adaptive-head' }, [
@@ -177,7 +101,5 @@ export async function renderTrustTab(container) {
         }, [icon('refresh', { size: 12 }), text('Refresh')]),
     ]));
 
-    for (const node of graderSection(data.grader || {})) container.appendChild(node);
-    for (const node of outcomesSection(data.outcomes || {})) container.appendChild(node);
     for (const node of canariesSection(data.canaries || {})) container.appendChild(node);
 }

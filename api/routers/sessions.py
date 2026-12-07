@@ -753,9 +753,8 @@ async def get_session_turns(session_id: str, before_turn: int = 0, limit: int = 
 # ---------------------------------------------------------------------------
 # Message feedback — the user's own verdict on a turn
 #
-# The one outcome in the loop nothing in the system authored, so it outranks
-# both the next-message reading and the reflect verdict. Writing it also
-# corrects the per-entry credit that verdict handed out (core/feedback.py).
+# Stored as message feedback only; it is no longer stamped onto post-mortems
+# (nothing reads a stamped verdict since the model grade was removed).
 # ---------------------------------------------------------------------------
 
 _FEEDBACK_SIGNALS = ("up", "down")
@@ -807,13 +806,6 @@ async def set_message_feedback(session_id: str, message_id: str, body: dict = {}
         stored = {"message_id": str(message_id), "signal": None, "note": ""}
     else:
         stored = await _asyncio.to_thread(db.upsert_message_feedback, session_id, message_id, signal, note)
-
-    # Ground truth beats self-grading: stamp the turn's post-mortem so
-    # synthesis reads the thumb over the verdict. Never fatal — the click is
-    # stored either way.
-    from core.feedback import apply_user_signal
-
-    await _asyncio.to_thread(apply_user_signal, session_id, message_id, signal)
 
     return {"message_id": stored["message_id"], "signal": stored["signal"], "note": stored.get("note") or ""}
 

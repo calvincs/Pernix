@@ -2563,15 +2563,9 @@ def trust_tab(browser):
     t = _settle(lambda: (lambda r: r if r and r["stats"] else None)(pg.evaluate(TRUST_JS)))
     t = t or pg.evaluate(TRUST_JS) or {}
     pg.screenshot(path=f"{shots}/{tag}-desktop-trust.png")
+    # Grader agreement and the outcome-source mix left with the model grade:
+    # an old payload that still carries them must not bring them back.
     want = [
-        ("Reflect agrees with the user", "72%"),
-        ("Accuracy on graded cases", "90%"),
-        ("Whole-suite success", "82%"),
-        ("Grading completion", "91%"),
-        ("You said so", "9"),
-        ("Your next message", "31"),
-        ("Reflect said so", "140"),
-        ("Turns graded (7d)", "180"),
         ("Runs", "44"),
         ("Failures", "1"),
         ("Contaminated", "0"),
@@ -2580,14 +2574,8 @@ def trust_tab(browser):
     notes = {s["label"]: s["note"] for s in t.get("stats", [])}
     check(
         "trust",
-        "m2: every /api/trust number renders, with its sample size beside it",
-        got == want
-        and "25 turns" in notes.get("Reflect agrees with the user", "")
-        and "10 fixtures" in notes.get("Accuracy on graded cases", "")
-        and "9/11 correct" in notes.get("Whole-suite success", "")
-        and "1 ungradable" in notes.get("Whole-suite success", "")
-        and "10/11 graded" in notes.get("Grading completion", "")
-        and "190 turns you sent" in notes.get("Turns graded (7d)", ""),
+        "m2: only the canary counts render; grader and outcome-source figures are gone",
+        got == want and "Contaminated" in notes,
         {"got": got, "notes": notes},
         "m2",
     )

@@ -230,29 +230,6 @@ def test_daily_logs_compress_and_separate_access_preserving_legacy(tmp_path):
     assert legacy.read_text() == "old history"
 
 
-def test_trust_panel_shows_coverage_and_whole_suite_success(tmp_path):
-    from tests.js_harness import NODE, run_js
-
-    if not NODE:
-        pytest.skip("node is required")
-    result = run_js(
-        r"""
-import { fns, mod, makeContext, run, report } from './sandbox.mjs';
-const {ctx} = makeContext({section: x=>x, stat: (label,value,note)=>({label,value,note}),
-    num: x=>Number(x||0), pct: x=>x==null?null:Math.round(x*100)+'%', relTime: x=>x});
-run(ctx, fns(['graderSection','plural'], mod('components/modals/trust.js')));
-ctx.grader = {holdout:{n:8,total:9,graded:8,correct:7,ungradable:1,accuracy:.875,success_rate:.7778,completion_rate:.8889}};
-report({rows:run(ctx, 'graderSection(grader)')});
-""",
-        tmp_path,
-    )
-    by_label = {row["label"]: row for row in result["rows"] if isinstance(row, dict)}
-    assert by_label["Whole-suite success"]["value"] == "78%"
-    assert "1 ungradable" in by_label["Whole-suite success"]["note"]
-    assert by_label["Accuracy on graded cases"]["value"] == "88%"
-    assert by_label["Grading completion"]["value"] == "89%"
-
-
 def test_job_reconciliation_pages_past_live_jobs(tmp_path, monkeypatch):
     from core.tools.builtin import jobs_tool
 
