@@ -147,6 +147,9 @@ Most locked settings are locked **unconditionally**: `POST /api/settings` reject
 | `shell_security_mode`, `shell_allowlist`, `shell_env_*` | Always | Prevents privilege escalation via shell settings |
 | `auto_approve_dangerous` | Always | Runtime-only: stripped on save and skipped on load, so neither the API nor `data/settings.json` can set it — the `--dangerous` startup flag is the only activation path |
 | `auth_token` | Always | Must use the dedicated `/regenerate` endpoint; cannot be set directly |
+| `mcp_stdio_enabled`, `trust_local_requests`, `cors_origins` | Always | Sandbox and access keys: a stdio MCP server runs commands on the host, trusting loopback skips the token, and an origin entry lets that site's pages call the API. Edit `data/settings.json` and restart |
+
+The lock covers the settings API and the browser. It is not a sandbox against an agent with a shell: an agent that can run commands can still edit `data/settings.json`.
 
 ---
 
@@ -270,7 +273,7 @@ The toolmaker extension (`create_tool` / `update_tool`) wrote model-authored Pyt
 MCP servers are third-party software the agent calls as tools ([mcp.md](mcp.md)). Once connected, a server's tools register as `mcp_<server>_<tool>` and flow through the same machinery as native tools — scout curation, the dangerous-tool gate, per-tool health metrics — nothing about MCP tools is exempt from the controls documented above. The threat model and its controls:
 
 - **Supply chain (stdio).** A stdio server entry is a command Pernix executes — arbitrary local code. `mcp_add_server` is `dangerous` (always confirmed), the Explorer add path is an explicit human action, and `mcp_stdio_enabled=false` turns stdio off entirely (remote-only mode). Pin versions in stdio commands (`npx -y pkg@1.2.3`): an unpinned `npx -y` runs whatever was published most recently.
-- **Prompt injection via tool metadata.** Server-supplied names, descriptions, and schemas end up in the model's prompt. Descriptions are length-capped (`mcp_max_description_chars`) and provenance-prefixed `[MCP:<server>]` so the model always sees where a tool came from. Treat a server you add as able to talk to your agent.
+- **Prompt injection via tool metadata.** Server-supplied names, descriptions, and schemas end up in the model's prompt. Descriptions are length-capped (1,024 chars, `MCP_MAX_DESCRIPTION_CHARS`) and provenance-prefixed `[MCP:<server>]` so the model always sees where a tool came from. Treat a server you add as able to talk to your agent.
 - **Overbroad access.** Default safety is `caution`, a server-sent `destructiveHint` escalates to `dangerous` (never the reverse), per-server `tool_allowlist` narrows what registers and individual tools can be disabled in Capabilities → Tools.
 - **Credentials.** Secrets live only in `.env` and are referenced as `${VAR}` in `mcp_servers.json`; literal-looking tokens in config are rejected. Pernix never forwards its own auth token or provider keys to an MCP server.
 - **Network scope.** MCP URLs are operator-configured and not subject to the fetch tools' SSRF blocklist — that is deliberate (private, docker-network-local servers are a supported pattern), and it means adding a server URL is trusted input. Only a confirmed `mcp_add_server` call or an authenticated REST/UI action can add one.

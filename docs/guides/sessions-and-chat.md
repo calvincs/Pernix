@@ -12,7 +12,7 @@ For the formal state machine and reaper rules, see [../internals/state-machine.m
 
 When you send a message, it goes through five phases:
 
-1. **Session accepts** — your message lands on the session queue. If a turn is already running, your message queues behind it (up to `max_pending_messages`, default 10).
+1. **Session accepts** — your message lands on the session queue. If a turn is already running, your message queues behind it (up to 50 messages).
 2. **Scout** plans the approach: searches memory, picks the skill, drafts a plan. By default the scout model runs only on the first real message of a session; later turns get a quick memory search instead. Runs on the Background role (`background_model`, small/fast). Visible in the State timeline as the `SCOUTING` phase of the turn, and readable in full under **Plan** in that turn's story.
 3. **Agent loop** executes the plan, streaming response tokens and tool calls. Runs on `llm_model` (your primary). Visible as `PROCESSING`.
 4. **Turn close** records the turn's outcome from worker checks and how the loop ended, with no model call. If a worker check fails, the turn re-runs up to 2 times (`reflect_max_retries`), reusing the same `turn_id` with a higher `retry_index`.
@@ -211,9 +211,9 @@ Ratings are per message and stored with the session. They are never asked for on
 
 ## Backpressure and the message queue
 
-A session is single-threaded — only one turn runs at a time. If you send messages while one is processing, they queue in `pending_messages`. The cap is `max_pending_messages` (default 10). In the UI a queued message keeps a chip above the composer until the agent reaches it, and the bubble itself carries a `×` that unqueues it while it is still waiting.
+A session is single-threaded — only one turn runs at a time. If you send messages while one is processing, they queue in `pending_messages`. The cap is 50 messages, a constant (`MAX_PENDING_MESSAGES`). In the UI a queued message keeps a chip above the composer until the agent reaches it, and the bubble itself carries a `×` that unqueues it while it is still waiting.
 
-If the queue fills, further submissions get rejected immediately with a `session.queue_full` SSE event. This is intentional — it prevents a runaway loop of submissions from piling up indefinitely. Adjust the cap if you have a use case that genuinely needs more headroom.
+If the queue fills, further submissions get rejected immediately with a `session.queue_full` SSE event. This is intentional — it prevents a runaway loop of submissions from piling up indefinitely.
 
 ---
 

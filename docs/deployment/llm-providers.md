@@ -187,7 +187,7 @@ If `auto_backup_failover` is off or `fallback_model` is empty, all three layers 
 
 `fallback_burn_alert_share` (default `0.25`) and `fallback_burn_min_tokens` (default `50000`) are a standing watch on the Backup role, born from a real incident: a wedged primary provider silently rerouted every call to the paid fallback for days before anyone noticed. Snooze checks the trailing 24h of `token_usage`; when `fallback_model`'s share of tokens reaches `fallback_burn_alert_share` and the window carried at least `fallback_burn_min_tokens`, one high-urgency notification fires per day naming the share and volume. It is watch-only — nothing about routing changes — and `fallback_burn_alert_share = 0` disables it.
 
-`provider_quota_cooldown_s` (default `600`) is a related guard at the router layer: once a provider 403s on an exhausted quota, failover *to* that model is refused for this many seconds, so a dead key can't mask the real error behind a doomed retry.
+A quota cooldown (600 s, the constant `PROVIDER_QUOTA_COOLDOWN_S`) is a related guard at the router layer: once a provider 403s on an exhausted quota, failover *to* that model is refused for this many seconds, so a dead key can't mask the real error behind a doomed retry.
 
 ---
 

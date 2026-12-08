@@ -90,14 +90,14 @@ by pretending the session is idle in any other sense.
 The default `continuation_budget` is 0: goals are user-driven unless you opt
 in.
 
-**Round-cap continuation is separate and always on.** Even with no goal
-active, a turn that hits the `max_tool_rounds` ceiling while healthy — tools
-ran, no error, no stuck repeat spiral — gets `round_cap_auto_continue`
-(default 1) fresh rounds and an extended LLM session-timeout budget, with a
-system message telling the model this is its last continuation and to wrap
-up honestly. This is what stops the 100-round ceiling from being the thing
-that ends deep work instead of the work itself; it composes with, but does
-not require, `continuation_budget`.
+**The round checkpoint is separate and always on.** Even with no goal
+active, a turn that reaches `max_tool_rounds` (default 500) while healthy —
+tools ran, no error, no stuck repeat spiral — gets a fresh window of rounds,
+with a transcript notice, and keeps going. It renews as often as the turn
+stays healthy, up to a hard ceiling of 5,000 rounds per turn
+(`MAX_ROUNDS_PER_TURN`, see [limits.md](limits.md)). This is what stops the
+round count from being the thing that ends deep work instead of the work
+itself; it composes with, but does not require, `continuation_budget`.
 
 **The forced follow-up nudge** catches the opposite failure: a turn that
 *ends* with no tool calls and a tail announcing work it never did ("Next,
@@ -149,7 +149,7 @@ What persists, and through what:
   context resets by construction.
 - **Across restarts** — idle or shutting-down kernels snapshot their
   namespace with `dill`, one variable at a time, to
-  `data/kernels/<sid>/` (capped by `kernel_snapshot_max_bytes`).
+  `data/kernels/<sid>/` (capped at 256 MiB, `KERNEL_SNAPSHOT_MAX_BYTES`).
   Unpicklable values (sockets, file handles) are skipped and reported. The
   first `repl` call after a restart revives the namespace and prepends
   `[kernel revived: N names restored, M skipped]`.
@@ -161,7 +161,7 @@ traceback aborts only the cell, never the kernel — iterative debugging is
 normal REPL use, not a tool failure.
 
 **Result binding** is the kernel's quiet superpower. When any tool returns
-more than `large_result_bind_threshold` chars (default 20,000), the full
+more than 20,000 chars (`LARGE_RESULT_BIND_THRESHOLD`), the full
 payload is loaded into the kernel as `tool_result_<n>` and spilled to a
 sidecar file under `data/kernels/<sid>/payloads/`, while the model sees only
 a head/tail stub (2,000 chars / 800 chars) plus
@@ -185,10 +185,12 @@ The agent slices megabytes with code instead of re-reading them into context
 — which is exactly what keeps a many-hour goal from drowning in its own tool
 output.
 
-Lifecycle: kernels idle-reap (with snapshot) after `kernel_idle_seconds`
-(1500 s — deliberately below the 1800 s session reap, so a kernel never
-outlives its session as an orphan process), and at most
-`kernel_max_concurrent` (3) are alive at once, LRU-reaped beyond that.
+Lifecycle: kernels idle-reap (with snapshot) after 1,500 s
+(`KERNEL_IDLE_SECONDS`, deliberately below the 1800 s session reap, so a
+kernel never outlives its session as an orphan process). The live-kernel cap
+follows the worker limit: `max_concurrent_workers` + 2, at least 3. Beyond it
+the least recently used idle kernel is reaped; a kernel whose session is
+mid-turn is never evicted.
 `GET /api/kernel/status` shows live counts.
 
 ## Background jobs — compute that outlives the turn
@@ -204,10 +206,9 @@ timeout. With `jobs_enabled` (default **on**), the agent instead gets:
   exempt from result-dedup caching, so repeated polls always see fresh data.
 - `job_kill` — kill the whole process group, not just the leader.
 
-Jobs are wall-clock capped via coreutils `timeout`
-(`jobs_default_timeout_s`, 2 h default; callers can raise it to
-`jobs_max_timeout_s`), capped at `jobs_max_concurrent` (3) running jobs per
-session, and run under the same rlimits as `bash`. The pattern composes with
+Jobs have no time limit by default; a caller may set one, up to a week,
+enforced with coreutils `timeout`. They are capped at `jobs_max_concurrent`
+(3) running jobs per session, and run under the same rlimits as `bash`. The pattern composes with
 everything above: start the solver as a job, keep working the goal, read the
 log when you are ready to check it.
 

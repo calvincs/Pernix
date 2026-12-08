@@ -475,7 +475,7 @@ Every event includes `seq` (sequence number), `session_id`, and `timestamp`. The
 |---|---|
 | `session.state_changed` | State machine transition. Fields: `from_state`, `to_state`, `trigger`. |
 | `session.queued` | A message was queued because the session is busy. Fields: `queue_depth`. |
-| `session.queue_full` | Message rejected — queue is at `max_pending_messages`. |
+| `session.queue_full` | Message rejected — the queue holds 50 messages (`MAX_PENDING_MESSAGES`). |
 | `session.message_combined` | A rapid follow-up message was merged into the running turn's DB row (rapid-fire combining within a 3-second window). Fields: `message_id`. |
 | `session.message_combine_skipped` | The merge above was refused — the turn had already answered — so a new turn was queued instead. Fields: `message_id`, `reason`. |
 | `session.prompt_rejected` | Message rejected (e.g., session is cancelling). Fields: `reason`. |
@@ -787,7 +787,7 @@ The machine-readable half of the settings surface: every non-redacted settings f
 | `key` | The setting name (same as the map key) |
 | `type` | `bool`, `int`, `float`, `str`, `list`, or `dict` — derived from the declared default |
 | `default` | The shipped default value |
-| `min` / `max` | The bounds `POST /api/settings` clamps to, or `null` when the field is unbounded |
+| `min` / `max` | The bounds `POST /api/settings` enforces (a value outside them is refused with a 400 that names the range), or `null` when the field is unbounded |
 | `step` | Suggested increment: `1` for ints, `0.05` for floats bounded to 0–1, `0.01` for other floats, `null` otherwise |
 | `unit` | Display unit inferred from the key (`seconds`, `minutes`, `hours`, `days`, …), or `null` |
 | `restart` | `true` when changing the field requires a server restart |
