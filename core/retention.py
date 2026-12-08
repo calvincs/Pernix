@@ -680,7 +680,11 @@ def prune_kernel_snapshots(retention_days: int | None = None, root: Path | None 
     A live kernel rewrites its snapshot, so a directory this stale belongs
     to a session that has not run code in a month; the cost of deleting it
     is that the session's next kernel starts empty. 0 disables."""
-    days = int((retention_days if retention_days is not None else settings.kernel_snapshot_retention_days) or 0)
+    if retention_days is None:
+        import core.kernel as _kernel
+
+        retention_days = _kernel.KERNEL_SNAPSHOT_RETENTION_DAYS
+    days = int(retention_days or 0)
     if days <= 0:
         return 0
     if root is None:

@@ -16,7 +16,7 @@ logger = logging.getLogger("pernix.tools.repl")
 
 _OUTPUT_CAP = 50_000  # chars, mirroring bash
 _DEFAULT_TIMEOUT_S = 300.0
-# Mirrors bash's BASH_MAX_TIMEOUT clamp, and must: an unclamped cell deadline
+# A cell is clamped like a bash call (bash allows longer: 7,200 s), and must be: an unclamped cell deadline
 # outlives every recovery path. The executor gives up at max_timeout + grace
 # and raises, but a worker thread cannot be cancelled, so the thread stays
 # blocked in kernel.execute for the whole (unbounded) cell; the kernel
