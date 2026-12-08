@@ -777,3 +777,26 @@ def test_child_works_with_relative_run_dir(tmp_path, monkeypatch):
         assert "ok" in _cell(c, "print('ok')").stdout
     finally:
         c.cleanup()
+
+
+def test_root_call_failing_after_the_clock_ran_out_is_a_timeout(tmp_path):
+    """2026-12-08: a root call cut by the run clock (any exception once the
+    clock has expired) ends the run as `timeout`, not `failed`."""
+    from core.extensions.rlm.engine import RunClock
+
+    def late_root(messages, timeout):
+        time.sleep(0.6)
+        raise RuntimeError("stream dropped")
+
+    engine = _make_engine(tmp_path, root_chat=late_root, deadline=RunClock.fixed(time.monotonic() + 0.3))
+    result = engine.run()
+    assert result.status == "timeout"
+    assert "run wall clock expired" in (result.error or "")
+
+
+def test_root_call_failing_with_time_left_is_still_failed(tmp_path):
+    def broken_root(messages, timeout):
+        raise RuntimeError("bad request")
+
+    engine = _make_engine(tmp_path, root_chat=broken_root)
+    assert engine.run().status == "failed"

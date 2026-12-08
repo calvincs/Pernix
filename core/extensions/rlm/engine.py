@@ -320,7 +320,7 @@ class RLMEngine:
             # _check_cancel. That is a user cancel, not an engine failure —
             # reporting it as "failed" buried an 88-iteration run's real
             # ending (field case 2ccb9af9).
-            result = self._salvage(_status_for_run_error(self._cancel_check), e, start)
+            result = self._salvage(_status_for_run_error(self._cancel_check, self._clock_expired()), e, start)
         finally:
             if self._heartbeat_stop is not None:
                 self._heartbeat_stop.set()
@@ -475,10 +475,24 @@ class RLMEngine:
                 partial_answer=self._best_partial,
             ) from e
         except Exception as e:
+            # A call that failed after the run clock ran out was cut by the
+            # clock (a cancelled future, a dropped stream): a timeout, not a
+            # failure, so the rate of clock endings stays visible.
+            if self._clock_expired():
+                raise RLMTimeout(
+                    f"run wall clock expired during a root model call: {type(e).__name__}: {e}",
+                    partial_answer=self._best_partial,
+                ) from e
             raise RLMRunError(
                 f"root model call failed: {type(e).__name__}: {e}",
                 partial_answer=self._best_partial,
             ) from e
+
+    def _clock_expired(self) -> bool:
+        try:
+            return self.deadline is not None and self.deadline.remaining() <= 0
+        except Exception:
+            return False
 
     def _check_cancel(self) -> None:
         if self._cancel_check is not None and self._cancel_check():
@@ -636,12 +650,13 @@ class RLMEngine:
         raise RuntimeError("RLMEngine.run() must not be called on the event loop — use a tool executor thread")
 
 
-def _status_for_run_error(cancel_check) -> str:
+def _status_for_run_error(cancel_check, clock_expired: bool = False) -> str:
     """Terminal status for an RLMRunError: a run that died while its session
-    was being cancelled ended because of the cancel, not on its own."""
+    was being cancelled ended because of the cancel, not on its own; one
+    that died after its run clock ran out ended at the clock."""
     try:
         if cancel_check is not None and cancel_check():
             return "cancelled"
     except Exception:
         pass
-    return "failed"
+    return "timeout" if clock_expired else "failed"
