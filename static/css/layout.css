@@ -3006,6 +3006,20 @@ body.sidebar-resizing {
     font-size: var(--text-xxs);
 }
 .tl-verify-attempt { color: var(--text-dim); letter-spacing: 0.06em; }
+.tl-check-list { display: flex; flex-direction: column; gap: 2px; }
+.tl-check-row {
+    display: flex;
+    align-items: baseline;
+    gap: var(--sp-2);
+    min-width: 0;
+}
+.tl-check-path {
+    color: var(--text);
+    font-family: var(--mono);
+    font-size: var(--text-xxs);
+    overflow-wrap: anywhere;
+    min-width: 0;
+}
 .tl-fold-head {
     display: inline-flex;
     align-items: center;

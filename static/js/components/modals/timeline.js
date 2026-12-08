@@ -960,10 +960,51 @@ const _VERDICT_CLASS = {
     retry: 'tl-chip-retry', escalate: 'tl-chip-escalate',
 };
 
+// The deterministic checks' results for one entry (core/worker_checks.py).
+// The server sends the file lists as arrays; a dict keyed by path (the shape
+// the reflect row stores) is read the same way. Every field is optional, so
+// an older server that sends no `checks` draws nothing here.
+function _checkNames(v) {
+    if (Array.isArray(v)) return v.map(String);
+    return v && typeof v === 'object' ? Object.keys(v) : [];
+}
+
+function _checkRow(ok, label, value) {
+    return el('div', { class: 'tl-check-row' }, [
+        el('span', { class: `tl-chip ${ok ? 'tl-chip-pass' : 'tl-chip-fail'}` }, [text(label)]),
+        el('span', { class: 'tl-check-path' }, [text(value)]),
+    ]);
+}
+
+function _checkResults(checks) {
+    const found = _checkNames(checks.deliverables_found);
+    const missing = _checkNames(checks.deliverables_missing);
+    const stale = new Set(_checkNames(checks.deliverables_stale));
+    const over = _checkNames(checks.over_budget);
+    const flags = _checkNames(checks.flags);
+    const gates = Number(checks.gates_passed) || 0;
+    const rows = [];
+    for (const p of found) rows.push(_checkRow(true, 'found', p));
+    for (const p of missing) {
+        rows.push(_checkRow(false, 'missing', stale.has(p) ? `${p} (pre-existing, not written by this run)` : p));
+    }
+    for (const o of over) rows.push(_checkRow(false, 'over budget', o));
+    if (gates > 0) rows.push(el('p', { class: 'tl-story-note' }, [text(`${gates} gate${gates === 1 ? '' : 's'} passed`)]));
+    for (const f of flags) rows.push(el('p', { class: 'tl-story-prose' }, [text(f)]));
+    if (!rows.length && checks.checked === false) {
+        rows.push(_storyEmpty('Nothing to check: no named output file or gate.'));
+    }
+    return rows.length ? el('div', { class: 'tl-check-list' }, rows) : null;
+}
+
 function _verifyCard(turn) {
     const reflects = turn.reflect || [];
     if (!reflects.length) {
-        return _storyCard('Verify', [_storyEmpty('No verification ran.')]);
+        // checks_apply: true on worker sessions; absent on an older server.
+        const msg = turn.checks_apply === false
+            ? 'Checks run on worker turns only; none applies to this turn.'
+            : turn.checks_apply === true ? 'No check ran for this turn.' : 'No check ran.';
+        return _storyCard('Verify', [_storyEmpty(msg)]);
     }
 
     const parts = [];
@@ -978,7 +1019,11 @@ function _verifyCard(turn) {
         }
         if (typeof entry.raw === 'string') head.push(el('span', { class: 'tl-chip' }, [text('unparsed')]));
         const block = [el('div', { class: 'tl-verify-head' }, head)];
-        if (entry.reasoning) block.push(el('p', { class: 'tl-story-prose' }, [text(String(entry.reasoning))]));
+        const checks = entry.checks && typeof entry.checks === 'object' ? entry.checks : null;
+        // With check results the reasoning is the flags again: list them once.
+        const results = checks ? _checkResults(checks) : null;
+        if (results) block.push(results);
+        else if (entry.reasoning) block.push(el('p', { class: 'tl-story-prose' }, [text(String(entry.reasoning))]));
         if (entry.diagnostic) block.push(_storyField('diagnostic', entry.diagnostic));
         if (entry.what_worked) block.push(_storyField('what worked', entry.what_worked));
         if (typeof entry.raw === 'string') block.push(el('pre', { class: 'tl-story-raw' }, [text(entry.raw)]));

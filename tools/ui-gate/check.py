@@ -1222,6 +1222,18 @@ STORY_JS = r"""() => ({
 })"""
 
 
+def _stored_checks(sid):
+    """The `checks` dicts of a session's reflect rows, oldest first."""
+    conn = sqlite3.connect(os.path.join(os.getcwd(), "data", "sessions.db"), timeout=10)
+    try:
+        rows = conn.execute(
+            "SELECT content FROM messages WHERE session_id = ? AND role = 'reflect' ORDER BY id", (sid,)
+        )
+        return [json.loads(r[0]).get("checks") for r in rows]
+    finally:
+        conn.close()
+
+
 def _select_lane_turn(pg, turn):
     pg.evaluate(f"() => document.querySelector('#timeline-lane .tl-lane-row[data-turn=\"{turn}\"]')?.click()")
     time.sleep(0.4)
@@ -1235,6 +1247,31 @@ def check_rows(browser):
         check("check-rows", "check-results session seeded", False, f"no session titled {CHECKS_TITLE!r}")
         return
     ctx = browser.new_context(viewport={"width": 1280, "height": 900}, color_scheme="dark")
+    # The turns endpoint maps each reflect row's stored `checks` into the
+    # record. Where the server under test predates that, the stored dicts are
+    # put in here, so the Verify card's rendering is asserted either way;
+    # `served` says which happened.
+    stored = _stored_checks(CHECKS)
+    served = {}
+
+    def _turns(route, request=None):
+        resp = route.fetch()
+        try:
+            data = resp.json()
+        except Exception:
+            route.fulfill(response=resp)
+            return
+        turns = data.get("turns") or []
+        served["checks"] = any("checks" in r for t in turns for r in (t.get("reflect") or []))
+        served["checks_apply"] = any("checks_apply" in t for t in turns)
+        if not served["checks"]:
+            by_turn = {1: stored[0:1], 2: stored[1:2]}
+            for t in turns:
+                for r, c in zip(t.get("reflect") or [], by_turn.get(t.get("turn_id"), [])):
+                    r["checks"] = c
+        route.fulfill(response=resp, body=json.dumps(data))
+
+    ctx.route(f"**/api/sessions/{CHECKS}/turns*", _turns)
     pg = ctx.new_page()
     pg.on("console", console_sink("check-rows"))
     pg.on("pageerror", lambda e: console_errors.append(f"[check-rows] pageerror: {e}"))
@@ -1278,7 +1315,34 @@ def check_rows(browser):
     pg.wait_for_selector("#timeline-lane .tl-lane-row", timeout=15000)
     s1 = _select_lane_turn(pg, 1)
     s2 = _select_lane_turn(pg, 2)
+    check(
+        "check-rows",
+        "Verify card: check results list found, missing (pre-existing marked) and gates",
+        all(
+            x in s1["story"]
+            for x in (
+                "foundnotes.md",
+                "missingreport.md",
+                "summary.md (pre-existing, not written by this run)",
+                "1 gate passed",
+            )
+        )
+        and "Nothing to check: no named output file or gate." in s2["story"],
+        {"served": served, "s1": s1["story"][:400], "s2": s2["story"][:200]},
+    )
     s4 = _select_lane_turn(pg, 4)
+    # This session is not a worker, so a server that sends checks_apply says
+    # why no check ran; one that does not gets the neutral line.
+    want4 = (
+        "Checks run on worker turns only; none applies to this turn." if served.get("checks_apply") else "No check ran."
+    )
+    check(
+        "check-rows",
+        "Verify card: a turn with no check says so plainly"
+        + ("" if served.get("checks_apply") else " (server sends no checks_apply)"),
+        want4 in s4["story"] and "No verification ran" not in s4["story"],
+        {"served": served, "story": s4["story"][-200:]},
+    )
     lane4 = pg.evaluate(
         "() => !!document.querySelector('#timeline-lane .tl-lane-row[data-turn=\"4\"] .tl-lane-timeout')"
     )
