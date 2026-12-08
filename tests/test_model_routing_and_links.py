@@ -165,8 +165,8 @@ def test_turn_metrics_stamp_from_token_usage():
 
 
 def test_turn_metrics_window_is_bounded_by_turn_end():
-    """Deferred reflect grades minutes after the turn — wall_ms must anchor
-    on the turn's last message, and a next turn's tokens must not leak in."""
+    """The window ends at the next user row the user sent (exclusive): a
+    next turn's tokens must not leak in, and wall_ms runs to that row."""
     from core.reflect import ReflectResult, _write_post_mortem
 
     sid = db.create_session(title="tm-bounded")
@@ -189,7 +189,7 @@ def test_turn_metrics_window_is_bounded_by_turn_end():
     payload = json.loads(db.list_post_mortems(session_id=sid)[0]["payload_json"])
     tm = payload["turn_metrics"]
     assert tm["tokens"] == 1000  # the 7777 next-turn row is outside the window
-    assert tm["wall_ms"] == 60_000  # turn end anchor, not grade time
+    assert tm["wall_ms"] == 300_000  # ends at the next real user row, not grade time
 
 
 def test_no_skill_or_model_route_attribution_from_verdicts():

@@ -2763,7 +2763,9 @@ def get_session_usage(session_id: str) -> dict:
         return dict(row) if row else {}
 
 
-def session_token_usage_since(session_id: str, since_iso: str, until_iso: str = "") -> dict:
+def session_token_usage_since(
+    session_id: str, since_iso: str, until_iso: str = "", until_exclusive: bool = False
+) -> dict:
     """Token totals for one session inside a time window — the turn window.
 
     Reflect stamps this into the post-mortem as turn_metrics: the turn's
@@ -2775,12 +2777,15 @@ def session_token_usage_since(session_id: str, since_iso: str, until_iso: str = 
     token_usage.created_at is a SQLite CURRENT_TIMESTAMP ("YYYY-MM-DD
     HH:MM:SS", UTC); message stamps are ISO with offset — normalize the
     anchors to the same shape for comparison.
+
+    until_exclusive drops rows stamped in the bound's own second: the bound
+    is then the next turn's first row, and its usage is not this turn's.
     """
     anchor = str(since_iso).replace("T", " ")[:19]
     clauses = "session_id = ? AND created_at >= ?"
     params: list = [session_id, anchor]
     if until_iso:
-        clauses += " AND created_at <= ?"
+        clauses += " AND created_at < ?" if until_exclusive else " AND created_at <= ?"
         params.append(str(until_iso).replace("T", " ")[:19])
     with connect_sessions() as conn:
         row = conn.execute(
@@ -2812,6 +2817,28 @@ def session_last_message_at(session_id: str, after_id: int) -> str | None:
             q += " AND id < ?"
             params.append(int(next_user_id))
         row = conn.execute(q + " ORDER BY id DESC LIMIT 1", params).fetchone()
+    return str(row[0]) if row and row[0] else None
+
+
+def turn_end_bound(session_id: str, root_msg_id: int) -> str | None:
+    """created_at of the first later user row the user actually sent, or None.
+
+    The turn-metrics end bound. Injected user-role rows (steer corrections,
+    worker and sibling messages, harness notes, the resume row) arrive
+    inside the turn, so they do not end it; the same rule as the reasoning
+    echo floor. None means the turn is still the newest one.
+    """
+    with connect_sessions() as conn:
+        row = conn.execute(
+            """SELECT created_at FROM messages
+               WHERE session_id = ? AND id > ? AND role = 'user'
+                 AND COALESCE(CASE WHEN json_valid(metadata)
+                     THEN json_extract(metadata, '$.injected') END, 0) = 0
+                 AND COALESCE(CASE WHEN json_valid(metadata)
+                     THEN json_extract(metadata, '$.delivery_kind') END, '') != 'correction'
+               ORDER BY id LIMIT 1""",
+            (session_id, int(root_msg_id)),
+        ).fetchone()
     return str(row[0]) if row and row[0] else None
 
 

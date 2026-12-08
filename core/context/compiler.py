@@ -1308,10 +1308,16 @@ def _prior_turn_prune(history: list[dict], turn_user_msg_id: int | None, kept_id
     Turn boundaries are the user rows that are not injected corrections
     (same rule as reasoning_echo_floor). Rows before the live turn's root
     are stubbed the way view pruning stubs them (`stub_row`), except: the
-    newest `view_prune_keep_recent` rows overall (so a goal continuation
-    keeps its recent results; the window moves in blocks, as in
+    newest `view_prune_keep_recent` rows of the finished turns (so a goal
+    continuation keeps its recent results; the cut is block-aligned, as in
     _stepwise_view_prune), user rows, pinned rows, kept-id rows, and each
-    finished turn's last assistant row. A pure function of the rows.
+    finished turn's last assistant row.
+
+    The cut is computed from the rows before the root only, so it stays put
+    for the whole live turn. It used to follow the size of the whole
+    history: each block of rows the live turn added stubbed ten more early
+    rows, which changed the prompt far from its end and cost the cache.
+    Pressure during the turn is _stepwise_view_prune's job.
     """
     if not bool(getattr(settings, "view_prune_prior_turns", True)):
         return history
@@ -1335,9 +1341,9 @@ def _prior_turn_prune(history: list[dict], turn_user_msg_id: int | None, kept_id
     except (TypeError, ValueError):
         step_frac = VIEW_PRUNE_STEP
     block = max(1, int(keep_recent * min(step_frac, 0.9))) if step_frac > 0 else 1
-    real = [i for i, m in enumerate(history) if m.get("role") != "system"]
-    q = max(0, ((len(real) - keep_recent) // block) * block)
-    protect_from = real[q] if q < len(real) else len(history)
+    real_before = [i for i, m in enumerate(history[:root_idx]) if m.get("role") != "system"]
+    q = max(0, ((len(real_before) - keep_recent) // block) * block)
+    protect_from = real_before[q] if q < len(real_before) else root_idx
     limit = min(root_idx, protect_from)
     if limit <= 0:
         return history
