@@ -296,193 +296,198 @@ def spawn_worker(
         _prune_reservations_locked(keep=parent_id)
         _reserved.setdefault(parent_id, set()).add(worker_id)
 
-    # Open this worker's first run BEFORE the charter is written: the charter
-    # has to name the exact path the record will later be read from, or the
-    # worker writes its report where nobody looks (H08). workspace_home is the
-    # space folder its own relative writes resolve into.
-    from core.extensions.orchestration import report as _report
-
-    _worker_home = getattr(manager.get(worker_id), "workspace_home", None)
-    _run = _report.begin_run(
-        worker_id,
-        workspace_home=_worker_home,
-        reason="spawn",
-        batch=_current_batch(parent_id, parent),
-    )
-    summary_file = _run["report_name"]
-    system_prompt = (
-        f"You are a focused worker agent. Your task:\n{task_description}\n\n"
-        "Complete the task using tools as needed.\n"
-        f"When done, write your report to {_run['report_path']} — the bare name "
-        f"{summary_file} resolves there from your own file tools. That file is "
-        "what your parent reads back; nothing else you write is collected.\n"
-    )
-    if worker_kind is not None:
-        system_prompt += _kinds.kind_charter_block(worker_kind)
-    if model:
-        system_prompt += f"\nYou are running on model: {model}\n"
-
-    # ARC-3 sweep finding #1: across nine solver workers, repl use was ZERO —
-    # parents' "run script X" handoffs read as bash work, and every worker
-    # paid the cold-start tax the kernel exists to remove. The steering the
-    # main session gets from scout now rides the worker charter too.
-    if settings.session_kernel_enabled:
-        system_prompt += (
-            "\nIf your task drives a live or stateful environment, or builds "
-            "up state across steps (game engines, simulations, incremental "
-            "computation), hold the live objects in your persistent repl "
-            "kernel — variables survive across rounds and turns — and use "
-            "bash only for one-shot commands and heavy subprocess compute.\n"
-        )
-
-    # Attachment visibility: workers CAN read attachment bytes from the shared
-    # workspace (file_read / bash), but images are only auto-inlined as vision
-    # blocks when the worker runs on a vision-capable model. If the parent's
-    # last user message has image attachments and no model_override was set,
-    # tell the worker what's available and how to access it.
+    # The reservation is held until the worker's first prompt() settles
+    # (_start releases it). Anything that raises before _start is scheduled
+    # would otherwise keep the slot for as long as the parent lives.
+    handed_off = False
     try:
-        import re as _re
+        # Open this worker's first run BEFORE the charter is written: the charter
+        # has to name the exact path the record will later be read from, or the
+        # worker writes its report where nobody looks (H08). workspace_home is the
+        # space folder its own relative writes resolve into.
+        from core.extensions.orchestration import report as _report
 
-        parent_msgs = db.get_messages(parent_id)
-        last_user = next(
-            (m for m in reversed(parent_msgs) if m.get("role") == "user"),
-            None,
+        _worker_home = getattr(manager.get(worker_id), "workspace_home", None)
+        _run = _report.begin_run(
+            worker_id,
+            workspace_home=_worker_home,
+            reason="spawn",
+            batch=_current_batch(parent_id, parent),
         )
-        if last_user:
-            attached = _re.findall(
-                r"\[attached:\s*([^\]\s]+(?:\s+[^\]]*)?)\]",
-                last_user.get("content", "") or "",
+        summary_file = _run["report_name"]
+        system_prompt = (
+            f"You are a focused worker agent. Your task:\n{task_description}\n\n"
+            "Complete the task using tools as needed.\n"
+            f"When done, write your report to {_run['report_path']} — the bare name "
+            f"{summary_file} resolves there from your own file tools. That file is "
+            "what your parent reads back; nothing else you write is collected.\n"
+        )
+        if worker_kind is not None:
+            system_prompt += _kinds.kind_charter_block(worker_kind)
+        if model:
+            system_prompt += f"\nYou are running on model: {model}\n"
+
+        # ARC-3 sweep finding #1: across nine solver workers, repl use was ZERO —
+        # parents' "run script X" handoffs read as bash work, and every worker
+        # paid the cold-start tax the kernel exists to remove. The steering the
+        # main session gets from scout now rides the worker charter too.
+        if settings.session_kernel_enabled:
+            system_prompt += (
+                "\nIf your task drives a live or stateful environment, or builds "
+                "up state across steps (game engines, simulations, incremental "
+                "computation), hold the live objects in your persistent repl "
+                "kernel — variables survive across rounds and turns — and use "
+                "bash only for one-shot commands and heavy subprocess compute.\n"
             )
-            if attached:
-                names = ", ".join(n.split()[0].rstrip(",") for n in attached)
-                if model:
-                    system_prompt += (
-                        f"\nParent attachments available in workspace: {names}. "
-                        "Images are inlined for you if your model supports vision; "
-                        "otherwise use file_read or call_model(image_path=...).\n"
-                    )
-                else:
-                    system_prompt += (
-                        f"\nParent attachments available in workspace: {names}. "
-                        "You inherit the default model, which may not support vision. "
-                        "To analyze images inline, re-spawn with model=<vision-capable>; "
-                        "otherwise use file_read for bytes or call_model(image_path=...) for analysis.\n"
-                    )
-    except Exception as _e:
-        logger.debug("worker attachment hint skipped: %s", _e)
-    # Persist kind + model on the row (migration v31) so a rehydrated worker
-    # (server restart, idle reap, resume_worker) keeps its identity — the
-    # in-memory fields below die with the process.
-    db.update_session(
-        worker_id,
-        system_prompt=system_prompt,
-        worker_kind=(worker_kind.name if worker_kind is not None else None),
-        model_override=(model or None),
-    )
 
-    # Set model override on worker session if specified. The "not yet done"
-    # gate is now implicit in v2 — a freshly-created worker is in IDLE_READY
-    # but has never run; check_workers/await_workers use the existence of
-    # state_log rows (or its absence + last_activity_time) to distinguish
-    # "never ran" from "ran and settled."
-    worker_session = manager.get(worker_id)
-    if worker_session and model:
-        worker_session.model_override = model
-    # Kind allowlist: EXCLUSIVE, enforced by the schema builder and the
-    # executor — the same two-point enforcement as scheduled-job charters.
-    if worker_session is not None and worker_kind is not None and worker_kind.tool_allowlist:
-        worker_session.tool_allowlist = frozenset(worker_kind.tool_allowlist)
-    # Workers inherit the parent's live goal for token_usage stamping
-    # (plan 3b): a goal's budget must see fan-out spend, and workers bill
-    # to their own session_id — the flat goal_id SUM is what unifies them.
-    if worker_session is not None:
-        parent_session = manager.get(parent_id)
-        worker_session.active_goal_id = getattr(parent_session, "active_goal_id", None)
-
-    # Resolve event loop before any threadsafe operations.
-    ctx = _context or {}
-    loop = ctx.get("_loop")
-    if not loop:
+        # Attachment visibility: workers CAN read attachment bytes from the shared
+        # workspace (file_read / bash), but images are only auto-inlined as vision
+        # blocks when the worker runs on a vision-capable model. If the parent's
+        # last user message has image attachments and no model_override was set,
+        # tell the worker what's available and how to access it.
         try:
-            loop = asyncio.get_running_loop()
-        except RuntimeError:
-            _release_reservation(parent_id, worker_id)
-            return "Error: Cannot spawn worker — no event loop available. Ensure the tool executor passes _loop in context."
+            import re as _re
 
-    if parent:
-        # Dispatch append to event loop so worker_ids is only mutated on the
-        # event loop thread — prevents RuntimeError from concurrent iteration.
-        loop.call_soon_threadsafe(parent.worker_ids.append, worker_id)
-        if auto_resume_parent:
-
-            def _add_watched_and_persist():
-                parent._watched_worker_ids.add(worker_id)
-                manager._persist_watched(parent)
-
-            loop.call_soon_threadsafe(_add_watched_and_persist)
-
-        # Extend the orchestrator's LLM budget. The base llm_session_timeout
-        # is a wall-clock guard; for a parent that spawns workers and waits
-        # on them, the wall-clock is dominated by the children, not the
-        # parent's own LLM work. Without this, orchestrators built from
-        # spawn_worker + await_workers (cron jobs, agent-driven fan-out)
-        # hit LLMSessionTimeoutError mid-flight and the
-        # synthesis turn dies on the first scout/agent acquire — the
-        # bc6e9824/cdbf08c5/8b6345bf cron failures.
-        try:
-            from core.llm.client import extend_session_budget as _extend
-
-            base = float(settings.llm_session_timeout) if settings.llm_session_timeout > 0 else 0.0
-            if base > 0:
-                # +1 for this spawn (worker_ids append is queued, not yet
-                # visible) + 1 for the synthesis/reconciliation turn after
-                # workers report back. Each unit = one base_timeout.
-                worker_count = len(parent.worker_ids) + 1
-                extension = min((worker_count + 1) * base, 24 * 3600.0)
-                _extend(parent_id, extension)
-        except Exception as _ext_err:
-            logger.debug("spawn_worker: failed to extend parent budget: %s", _ext_err)
-
-    async def _start():
-        try:
-            await manager.prompt(worker_id, task_description)
-        except Exception as e:
-            # Spawn-time failure: manager.prompt raised before the worker
-            # ever reached PROCESSING/IDLE_READY. The state-machine path
-            # that calls _on_watched_worker_done will never fire, so a
-            # parent waiting on this single worker would deadlock. Clean
-            # up the watch-set and emit a failure event so resume can
-            # happen via _on_watched_worker_done's stale-purge or directly.
-            logger.error("Worker %s failed to start: %s", worker_id, e, exc_info=True)
-            try:
-                w = manager.get(worker_id)
-                if w is not None:
-                    w.error = str(e)
-                    w.termination_reason = "error"
-                parent_obj = manager.get(parent_id) if parent_id else None
-                manager.emit(
-                    parent_id,
-                    {
-                        "type": "worker.failed",
-                        "worker_id": worker_id,
-                        "error": str(e),
-                    },
+            parent_msgs = db.get_messages(parent_id)
+            last_user = next(
+                (m for m in reversed(parent_msgs) if m.get("role") == "user"),
+                None,
+            )
+            if last_user:
+                attached = _re.findall(
+                    r"\[attached:\s*([^\]\s]+(?:\s+[^\]]*)?)\]",
+                    last_user.get("content", "") or "",
                 )
-                if parent_obj is not None and worker_id in parent_obj._watched_worker_ids:
-                    parent_obj._watched_worker_ids.discard(worker_id)
-                    manager._persist_watched(parent_obj)
-                    if not parent_obj._watched_worker_ids:
-                        await manager._resume_from_workers(parent_obj)
-            except Exception as _cleanup:
-                logger.error("Worker spawn-fail cleanup error for %s: %s", worker_id, _cleanup)
-        finally:
-            _release_reservation(parent_id, worker_id)
+                if attached:
+                    names = ", ".join(n.split()[0].rstrip(",") for n in attached)
+                    if model:
+                        system_prompt += (
+                            f"\nParent attachments available in workspace: {names}. "
+                            "Images are inlined for you if your model supports vision; "
+                            "otherwise use file_read or call_model(image_path=...).\n"
+                        )
+                    else:
+                        system_prompt += (
+                            f"\nParent attachments available in workspace: {names}. "
+                            "You inherit the default model, which may not support vision. "
+                            "To analyze images inline, re-spawn with model=<vision-capable>; "
+                            "otherwise use file_read for bytes or call_model(image_path=...) for analysis.\n"
+                        )
+        except Exception as _e:
+            logger.debug("worker attachment hint skipped: %s", _e)
+        # Persist kind + model on the row (migration v31) so a rehydrated worker
+        # (server restart, idle reap, resume_worker) keeps its identity — the
+        # in-memory fields below die with the process.
+        db.update_session(
+            worker_id,
+            system_prompt=system_prompt,
+            worker_kind=(worker_kind.name if worker_kind is not None else None),
+            model_override=(model or None),
+        )
 
-    try:
+        # Set model override on worker session if specified. The "not yet done"
+        # gate is now implicit in v2 — a freshly-created worker is in IDLE_READY
+        # but has never run; check_workers/await_workers use the existence of
+        # state_log rows (or its absence + last_activity_time) to distinguish
+        # "never ran" from "ran and settled."
+        worker_session = manager.get(worker_id)
+        if worker_session and model:
+            worker_session.model_override = model
+        # Kind allowlist: EXCLUSIVE, enforced by the schema builder and the
+        # executor — the same two-point enforcement as scheduled-job charters.
+        if worker_session is not None and worker_kind is not None and worker_kind.tool_allowlist:
+            worker_session.tool_allowlist = frozenset(worker_kind.tool_allowlist)
+        # Workers inherit the parent's live goal for token_usage stamping
+        # (plan 3b): a goal's budget must see fan-out spend, and workers bill
+        # to their own session_id — the flat goal_id SUM is what unifies them.
+        if worker_session is not None:
+            parent_session = manager.get(parent_id)
+            worker_session.active_goal_id = getattr(parent_session, "active_goal_id", None)
+
+        # Resolve event loop before any threadsafe operations.
+        ctx = _context or {}
+        loop = ctx.get("_loop")
+        if not loop:
+            try:
+                loop = asyncio.get_running_loop()
+            except RuntimeError:
+                _release_reservation(parent_id, worker_id)
+                return "Error: Cannot spawn worker — no event loop available. Ensure the tool executor passes _loop in context."
+
+        if parent:
+            # Dispatch append to event loop so worker_ids is only mutated on the
+            # event loop thread — prevents RuntimeError from concurrent iteration.
+            loop.call_soon_threadsafe(parent.worker_ids.append, worker_id)
+            if auto_resume_parent:
+
+                def _add_watched_and_persist():
+                    parent._watched_worker_ids.add(worker_id)
+                    manager._persist_watched(parent)
+
+                loop.call_soon_threadsafe(_add_watched_and_persist)
+
+            # Extend the orchestrator's LLM budget. The base llm_session_timeout
+            # is a wall-clock guard; for a parent that spawns workers and waits
+            # on them, the wall-clock is dominated by the children, not the
+            # parent's own LLM work. Without this, orchestrators built from
+            # spawn_worker + await_workers (cron jobs, agent-driven fan-out)
+            # hit LLMSessionTimeoutError mid-flight and the
+            # synthesis turn dies on the first scout/agent acquire — the
+            # bc6e9824/cdbf08c5/8b6345bf cron failures.
+            try:
+                from core.llm.client import extend_session_budget as _extend
+
+                base = float(settings.llm_session_timeout) if settings.llm_session_timeout > 0 else 0.0
+                if base > 0:
+                    # +1 for this spawn (worker_ids append is queued, not yet
+                    # visible) + 1 for the synthesis/reconciliation turn after
+                    # workers report back. Each unit = one base_timeout.
+                    worker_count = len(parent.worker_ids) + 1
+                    extension = min((worker_count + 1) * base, 24 * 3600.0)
+                    _extend(parent_id, extension)
+            except Exception as _ext_err:
+                logger.debug("spawn_worker: failed to extend parent budget: %s", _ext_err)
+
+        async def _start():
+            try:
+                await manager.prompt(worker_id, task_description)
+            except Exception as e:
+                # Spawn-time failure: manager.prompt raised before the worker
+                # ever reached PROCESSING/IDLE_READY. The state-machine path
+                # that calls _on_watched_worker_done will never fire, so a
+                # parent waiting on this single worker would deadlock. Clean
+                # up the watch-set and emit a failure event so resume can
+                # happen via _on_watched_worker_done's stale-purge or directly.
+                logger.error("Worker %s failed to start: %s", worker_id, e, exc_info=True)
+                try:
+                    w = manager.get(worker_id)
+                    if w is not None:
+                        w.error = str(e)
+                        w.termination_reason = "error"
+                    parent_obj = manager.get(parent_id) if parent_id else None
+                    manager.emit(
+                        parent_id,
+                        {
+                            "type": "worker.failed",
+                            "worker_id": worker_id,
+                            "error": str(e),
+                        },
+                    )
+                    if parent_obj is not None and worker_id in parent_obj._watched_worker_ids:
+                        parent_obj._watched_worker_ids.discard(worker_id)
+                        manager._persist_watched(parent_obj)
+                        if not parent_obj._watched_worker_ids:
+                            await manager._resume_from_workers(parent_obj)
+                except Exception as _cleanup:
+                    logger.error("Worker spawn-fail cleanup error for %s: %s", worker_id, _cleanup)
+            finally:
+                _release_reservation(parent_id, worker_id)
+
         asyncio.run_coroutine_threadsafe(_start(), loop)
-    except Exception:
-        _release_reservation(parent_id, worker_id)
-        raise
+        handed_off = True
+    finally:
+        if not handed_off:
+            _release_reservation(parent_id, worker_id)
 
     # Emit event to parent — include effective model + kind so the UI can display them
     _effective_model = model or settings.llm_model
