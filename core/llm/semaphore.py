@@ -4,10 +4,10 @@ from __future__ import annotations
 
 import asyncio
 import contextvars
-import heapq
 import logging
 import threading
 import time
+from collections import OrderedDict
 from dataclasses import dataclass, field
 
 logger = logging.getLogger("pernix.llm.semaphore")
@@ -16,6 +16,17 @@ logger = logging.getLogger("pernix.llm.semaphore")
 PRIORITY_ORCHESTRATOR = 0  # session_type "normal" or "cron" — the coordinating agent
 PRIORITY_WORKER = 1  # session_type "worker" — sub-agents spawned by orchestrator
 PRIORITY_BACKGROUND = 2  # snooze, distill, reflect, scout, compaction — best-effort
+
+# A waiter queued this long is compared one priority level higher (never
+# above orchestrator), so a steady worker load cannot starve background work.
+_AGING_PROMOTE_S = 300.0
+# Bound on the least-recently-served map.
+_LAST_SERVED_MAX = 4096
+
+
+def _now() -> float:
+    """Scheduler clock (patched in tests)."""
+    return time.monotonic()
 
 
 class LLMConcurrencyError(Exception):
@@ -115,24 +126,29 @@ async def wait_for_active(coro, timeout: float, *, max_slot_wait: float, poll: f
                 pass
 
 
-@dataclass(order=True)
+@dataclass
 class _WaitItem:
-    session_created_at: float  # primary: FIFO across sessions (oldest first)
-    priority: int  # secondary: 0 < 1 < 2
-    seq: int  # tiebreak: insertion order
+    session_created_at: float
+    priority: int  # 0 < 1 < 2
+    seq: int  # insertion order
     session_id: str = field(compare=False)
     future: "asyncio.Future[None]" = field(compare=False)
     enqueued_at: float = field(default=0.0, compare=False)
 
 
 class SessionAwareLLMScheduler:
-    """Per-provider concurrency control with session-level FIFO and priority.
+    """Per-provider concurrency control: priority first, then round-robin.
 
-    Scheduling rules:
-    - Across sessions: FIFO by session creation time — the oldest session's
-      requests are served before newer sessions' when slots are contested.
-    - Within a session: orchestrator (priority 0) beats workers (priority 1)
-      which beat background tasks (priority 2).
+    Scheduling rules, applied at grant time to the live waiters:
+    - Priority first, across all sessions: orchestrator (0) beats workers (1)
+      which beat background tasks (2). A waiter queued longer than
+      _AGING_PROMOTE_S is compared one level higher (floor: orchestrator).
+    - Within a priority level: the session served least recently goes first,
+      so equal sessions take turns. Sessions never served go first, oldest
+      session first; then insertion order.
+      (Until 2026-12-07 the order was session creation time first, which let
+      older sessions starve the youngest worker for as long as they kept a
+      waiter queued.)
     - Session timeout: once a session has held its first slot, new acquire()
       calls from that session are rejected after llm_session_timeout seconds,
       preventing any single session from monopolising resources indefinitely.
@@ -142,7 +158,9 @@ class SessionAwareLLMScheduler:
         self._capacity = max_concurrent
         self._available = max_concurrent
         self._session_timeout = session_timeout
-        self._heap: list[_WaitItem] = []
+        self._waiters: list[_WaitItem] = []
+        # session_id → monotonic time of its last grant (least recently served first)
+        self._last_served: OrderedDict[str, float] = OrderedDict()
         self._seq = 0
         self._waiting = 0
         # session_id → monotonic timestamp when session first acquired a slot
@@ -170,10 +188,10 @@ class SessionAwareLLMScheduler:
 
         Args:
             session_id: Identifies the requesting session for timeout tracking
-                and FIFO ordering. Empty string = background caller (no timeout).
-            session_created_at: Unix timestamp of session creation, used for
-                cross-session FIFO ordering. Defaults to inf so background
-                callers are served last when there is contention.
+                and round-robin ordering. Empty string = background caller
+                (no timeout).
+            session_created_at: Unix timestamp of session creation; orders
+                sessions that have never been served (oldest first).
             priority: PRIORITY_ORCHESTRATOR (0), PRIORITY_WORKER (1), or
                 PRIORITY_BACKGROUND (2).
             timeout: Per-acquire wait cap. Defaults to session_timeout.
@@ -193,6 +211,7 @@ class SessionAwareLLMScheduler:
         # Fast path: slot is free right now.
         if self._available > 0:
             self._available -= 1
+            self._mark_served(session_id)
             if session_id and session_id not in self._session_first_active:
                 self._session_first_active[session_id] = now
             return
@@ -206,10 +225,10 @@ class SessionAwareLLMScheduler:
             seq=self._seq,
             session_id=session_id,
             future=fut,
-            enqueued_at=time.monotonic(),
+            enqueued_at=_now(),
         )
         self._seq += 1
-        heapq.heappush(self._heap, item)
+        self._waiters.append(item)
         self._waiting += 1
 
         meter = _slot_meter.get()
@@ -225,7 +244,7 @@ class SessionAwareLLMScheduler:
             # the slot was granted to us — pass it straight to the next waiter.
             if not fut.cancelled() and fut.done():
                 self._wake_next_or_free()
-            # Our own item is still in the heap, dead. Reap here too: without
+            # Our own item is still queued, dead. Reap here too: without
             # a release() to drive _wake_next_or_free, a run of timeouts
             # against a saturated provider would never prune.
             self._drop_dead_waiters()
@@ -256,38 +275,53 @@ class SessionAwareLLMScheduler:
         """Release a held slot; grant it to the highest-priority queued waiter."""
         self._wake_next_or_free()
 
+    def _mark_served(self, session_id: str) -> None:
+        if not session_id:
+            return
+        self._last_served[session_id] = _now()
+        self._last_served.move_to_end(session_id)
+        while len(self._last_served) > _LAST_SERVED_MAX:
+            self._last_served.popitem(last=False)
+
+    def _rank(self, item: _WaitItem, now: float) -> tuple:
+        prio = item.priority
+        if now - item.enqueued_at >= _AGING_PROMOTE_S:
+            prio = max(PRIORITY_ORCHESTRATOR, prio - 1)
+        return (prio, self._last_served.get(item.session_id, 0.0), item.session_created_at, item.seq)
+
     def _wake_next_or_free(self) -> None:
-        """Pop the best waiter from the heap and resolve its future, or free a slot."""
-        while self._heap:
-            item = heapq.heappop(self._heap)
-            if not item.future.done():
-                item.future.set_result(None)
-                return
-            # Future already done (cancelled by timeout or CancelledError) — skip.
+        """Grant the slot to the best live waiter, or free it."""
+        # Futures already done were cancelled by a timeout or CancelledError.
+        self._waiters = [w for w in self._waiters if not w.future.done()]
+        if self._waiters:
+            now = _now()
+            best = min(self._waiters, key=lambda w: self._rank(w, now))
+            self._waiters.remove(best)
+            best.future.set_result(None)
+            self._mark_served(best.session_id)
+            return
         self._available += 1
-        self._drop_dead_waiters()
 
     def _drop_dead_waiters(self) -> None:
-        """Clear the heap when nothing is actually waiting on it.
+        """Clear the queue when nothing is actually waiting on it.
 
         acquire() decrements _waiting on every exit path, so _waiting == 0
-        means every remaining heap entry belongs to a caller that timed out
+        means every remaining queued entry belongs to a caller that timed out
         or was cancelled. _wake_next_or_free already skips those, so this is
         not a correctness fix — but without it, repeated cancels against a
-        saturated provider grow the heap without bound and each wake has to
-        pop through the accumulated corpses first.
+        saturated provider grow the queue without bound.
         """
-        if self._waiting == 0 and self._heap:
-            dropped = len(self._heap)
-            self._heap.clear()
-            logger.debug("Dropped %d dead waiter(s) from the scheduler heap", dropped)
+        if self._waiting == 0 and self._waiters:
+            dropped = len(self._waiters)
+            self._waiters.clear()
+            logger.debug("Dropped %d dead waiter(s) from the scheduler queue", dropped)
 
     def waiting_seconds(self, session_id: str) -> float:
         """Age of the oldest live queued acquire of `session_id`, or 0.0."""
         if not session_id:
             return 0.0
         oldest = None
-        for item in self._heap:
+        for item in self._waiters:
             if item.session_id == session_id and not item.future.done():
                 if oldest is None or item.enqueued_at < oldest:
                     oldest = item.enqueued_at
@@ -297,6 +331,7 @@ class SessionAwareLLMScheduler:
         """Remove a session from timeout tracking once it is fully reaped."""
         self._session_first_active.pop(session_id, None)
         self._session_timeout_override.pop(session_id, None)
+        self._last_served.pop(session_id, None)
 
     def reset_session_budget(self, session_id: str) -> None:
         """Reset wall-clock budget tracking for a fresh user turn.

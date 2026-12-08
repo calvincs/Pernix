@@ -503,7 +503,7 @@ async def test_timed_out_waiters_are_reaped_from_the_heap():
             await sem.acquire(session_id=f"waiter{i}", timeout=0.01)
 
     assert sem.waiting == 0
-    assert len(sem._heap) == 0, f"dead waiters accumulated: {len(sem._heap)}"
+    assert len(sem._waiters) == 0, f"dead waiters accumulated: {len(sem._waiters)}"
 
     sem.release()
     assert sem.available == 1
@@ -525,7 +525,7 @@ async def test_cancelled_waiters_are_reaped_from_the_heap():
     await asyncio.gather(*tasks, return_exceptions=True)
 
     assert sem.waiting == 0
-    assert len(sem._heap) == 0
+    assert len(sem._waiters) == 0
 
     sem.release()
     assert sem.available == 1
@@ -549,7 +549,7 @@ async def test_live_waiters_are_never_dropped():
         await sem.acquire(session_id="doomed", timeout=0.01)
 
     assert sem.waiting == 1, "the live waiter must still be counted"
-    assert len(sem._heap) >= 1, "the live waiter must not be dropped"
+    assert len(sem._waiters) >= 1, "the live waiter must not be dropped"
 
     sem.release()
     await asyncio.wait_for(live, timeout=2)

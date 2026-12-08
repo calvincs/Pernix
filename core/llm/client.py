@@ -195,9 +195,9 @@ def sched_identity(session_id: str) -> tuple[float, int]:
     """Scheduling identity for in-band calls made on behalf of a live session.
 
     Compaction and reflect block the turn that awaits them, so they must queue
-    with the session's own FIFO position and priority. Acquiring with the
-    defaults (created_at=inf, PRIORITY_BACKGROUND) sorts them behind every
-    other session in the fair queue — a priority inversion in the hot path.
+    with the session's own priority and identity. Acquiring with the
+    defaults (created_at=inf, PRIORITY_BACKGROUND) ranks them behind every
+    worker in the fair queue — a priority inversion in the hot path.
     """
     created_at = float("inf")
     priority = PRIORITY_BACKGROUND
