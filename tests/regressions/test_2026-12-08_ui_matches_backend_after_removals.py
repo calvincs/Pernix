@@ -154,3 +154,12 @@ def test_every_end_reason_has_a_label_and_a_colour():
     assert "[text(meta.termination)]" not in tl
     app = _src("static/js/app.js")
     assert "endReasonLabel(event.termination_reason)" in app
+
+
+# U11: an RLM run stopped by its time limit or budget is "capped", not "failed".
+def test_rlm_caps_are_amber_not_red():
+    fn = _fn(_src("static/js/components/rlm-viewer.js"), "_statusCls")
+    i = fn.index("return 'capped'")
+    line = fn[fn.rfind("\n", 0, i) : i]
+    for status in ("iteration_cap", "timeout", "budget_exhausted"):
+        assert f"'{status}'" in line, status

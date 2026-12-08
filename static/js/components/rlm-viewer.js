@@ -90,7 +90,9 @@ function _mount(root, detail, stack) {
 function _statusCls(status) {
     if (status === 'running') return 'running';
     if (status === 'completed') return 'completed';
-    if (status === 'iteration_cap') return 'capped';
+    // A run that hit its time limit or call budget stopped at a cap the
+    // user set; it did not break. Amber, not red.
+    if (status === 'iteration_cap' || status === 'timeout' || status === 'budget_exhausted') return 'capped';
     return 'failed';
 }
 
