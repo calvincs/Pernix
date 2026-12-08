@@ -29,6 +29,9 @@ worker counts, the RLM run clock and so on) live in Settings; see
 | `_SLOT_CREDIT_MAX_S` | 3,600 s | `core/extensions/rlm/engine.py` | queue credit without end |
 | `KERNEL_IDLE_SECONDS` | 1,500 s | `core/kernel/__init__.py` | an idle kernel; must stay under the 1,800 s session reap |
 | `KERNEL_SNAPSHOT_MAX_BYTES`, `KERNEL_RSS_WARN_BYTES`, `KERNEL_SNAPSHOT_RETENTION_DAYS` | 256 MiB, 4 GiB, 30 | `core/kernel/__init__.py` | oversized state |
+| `KERNEL_MIN_LIVE` (cap = the larger of this and `max_concurrent_workers` + 2) | 3 | `core/kernel/__init__.py` | too many live kernels; a soft cap, a kernel whose session has a turn in progress is never evicted |
+| `MCP_MAX_DESCRIPTION_CHARS` | 1,024 | `core/extensions/mcp/bridge.py` | an MCP server filling the tool list with long descriptions |
+| `LARGE_RESULT_BIND_THRESHOLD` | 20,000 chars | `core/tools/executor.py` | a large tool result pasted into context instead of bound to a variable |
 
 With the RLM run clock at its 3,600 s default and the queue credit capped at
 3,600 s, one RLM run lasts at most about 2 h.
