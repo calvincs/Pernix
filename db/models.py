@@ -1442,7 +1442,7 @@ _TURN_IDLE_STATES = frozenset({"idle_ready", "awaiting_user", "awaiting_workers"
 # Roles whose body is structured and must be read whole. Everything else
 # (tool results, assistant answers) is read as a 200-char head — only the
 # error heuristic looks at it, and a single tool result can be 100s of KB.
-_TURN_JSON_ROLES = ("scout", "reflect", "eval", "compaction", "notice")
+_TURN_JSON_ROLES = ("scout", "reflect", "compaction", "notice")
 _TURN_JSON_ROLES_SQL = "(" + ", ".join(f"'{r}'" for r in _TURN_JSON_ROLES) + ")"
 
 _ARGS_SUMMARY_CAP = 160
@@ -1727,8 +1727,63 @@ def _turn_tokens(usage: list[dict]) -> dict:
     }
 
 
-def _turn_record(page_turn: dict, rows: list[dict], msgs: list[dict], usage: list[dict], now_ms: int) -> dict:
-    """Fold one turn's state-log rows, messages and usage rows into a record."""
+# Caps for a worker-checks result carried on a reflect entry.
+_CHECKS_LIST_CAP = 20
+_CHECKS_STR_CAP = 300
+
+
+def _turn_check_strs(value) -> list[str]:
+    """A stored checks list (or dict: its keys) as at most 20 short strings."""
+    if isinstance(value, dict):
+        value = list(value)
+    if not isinstance(value, list):
+        return []
+    out = []
+    for item in value[:_CHECKS_LIST_CAP]:
+        if isinstance(item, str):
+            text = item
+        elif isinstance(item, dict):
+            text = "; ".join(f"{k}: {v}" for k, v in item.items())
+        else:
+            text = str(item)
+        out.append(text[:_CHECKS_STR_CAP])
+    return out
+
+
+def _turn_checks(body: dict) -> dict | None:
+    """The worker-checks dict of a reflect row (core/worker_checks.py
+    `run_checks`) in the fixed shape the Verify card reads; None when the row
+    carries none."""
+    checks = body.get("checks")
+    if not isinstance(checks, dict):
+        return None
+    try:
+        gates_passed = int(checks.get("gates_passed") or 0)
+    except (TypeError, ValueError):
+        gates_passed = 0
+    return {
+        "checked": bool(checks.get("checked")),
+        "flags": _turn_check_strs(checks.get("flags")),
+        "deliverables_found": _turn_check_strs(checks.get("deliverables_found")),
+        "deliverables_missing": _turn_check_strs(checks.get("deliverables_missing")),
+        "deliverables_stale": _turn_check_strs(checks.get("deliverables_stale")),
+        "gates_passed": gates_passed,
+        "over_budget": _turn_check_strs(checks.get("over_budget")),
+    }
+
+
+def _turn_record(
+    page_turn: dict,
+    rows: list[dict],
+    msgs: list[dict],
+    usage: list[dict],
+    now_ms: int,
+    checks_apply: bool = False,
+) -> dict:
+    """Fold one turn's state-log rows, messages and usage rows into a record.
+
+    `checks_apply` says whether deterministic worker checks run on this
+    session's turns (worker sessions only)."""
     first, last = rows[0], rows[-1]
     closed = last["to_state"] in _TURN_IDLE_STATES
     running = page_turn["_running"]
@@ -1749,7 +1804,6 @@ def _turn_record(page_turn: dict, rows: list[dict], msgs: list[dict], usage: lis
     tool_calls: list[dict] = []
     scouts: list[dict] = []
     reflects: list[dict] = []
-    evals: list[dict] = []
     compactions: list[dict] = []
     notices: list[dict] = []
     model_votes: dict[str, int] = {}
@@ -1795,16 +1849,10 @@ def _turn_record(page_turn: dict, rows: list[dict], msgs: list[dict], usage: lis
             else:
                 for key in ("verdict", "reasoning", "diagnostic", "what_worked"):
                     entry[key] = body.get(key)
+                mode = body.get("reflect_mode")
+                entry["mode"] = mode if isinstance(mode, str) else None
+                entry["checks"] = _turn_checks(body)
             reflects.append(entry)
-        elif role == "eval":
-            body, raw = _turn_json_body(msg["content"])
-            # Older rows only: nothing writes role='eval' any more (the gate
-            # runner's rows went in migration v51). The turn keeps a count and
-            # the raw text of a row that does not parse.
-            if body is None:
-                evals.append({"attempt": len(evals) + 1, "raw": raw})
-                continue
-            evals.append({"attempt": body.get("attempt", len(evals) + 1)})
         elif role == "compaction":
             body, raw = _turn_json_body(msg["content"])
             meta = msg["_meta"] or {}
@@ -1839,7 +1887,7 @@ def _turn_record(page_turn: dict, rows: list[dict], msgs: list[dict], usage: lis
         # visible in `phases`.
         "scout": scouts[0] if scouts else None,
         "reflect": reflects,
-        "eval": evals,
+        "checks_apply": checks_apply,
         "compactions": compactions,
         "notices": notices,
         "tokens": _turn_tokens(usage),
@@ -1865,6 +1913,10 @@ def get_turns(session_id: str, before_turn: int = 0, limit: int = 20) -> dict:
             (session_id,),
         ).fetchone()
         newest_turn = int(newest_row["t"]) if newest_row else 0
+        # Worker checks run on worker sessions only (sessions/hooks.py); read
+        # the type once per page, not per turn.
+        type_row = conn.execute("SELECT session_type FROM sessions WHERE id = ?", (session_id,)).fetchone()
+        checks_apply = bool(type_row) and type_row["session_type"] == "worker"
 
         # One row per turn: the page itself, plus the turn the caller paged
         # back from (its start bounds our newest turn's tail) and one turn
@@ -1972,7 +2024,12 @@ def get_turns(session_id: str, before_turn: int = 0, limit: int = 20) -> dict:
 
     turns = [
         _turn_record(
-            entry, by_turn[entry["turn_id"]], msgs_by_turn[entry["turn_id"]], usage_by_turn[entry["turn_id"]], now_ms
+            entry,
+            by_turn[entry["turn_id"]],
+            msgs_by_turn[entry["turn_id"]],
+            usage_by_turn[entry["turn_id"]],
+            now_ms,
+            checks_apply,
         )
         for entry in reversed(page)
         if by_turn[entry["turn_id"]]

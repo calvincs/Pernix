@@ -116,8 +116,11 @@ One record per turn, newest first, holding everything the agent produced inside 
     "tool_calls": [ {"message_id","call_id","name","args_summary","latency_ms","was_error","started_at"} ],
     "scout":  {"approach","tools","tool_rationale","memory","model","scout_model",
                "latency_ms","from_cache","from_fallback","reused_prior", …} | null,
-    "reflect": [ {"attempt","verdict","reasoning","diagnostic","what_worked"} ],  // worker-check rows; older turns: LLM grades
-    "eval":    [ {"attempt"} ],  // older turns only; nothing writes eval rows now
+    "reflect": [ {"attempt","verdict","reasoning","diagnostic","what_worked",
+                  "mode": "checks|null",
+                  "checks": {"checked","flags","deliverables_found","deliverables_missing",
+                             "deliverables_stale","gates_passed","over_budget"} | null} ],  // worker-check rows; older turns: LLM grades
+    "checks_apply": true,
     "compactions": [ {"summary","compacted_up_to","original_count","at"} ],
     "notices": [ {"text","at"} ],
     "tokens": {"prompt","completion","total","calls","cost_estimate","models"},
@@ -132,11 +135,13 @@ One record per turn, newest first, holding everything the agent produced inside 
 
 **`was_error`** is the executor's own verdict, stamped on the tool row (`metadata.was_error`): the call raised, timed out, returned nothing, or returned an `Error:`. For rows written before that stamp existed it falls back to the transcript's old heuristic. It is deliberately narrower than that heuristic, which also flagged any result merely *containing* a traceback — 336 rows on the owner's box, nearly all successful `bash` calls whose script printed one.
 
+**`reflect[].checks`** is the deterministic worker-check result (`core/worker_checks.py`) for that attempt: `checked` (bool: a named file or gate applied), `flags` (why it failed), `deliverables_found` / `deliverables_missing` / `deliverables_stale` (paths; stale = existed before the run), `gates_passed` (int), `over_budget` (one readable line per file over its stated size). Lists hold at most 20 entries of at most 300 characters. It is null, and `mode` null, on older LLM-graded rows. **`checks_apply`** is true when the session is a worker session, the only kind whose turns get checks; on other sessions an empty `reflect` means nothing applied, not that a check was skipped.
+
 **`tokens.cost_estimate`** is null, not `0`, when no usage row priced itself — an unpriced local model has no cost, which is not the same as a free one. **`model`** is the model most assistant rows in the turn recorded; null for turns saved before assistant rows carried it.
 
 **Messages are joined by time window**, not by `metadata.parent_user_msg_id`: that stamp names the turn root a row was written under, but `current_turn_user_msg_id` survives turns that never refresh it — on session `e058985e52df` one user message is stamped as the parent of four different turns — so keying on it collapses their work together. In the gap between two turns the discriminator is role: a `user` row there is the prompt that opened the next turn, everything else is the previous turn's post-hook tail.
 
-Malformed JSON in a message never fails the request. A scout, reflect or eval body that will not parse comes back as `{"raw": "<head of the content>"}`; a compaction summary that is prose rather than the usual fenced JSON block comes back as that text. `reflect_count` is the old name of `retry_count`, sent as well until 3.5.3.
+Malformed JSON in a message never fails the request. A scout or reflect body that will not parse comes back as `{"raw": "<head of the content>"}`; a compaction summary that is prose rather than the usual fenced JSON block comes back as that text. `reflect_count` is the old name of `retry_count`, sent as well until 3.5.3. Old `role='eval'` rows (nothing writes them now) are ignored; the payload has no `eval` key.
 
 `/state-log` and the message endpoints are unchanged — this is an additional view over the same rows.
 
