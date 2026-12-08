@@ -199,6 +199,34 @@ its first start on the new version.
 - **Not removed:** `data/telos/` and `data/candor/` (yours to delete), and
   the `workflow_runs` table.
 
+### Settings: version, new defaults, locks and errors
+
+- **`settings.json` now carries `settings_version`.** The first start on
+  3.5.2 migrates an older file once and writes it back, logging one
+  `settings: <key> <old> -> <new>` line per changed key. Three defaults
+  move: `max_tool_rounds` 50 → 500, `shell_timeout` 30 → 600 and
+  `rlm_timeout_seconds` 900 → 3600. The rule is strict: a saved value that
+  **equals the old default** takes the new default; any other saved value,
+  higher or lower, was set by hand and is kept; a key missing from the file
+  takes the new default. Nothing else in the file changes. To keep an old
+  default on purpose, set it again in Settings after the upgrade.
+- **`workspace_scratch_dirs` is empty for a fresh install.** It is not
+  migrated: an existing install keeps the list it saved. Clearing it (or
+  `embedding_fallback_model`) in Settings now survives a restart.
+- **Three more keys are edit-locked:** `mcp_stdio_enabled`,
+  `trust_local_requests` and `cors_origins`. To change one, edit
+  `data/settings.json` and restart. The lock covers the settings API and
+  the browser; it is not a sandbox against an agent with a shell.
+- **`POST /api/settings` returns 400 on any invalid value** (out of range,
+  unknown enum, wrong type, or a locked key) and applies nothing from that
+  request; the 400 names each bad key and what it accepts. Until 3.5.1 most
+  of these were dropped behind a 200. Scripts that post settings should
+  check the status.
+- **Higher ceilings:** `shell_timeout` 7200, `rlm_timeout_seconds` 14400,
+  `rlm_max_subcalls` 5000, `max_tool_rounds` 5000, `browser_timeout` 600,
+  `scout_timeout` 600.
+- `GET /api/settings` no longer returns `vapid_private_key`.
+
 ## Upgrading to 3.5.1
 
 Patch release, tagged as `v3.5.1`. No migrations. Update `main` (or check out
