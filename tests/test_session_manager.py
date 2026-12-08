@@ -167,7 +167,7 @@ async def test_prompt_queues_when_busy():
 
 
 async def test_prompt_rejects_full_queue(monkeypatch):
-    monkeypatch.setattr("config.settings.max_pending_messages", 2)
+    monkeypatch.setattr("sessions.manager.MAX_PENDING_MESSAGES", 2)
     mgr = _make_manager()
     sid = mgr.create_session(title="Full Queue")
     session = mgr.get(sid)

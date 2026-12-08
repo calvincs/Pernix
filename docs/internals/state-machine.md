@@ -219,7 +219,7 @@ Three ways a request lands in a session:
 
 - **ready** (IDLE_READY / AWAITING_USER, and not still settling a prior turn — `_turn_in_flight`) → launch `_run_agent_safe()` (`manager.py:1211`). Which states count as ready, and which reject rather than queue, is §0.6.
 - **busy** → fold into the running turn's message row if it lands within the 3s rapid-fire window (`RAPID_FIRE_WINDOW_SECONDS`, `manager.py:24`), else append to `session.pending_messages` deque and emit `session.queued` (`manager.py:1071-1080`)
-- **queue full** (`len >= max_pending_messages`) → reject with `session.queue_full` event (`manager.py:995-1008`)
+- **queue full** (`len >= MAX_PENDING_MESSAGES`, 50, a constant in `sessions/manager.py`) → reject with `session.queue_full` event (`manager.py:995-1008`)
 
 When the turn finishes, `_process_pending()` (`manager.py:2359`) drains the next queued message under the same lock.
 

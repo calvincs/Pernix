@@ -523,6 +523,9 @@ def _slot_wait_seconds(session_id: str) -> float:
         return 0.0
 
 
+# Backpressure: the most prompts one session queues behind a running turn.
+MAX_PENDING_MESSAGES = 50
+
 # A parked parent gives up on its workers when no watched worker has made
 # progress for this long (see worker_stall_seconds). Independent of the
 # reaper's idle limit.
@@ -2217,7 +2220,7 @@ class SessionManager:
             # "answer-received" via _run_agent_safe's start-state detection).
             # CANCELLING rejects outright — the queue is cleared during cancel,
             # re-prompting should be an explicit user act. Other mid-turn
-            # states queue, subject to max_pending_messages.
+            # states queue, subject to MAX_PENDING_MESSAGES.
             current_v2 = sv2._current_state(session)
             # A person's message to a parent parked on its workers runs now,
             # as an interjection: the workers keep running and the parent
@@ -2237,12 +2240,12 @@ class SessionManager:
                 current_v2 not in (sv2.SessionStateV2.IDLE_READY, sv2.SessionStateV2.AWAITING_USER) and not interject
             ):
                 # Backpressure: reject if queue is full
-                if len(session.pending_messages) >= settings.max_pending_messages:
+                if len(session.pending_messages) >= MAX_PENDING_MESSAGES:
                     session.emit_event(
                         {
                             "type": "session.queue_full",
                             "pending": len(session.pending_messages),
-                            "max": settings.max_pending_messages,
+                            "max": MAX_PENDING_MESSAGES,
                         }
                     )
                     logger.warning(

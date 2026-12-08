@@ -103,7 +103,7 @@ async def test_a_full_queue_does_not_strand_the_session_either(mgr, monkeypatch)
 
     sid, qid = _asking_session(mgr)
     session = mgr.get(sid)
-    monkeypatch.setattr(settings, "max_pending_messages", 0)
+    monkeypatch.setattr("sessions.manager.MAX_PENDING_MESSAGES", 0)
     hold = asyncio.Event()
     session.task = asyncio.create_task(hold.wait())
     try:

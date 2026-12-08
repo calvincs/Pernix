@@ -124,7 +124,7 @@ async def test_rejected_answer_stays_open(manager, monkeypatch, refusal):
     if refusal == "shutting_down":
         manager.close_admission()
     elif refusal == "queue_full":
-        monkeypatch.setattr(settings, "max_pending_messages", 1)
+        monkeypatch.setattr("sessions.manager.MAX_PENDING_MESSAGES", 1)
         session.pending_messages.append(PendingMessage("existing"))
         blocker = session.task = asyncio.create_task(asyncio.Event().wait())
     try:
