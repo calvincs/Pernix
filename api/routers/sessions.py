@@ -217,8 +217,9 @@ async def get_session_goal(session_id: str):
 async def kernel_status():
     """Live kernel counts + whether THIS deployment has kernels enabled."""
     from config import settings
+    from core.kernel import kernel_cap
 
-    out = {"enabled": settings.session_kernel_enabled, "kernels": 0, "alive": 0, "max": settings.kernel_max_concurrent}
+    out = {"enabled": settings.session_kernel_enabled, "kernels": 0, "alive": 0, "max": kernel_cap()}
     if settings.session_kernel_enabled:
         try:
             from core.kernel import get_kernel_registry
