@@ -77,3 +77,11 @@ def test_round_renewal_line_is_a_checkpoint_not_a_cap():
     br = _branch(app, "type === 'turn.round_renewal'", "type === 'tool.call.intercepted'")
     assert "event.authorized" not in br
     assert "Round checkpoint ${event.granted}" in br and "event.rounds_spent" in br
+
+
+# U6: settings text names no removed reflect, eval or gate machinery.
+def test_settings_text_names_no_removed_graders():
+    st = _src("static/js/components/modals/settings.js")
+    assert "reflect verdicts" not in st and "compaction/reflect/eval" not in st
+    assert "(a gate," not in st and "terminals and gates" not in st
+    assert "compaction summaries, the RLM root" in st

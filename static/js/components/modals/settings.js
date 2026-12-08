@@ -434,7 +434,7 @@ const SECTIONS = [
     {
         title: 'Retries',
         tab: 'agent',
-        description: 'A turn whose deterministic checks fail (a gate, a missing or oversized worker deliverable) is re-run automatically, up to this many times. No model grades the turn.',
+        description: 'A turn whose deterministic checks fail (a deterministic check, a missing or oversized worker deliverable) is re-run automatically, up to this many times. No model grades the turn.',
         fields: [
             { key: 'check_max_retries', label: 'Max Retries', type: 'number' },
             { key: 'check_max_retries_worker', label: 'Max Retries (workers)', type: 'number' },
@@ -523,7 +523,7 @@ const SECTIONS = [
     {
         title: 'Scratch folder',
         tab: 'storage',
-        description: 'The agent keeps throwaway files in tmp/ inside the workspace (its TMPDIR for bash, jobs, terminals and gates) rather than the system /tmp. The workspace survives rebuilds, so the idle sweep deletes each top-level entry of data/workspace/tmp once nothing inside it has changed for this many days.',
+        description: 'The agent keeps throwaway files in tmp/ inside the workspace (its TMPDIR for bash, jobs and terminals) rather than the system /tmp. The workspace survives rebuilds, so the idle sweep deletes each top-level entry of data/workspace/tmp once nothing inside it has changed for this many days.',
         fields: [
             {
                 key: 'workspace_tmp_retention_days',
@@ -591,7 +591,7 @@ const SECTIONS = [
 
 const MODEL_SELECT_FIELDS = [
     // Three chat-model roles (2026-08 consolidation), any provider:
-    // Primary = agent turns + quality-critical calls (compaction/reflect/eval);
+    // Primary = agent turns + quality-critical calls (compaction, the RLM root);
     // Background = fast/offline tier (scout, titles, distill, snooze, dream,
     // RLM sub-calls); Backup = used when Primary or Background fail.
     { key: 'llm_model', label: 'Primary Model', type: 'model-select' },
@@ -1629,7 +1629,7 @@ function buildModelsTab() {
     const selectFields = MODEL_SELECT_FIELDS.map(f => buildField(f, _original[f.key]));
     const selectSection = el('div', { class: 'settings-section' }, [
         el('h3', {}, [text('Model Roles')]),
-        el('p', { class: 'or-hint' }, [text('Primary handles conversations and every quality-critical call (compaction summaries, reflect verdicts, eval). Background is the fast/offline tier: scout planning, titles, memory distillation, idle-time work, and RLM sub-calls. Backup answers a call that still fails after its retries, and only when automatic failover is switched on below; it is off by default. Any configured provider works for any role.')]),
+        el('p', { class: 'or-hint' }, [text('Primary handles conversations and every quality-critical call (compaction summaries, the RLM root). Background is the fast/offline tier: scout planning, titles, memory distillation, idle-time work, and RLM sub-calls. Backup answers a call that still fails after its retries, and only when automatic failover is switched on below; it is off by default. Any configured provider works for any role.')]),
         ...selectFields,
     ]);
 
