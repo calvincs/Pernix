@@ -60,6 +60,8 @@ let _scoutContainer = null;
 // and cleared synchronously inside _replayMessages — nothing can interleave.
 let _renderTarget = null;
 
+const TRANSCRIPT_SKIPPED_ROLES = new Set(['compaction', 'eval']);
+
 function _messagesInner() {
     return _renderTarget || document.getElementById('messages-inner');
 }
@@ -1235,7 +1237,10 @@ function _replayMessages(messages, { container = null } = {}) {
     _replayingTranscript = true;
     try {
         for (const m of messages) {
-            if (m.role === 'compaction') continue;
+            // Internal rows with no card: compaction summaries, and eval
+            // rows older builds stored (that grader is gone). Skipped, so
+            // they never fall through to render as a chat bubble.
+            if (TRANSCRIPT_SKIPPED_ROLES.has(m.role)) continue;
             if (m.role === 'scout') {
                 // Render persisted scout report
                 closeToolGroup();
@@ -1260,20 +1265,6 @@ function _replayMessages(messages, { container = null } = {}) {
                     const info = m.metadata ? JSON.parse(m.metadata) : {};
                     renderModelDivider(info);
                 } catch { /* skip malformed divider metadata */ }
-                continue;
-            }
-            if (m.role === 'eval') {
-                closeToolGroup();
-                try {
-                    const evalData = JSON.parse(m.content);
-                    // Rows left by older builds only. A gate-runner row
-                    // ({kind:'gate'}) is skipped: that runner was removed,
-                    // migration v51 deletes its rows, and renderEvalCard
-                    // would show one as a red "0/0 passed".
-                    if (!(evalData && evalData.kind === 'gate')) {
-                        renderEvalCard(evalData);
-                    }
-                } catch { /* skip malformed eval data */ }
                 continue;
             }
             // A tool-round assistant row carries the tool_calls and no text.
@@ -6814,67 +6805,6 @@ function renderReflectCard(event) {
     scrollToBottom();
 }
 
-function renderEvalCard(event) {
-    // event shape: {results: [{feature, title, passed, scores, feedback}], all_passed}
-    const inner = _messagesInner();
-    const scroll = _messagesScroll();
-    const emptyEl = inner.querySelector('.empty-state');
-    if (emptyEl) emptyEl.remove();
-
-    const results = Array.isArray(event.results) ? event.results : [];
-    const allPassed = !!event.all_passed;
-    const passedCount = results.filter(r => r && r.passed).length;
-    const verdict = allPassed ? 'pass' : 'fail';
-    const headerText = `eval — ${passedCount}/${results.length} passed`;
-
-    const reflectModel = event.reflect_model || '';
-    const headerChildren = [
-        el('span', { class: 'scout-toggle' }, [icon('chevron-down', { size: 10 })]),
-        el('span', { class: `reflect-badge reflect-${verdict}` }, [text(verdict)]),
-        el('span', {}, [text(headerText)]),
-    ];
-    if (reflectModel) {
-        headerChildren.push(el('span', { class: 'reflect-model-chip', title: 'reflect model' }, [text(reflectModel)]));
-    }
-    const header = el('div', { class: 'reflect-header' }, headerChildren);
-
-    const sections = [];
-    for (const r of results) {
-        if (!r) continue;
-        const status = r.passed ? '✓ PASS' : '✗ FAIL';
-        const titleLine = el('div', { class: 'scout-section-label' }, [
-            text(`${status} — ${r.title || r.feature || '(untitled)'}`),
-        ]);
-        const bodyParts = [];
-        const scores = r.scores && typeof r.scores === 'object' ? r.scores : {};
-        for (const [crit, score] of Object.entries(scores)) {
-            const scoreFmt = (typeof score === 'number') ? score.toFixed(2) : String(score);
-            bodyParts.push(el('div', { class: 'scout-section-body' }, [
-                text(`[${scoreFmt}] ${crit}`),
-            ]));
-        }
-        if (r.feedback) {
-            bodyParts.push(el('div', { class: 'scout-section-body' }, [
-                el('strong', {}, [text('Feedback: ')]),
-                text(r.feedback),
-            ]));
-        }
-        sections.push(el('div', { class: 'scout-section' }, [titleLine, ...bodyParts]));
-    }
-
-    const body = el('div', { class: 'scout-body' }, sections);
-    // Collapsed by default if everything passed; expanded if any failed.
-    const collapsed = allPassed ? ' scout-collapsed' : '';
-    const container = el('div', { class: `reflect-activity${collapsed}` }, [header, body]);
-    _makeDisclosure(header, !collapsed, () => {
-        container.classList.toggle('scout-collapsed');
-        return !container.classList.contains('scout-collapsed');
-    });
-
-    inner.appendChild(container);
-    scrollToBottom();
-}
-
 function _extractHostname(url) {
     try { return new URL(url).hostname; } catch { return url.slice(0, 40); }
 }
@@ -7340,7 +7270,7 @@ async function exportTranscript() {
             } else if (m.role === 'system' || m.role === 'notice') {
                 lines.push(`*${(m.content || '').trim()}*`, '');
             }
-            // scout/reflect/eval/compaction internals are noise in an export
+            // scout/reflect/compaction internals and old eval rows are noise in an export
         }
 
         const blob = new Blob([lines.join('\n')], { type: 'text/markdown' });

@@ -941,8 +941,7 @@ const _VERDICT_CLASS = {
 
 function _verifyCard(turn) {
     const reflects = turn.reflect || [];
-    const evals = turn.eval || [];
-    if (!reflects.length && !evals.length) {
+    if (!reflects.length) {
         return _storyCard('Verify', [_storyEmpty('No verification ran.')]);
     }
 
@@ -964,19 +963,6 @@ function _verifyCard(turn) {
         if (typeof entry.raw === 'string') block.push(el('pre', { class: 'tl-story-raw' }, [text(entry.raw)]));
         parts.push(el('div', { class: 'tl-verify-block' }, block.filter(Boolean)));
     }
-
-    for (const attempt of evals) {
-        if (typeof attempt.raw === 'string') {
-            parts.push(el('div', { class: 'tl-verify-block' }, [
-                el('div', { class: 'tl-verify-head' }, [
-                    el('span', { class: 'tl-verify-attempt' }, [text(`eval ${attempt.attempt}`)]),
-                    el('span', { class: 'tl-chip' }, [text('unparsed')]),
-                ]),
-                el('pre', { class: 'tl-story-raw' }, [text(attempt.raw)]),
-            ]));
-        }
-    }
-    if (!parts.length) return _storyCard('Verify', [_storyEmpty('No verification ran.')]);
     return _storyCard('Verify', parts);
 }
 
@@ -1058,6 +1044,18 @@ const NEW_TURN_REASONS = new Set(['prompt-arrived', 'answer-received', 'workers-
 // A failing check re-ran the turn. 'reflect-retry' is the name rows written
 // before 3.5.2 carry; both render the same (sessions/state_v2.py _RETRY_REASONS).
 const CHECK_RETRY_REASONS = new Set(['check-retry', 'reflect-retry']);
+
+// A retry reason an older build wrote whose machinery is gone (the eval grader):
+// old databases keep the rows, and they draw as a plain retry.
+const OLD_RETRY_REASONS = new Set(['eval-retry']);
+
+// The badge label of a retry edge, or null when the reason is not a retry.
+// Every place that counts or badges retries asks this one lookup.
+function _retryLabel(reason) {
+    if (CHECK_RETRY_REASONS.has(reason)) return 'check';
+    if (OLD_RETRY_REASONS.has(reason)) return 'retry';
+    return null;
+}
 
 const LIVE_TICK_MS = 1000;
 
@@ -1151,7 +1149,6 @@ function _startLiveTurn(row, ts) {
         tool_calls: [],
         scout: null,
         reflect: [],
-        eval: [],
         compactions: [],
         notices: [],
         tokens: {},
@@ -1175,8 +1172,8 @@ function _endLiveTurn(ts, row) {
     _paintLiveRow();
     _stopLiveClock();
     // Verify and Remembers are written AFTER the transition that parks the
-    // machine, so the ordinary debounce is a race against the reflect and eval
-    // rows landing. One more pass, late enough to have lost it.
+    // machine, so the ordinary debounce is a race against the check rows
+    // landing. One more pass, late enough to have lost it.
     if (_laneSettleTimer) clearTimeout(_laneSettleTimer);
     _laneSettleTimer = setTimeout(() => { _laneSettleTimer = null; _refetchLanePage(); }, LANE_SETTLE_MS);
 }
@@ -1857,7 +1854,7 @@ function _renderMap(pane, opts = {}) {
     const compactions = stateLog.filter(r =>
         r.reason === 'compact-proactive' || r.reason === 'compact-critical' || r.reason === 'compact-overflow'
     ).length;
-    const retries = stateLog.filter(r => CHECK_RETRY_REASONS.has(r.reason) || r.reason === 'eval-retry').length;
+    const retries = stateLog.filter(r => _retryLabel(r.reason)).length;
     const totalElapsed = stateLog.reduce((s, r) => s + (r.elapsed_ms || 0), 0);
 
     if (distinctTurns > 0) captionParts.push(el('span', { class: 'tl-caption-stat' }, [text(`${distinctTurns} turn${distinctTurns === 1 ? '' : 's'}`)]));
@@ -2092,7 +2089,7 @@ function _computeTurnMeta(entries) {
         if (!meta.has(turn)) {
             meta.set(turn, {
                 elapsedMs: 0, toolCount: 0, termination: null, parentTurnId: null,
-                compactions: 0, checkRetries: 0, evalRetries: 0, errors: 0,
+                compactions: 0, retries: 0, errors: 0,
             });
         }
         const m = meta.get(turn);
@@ -2104,8 +2101,7 @@ function _computeTurnMeta(entries) {
             if (d.parent_turn_id != null && m.parentTurnId == null) m.parentTurnId = d.parent_turn_id;
             const reason = d.reason || '';
             if (reason === 'compact-proactive' || reason === 'compact-critical' || reason === 'compact-overflow') m.compactions++;
-            if (CHECK_RETRY_REASONS.has(reason)) m.checkRetries++;
-            if (reason === 'eval-retry') m.evalRetries++;
+            if (_retryLabel(reason)) m.retries++;
         } else {
             m.toolCount++;
         }
@@ -2135,8 +2131,7 @@ function _buildTurnHeader(turn, meta = {}) {
     if (meta.elapsedMs) parts.push(el('span', { class: 'tl-turn-meta' }, [text(_fmtMs(meta.elapsedMs))]));
     if (meta.toolCount) parts.push(el('span', { class: 'tl-turn-meta' }, [text(`${meta.toolCount} tool${meta.toolCount === 1 ? '' : 's'}`)]));
     if (meta.compactions) parts.push(el('span', { class: 'tl-turn-meta' }, [text(`${meta.compactions} compaction${meta.compactions === 1 ? '' : 's'}`)]));
-    if (meta.checkRetries) parts.push(el('span', { class: 'tl-turn-meta' }, [icon('refresh', { size: 10 }), text(`${meta.checkRetries} check`)]));
-    if (meta.evalRetries) parts.push(el('span', { class: 'tl-turn-meta' }, [icon('refresh', { size: 10 }), text(`${meta.evalRetries} eval`)]));
+    if (meta.retries) parts.push(el('span', { class: 'tl-turn-meta' }, [icon('refresh', { size: 10 }), text(`${meta.retries} retr${meta.retries === 1 ? 'y' : 'ies'}`)]));
     if (meta.errors) parts.push(el('span', { class: 'tl-turn-meta tl-turn-errors' }, [text(`${meta.errors} error${meta.errors === 1 ? '' : 's'}`)]));
     if (meta.termination) {
         const slug = meta.termination.replace(/_/g, '-');
@@ -2216,8 +2211,8 @@ function _buildStateRow(row, ts) {
     const badge = (cls, name, label) => el('span', { class: `tl-badge ${cls}` }, [
         icon(name, { size: 10 }), text(label),
     ]);
-    if (CHECK_RETRY_REASONS.has(reason)) badges.push(badge('tl-badge-retry', 'refresh', 'check'));
-    else if (reason === 'eval-retry') badges.push(badge('tl-badge-retry', 'refresh', 'eval'));
+    const retryLabel = _retryLabel(reason);
+    if (retryLabel) badges.push(badge('tl-badge-retry', 'refresh', retryLabel));
     if (toState === 'awaiting_user') badges.push(badge('tl-badge-await', 'clock', 'awaiting'));
     else if (toState === 'awaiting_workers') badges.push(badge('tl-badge-await', 'clock', 'workers'));
     if (toState === 'paused' || toState === 'pause_requested') badges.push(badge('tl-badge-pause', 'pause', 'paused'));

@@ -1266,6 +1266,12 @@ def check_rows(browser):
         {"card": un, "bg": cards["uncheckedBg"]},
     )
     check("check-rows", "transcript: no card speaks as the old grader", "reflect —" not in cards["text"], "")
+    check(
+        "check-rows",
+        "transcript: an old eval row is skipped, not drawn as a card or a bubble",
+        "OLD-EVAL-ROW" not in cards["text"] and "eval —" not in cards["text"],
+        cards["text"][-200:],
+    )
 
     pg.click("#state-badge")
     time.sleep(0.6)
@@ -1273,6 +1279,21 @@ def check_rows(browser):
     s1 = _select_lane_turn(pg, 1)
     s2 = _select_lane_turn(pg, 2)
     pg.screenshot(path=f"{shots}/{tag}-check-rows-story.png")
+    pg.evaluate(
+        "() => [...document.querySelectorAll('#timeline-modal .tab-btn')]"
+        ".find(b => b.textContent.trim() === 'Timeline')?.click()"
+    )
+    time.sleep(0.6)
+    badges = pg.evaluate(
+        "() => [...document.querySelectorAll('#timeline-modal .tl-badge')].map(b => [b.className, b.textContent.trim()])"
+    )
+    pg.screenshot(path=f"{shots}/{tag}-check-rows-list.png")
+    check(
+        "check-rows",
+        "Timeline: an old eval-retry edge reads as a plain retry badge",
+        any("tl-badge-retry" in c and t == "retry" for c, t in badges) and not any("eval" in t for _, t in badges),
+        badges,
+    )
     check(
         "check-rows",
         "Verify card: check 1 carries the flagged chip in the fail style",

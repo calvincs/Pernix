@@ -707,6 +707,56 @@ tl_msg(
 )
 tl_log(ck_sid, 2, "finalizing", "idle_ready", "turn-complete", c2 + 24 * SEC, elapsed_ms=3 * SEC)
 
+# turn 3: rows an older build wrote. An eval card's row (that grader is gone;
+# the transcript skips it) and an eval-retry edge (drawn as a plain retry).
+c3 = CK_BASE + 240 * SEC
+tl_msg(ck_sid, "user", c3 - 2, "Build the export and grade it.")
+tl_log(ck_sid, 3, "idle_ready", "scouting", "prompt-arrived", c3, elapsed_ms=90 * SEC)
+tl_log(ck_sid, 3, "scouting", "processing", "scout-done", c3 + 4 * SEC, elapsed_ms=4 * SEC)
+tl_log(ck_sid, 3, "processing", "finalizing", "loop-complete", c3 + 20 * SEC, elapsed_ms=16 * SEC)
+tl_msg(
+    ck_sid,
+    "eval",
+    c3 + 21 * SEC,
+    json.dumps(
+        {
+            "results": [
+                {"feature": "export", "title": "Old grader result", "passed": False, "feedback": "OLD-EVAL-ROW"}
+            ],
+            "all_passed": False,
+        }
+    ),
+)
+tl_log(
+    ck_sid, 3, "finalizing", "scouting", "eval-retry", c3 + 22 * SEC, elapsed_ms=2 * SEC, retry_index=1, retry_count=1
+)
+tl_log(
+    ck_sid, 3, "scouting", "processing", "scout-done", c3 + 25 * SEC, elapsed_ms=3 * SEC, retry_index=1, retry_count=1
+)
+tl_log(
+    ck_sid,
+    3,
+    "processing",
+    "finalizing",
+    "loop-complete",
+    c3 + 40 * SEC,
+    elapsed_ms=15 * SEC,
+    retry_index=1,
+    retry_count=1,
+    termination_reason="complete",
+)
+tl_log(
+    ck_sid,
+    3,
+    "finalizing",
+    "idle_ready",
+    "turn-complete",
+    c3 + 42 * SEC,
+    elapsed_ms=2 * SEC,
+    retry_index=1,
+    retry_count=1,
+)
+
 # --- notifications: one row per tier, a coalesced repeat, a dismissed row ------
 # check.py's bell pass finds these by title. Only the interrupt row may count
 # on the badge; the two open bell rows make the dot; the log row and the

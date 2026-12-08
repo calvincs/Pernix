@@ -2356,16 +2356,6 @@ body.sidebar-resizing {
 .reflect-exhausted { background: var(--error-subtle); color: var(--error); }
 .reflect-flagged { background: var(--error-subtle); color: var(--error); }
 .reflect-unchecked { background: var(--bg-subtle); color: var(--text-dim); }
-.reflect-model-chip {
-    margin-left: auto;
-    padding: 1px 6px;
-    border-radius: 3px;
-    font-family: var(--font-mono, ui-monospace, monospace);
-    font-size: 10px;
-    color: var(--text-faint);
-    border: 1px solid var(--border-subtle);
-    background: var(--bg-surface);
-}
 
 /* System messages */
 .message.system .content {
