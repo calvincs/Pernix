@@ -112,11 +112,10 @@ def test_every_tool_exposing_timeout_declares_a_ceiling():
 def test_batch_timeout_covers_the_slowest_tool_in_the_batch():
     """The gather backstop must never fire before a per-call timeout.
 
-    A parallel_safe tool registered above settings.tool_timeout would
-    otherwise blow up the whole round instead of failing one call.
+    A parallel_safe tool registered above the backstop would otherwise blow
+    up the whole round instead of failing one call.
     """
-    from config import settings
-    from core.tools.executor import _batch_timeout
+    from core.tools.executor import _DISPATCH_TIMEOUT_GRACE_S, _QUEUE_WAIT_CEILING_S, _batch_timeout
 
     reg = ToolRegistry()
     reg.register(
@@ -125,7 +124,7 @@ def test_batch_timeout_covers_the_slowest_tool_in_the_batch():
         description="s",
         parameters={"type": "object", "properties": {}},
         parallel_safe=True,
-        timeout=settings.tool_timeout + 600,
+        timeout=900,
     )
     reg.register(
         "fast_par",
@@ -137,16 +136,16 @@ def test_batch_timeout_covers_the_slowest_tool_in_the_batch():
     )
 
     calls = [{"name": "fast_par", "arguments": {}}, {"name": "slow_par", "arguments": {}}]
-    assert _batch_timeout([0, 1], calls, reg) > settings.tool_timeout + 600
-    # An all-fast batch still gets at least the configured floor.
-    assert _batch_timeout([0], calls, reg) > settings.tool_timeout
+    assert _batch_timeout([0, 1], calls, reg) > 900
+    # An all-fast batch is bounded by its own tools, not a global setting.
+    fast = _batch_timeout([0], calls, reg)
+    assert fast == _QUEUE_WAIT_CEILING_S + 5 + 2 * _DISPATCH_TIMEOUT_GRACE_S
 
 
 def test_batch_timeout_covers_the_queue_wait_ceiling_too():
     """A call's clock starts when a pool thread picks it up; the backstop
     must also cover the time it may sit queued behind a saturated pool,
     or a batch that queued ~280s and then ran normally loses the round."""
-    from config import settings
     from core.tools.executor import _QUEUE_WAIT_CEILING_S, _batch_timeout
 
     reg = ToolRegistry()
@@ -156,22 +155,20 @@ def test_batch_timeout_covers_the_queue_wait_ceiling_too():
         description="p",
         parameters={"type": "object", "properties": {}},
         parallel_safe=True,
-        timeout=settings.tool_timeout,
+        timeout=300,
     )
     calls = [{"name": "par", "arguments": {}}]
-    assert _batch_timeout([0], calls, reg) >= _QUEUE_WAIT_CEILING_S + settings.tool_timeout
+    assert _batch_timeout([0], calls, reg) >= _QUEUE_WAIT_CEILING_S + 300
 
 
 async def test_slow_parallel_tool_does_not_destroy_the_round():
     """Regression: one slow parallel call must not take its peers down.
 
-    Pre-fix the gather was bounded by a fixed settings.tool_timeout, so a
+    Pre-fix the gather was bounded by a fixed global timeout, so a
     tool registered above it raised TimeoutError out of execute_tool_round
     and discarded every sibling result along with it.
     """
     import time as _time
-
-    from config import settings
 
     reg = ToolRegistry()
     reg.register(
@@ -180,7 +177,7 @@ async def test_slow_parallel_tool_does_not_destroy_the_round():
         description="s",
         parameters={"type": "object", "properties": {}},
         parallel_safe=True,
-        timeout=settings.tool_timeout + 600,
+        timeout=900,
     )
     reg.register(
         "quick_par",

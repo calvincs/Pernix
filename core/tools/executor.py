@@ -430,7 +430,8 @@ def _batch_timeout(indices: list[int], tool_calls: list[dict], registry: ToolReg
     clock only starts once a pool thread picks it up) plus the slowest
     tool's timeout, so the backstop covers both; sizing it to the tool
     timeout alone meant a batch that queued ~280s behind a saturated pool
-    and then ran normally tripped the backstop at 305s.
+    and then ran normally tripped the backstop at 305s. There is no floor
+    beyond that: each call's own timeout already bounds it.
     """
     slowest = 0
     for i in indices:
@@ -438,7 +439,7 @@ def _batch_timeout(indices: list[int], tool_calls: list[dict], registry: ToolReg
         if tool is None:
             continue
         slowest = max(slowest, _resolve_timeout(tool, tool_calls[i].get("arguments", {})))
-    return _QUEUE_WAIT_CEILING_S + max(settings.tool_timeout, slowest) + _DISPATCH_TIMEOUT_GRACE_S
+    return _QUEUE_WAIT_CEILING_S + slowest + _DISPATCH_TIMEOUT_GRACE_S
 
 
 def _is_unattended_session(sid: str) -> bool:
