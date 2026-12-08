@@ -337,9 +337,8 @@ class Settings:
     # approach_guidance — this pattern indicates the LLM gave up, not that the
     # task needed no planning.
     scout_retry_on_empty_approach: bool = True
-    # When scout (Background role) exhausts its retries, it falls through to
-    # settings.fallback_model (Backup) for one more attempt before the
-    # deterministic stub report.
+    # When scout exhausts its retries it returns the deterministic stub report.
+    # It never calls another model: the harness does not switch models itself.
 
     # --- Tools / Shell ---
     tool_timeout: int = 300
