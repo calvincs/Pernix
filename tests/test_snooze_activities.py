@@ -122,7 +122,7 @@ async def test_consolidate_files_rate_limit(tmp_path, monkeypatch):
 async def test_consolidate_files_with_similar_files(tmp_path, monkeypatch):
     """Consolidate processes files when interval has elapsed."""
     monkeypatch.setattr("config.settings.memory_dir", str(tmp_path / "memories"))
-    monkeypatch.setattr("config.settings.snooze_consolidation_interval_hours", 0)
+    monkeypatch.setattr("core.snooze.CONSOLIDATION_INTERVAL_HOURS", 0)
     from db import models as db
 
     db.set_snooze_state("last_consolidation_scan", _old_timestamp())
@@ -162,7 +162,7 @@ async def test_reroute_rate_limit(tmp_path, monkeypatch):
 async def test_reroute_single_file(tmp_path, monkeypatch):
     """Reroute with only one file → skips."""
     monkeypatch.setattr("config.settings.memory_dir", str(tmp_path / "memories"))
-    monkeypatch.setattr("config.settings.snooze_consolidation_interval_hours", 0)
+    monkeypatch.setattr("core.snooze.CONSOLIDATION_INTERVAL_HOURS", 0)
     from db import models as db
 
     db.set_snooze_state("last_reroute_scan", _old_timestamp())
@@ -181,7 +181,7 @@ async def test_reroute_single_file(tmp_path, monkeypatch):
 async def test_reroute_with_multiple_files(tmp_path, monkeypatch):
     """Reroute with multiple files executes the no-LLM pass."""
     monkeypatch.setattr("config.settings.memory_dir", str(tmp_path / "memories"))
-    monkeypatch.setattr("config.settings.snooze_consolidation_interval_hours", 0)
+    monkeypatch.setattr("core.snooze.CONSOLIDATION_INTERVAL_HOURS", 0)
     from db import models as db
 
     db.set_snooze_state("last_reroute_scan", _old_timestamp())

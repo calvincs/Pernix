@@ -608,7 +608,7 @@ def test_archive_stale_open_questions_is_scoped_and_terminal(store):
 async def test_run_step_backpressure_pauses_generation(store, dream_on, monkeypatch):
     _seed_memory(store)
     monkeypatch.setattr("core.memory.store.get_memory_store", lambda: store)
-    monkeypatch.setattr(config.settings, "dream_max_pending", 1)
+    monkeypatch.setattr("core.dream.DREAM_MAX_PENDING", 1)
     # Three stale-evidence rows: instant expiries, no LLM involved.
     ev = [_mem_evidence(store, "pernix.config", 1000), _mem_evidence(store, "pernix.config", 2000)]
     for i in range(3):

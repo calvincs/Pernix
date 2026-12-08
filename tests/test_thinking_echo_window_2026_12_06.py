@@ -25,8 +25,8 @@ def echo_on(monkeypatch):
     monkeypatch.setattr("core.llm.reasoning.echo_enabled", lambda m: m == MODEL)
     monkeypatch.setattr("core.context.compiler.model_factor", lambda m: 1.0)
     monkeypatch.setattr(settings, "thinking_echo_scope", "turn", raising=False)
-    monkeypatch.setattr(settings, "thinking_echo_keep_rows", 4, raising=False)
-    monkeypatch.setattr(settings, "thinking_echo_max_chars", 0, raising=False)
+    monkeypatch.setattr("core.context.compaction.THINKING_ECHO_KEEP_ROWS", 4)
+    monkeypatch.setattr("core.context.compaction.THINKING_ECHO_MAX_CHARS", 0)
     monkeypatch.setattr(settings, "view_prune_prior_turns", False, raising=False)
 
 
@@ -52,12 +52,12 @@ def test_the_window_holds_n_to_2n_minus_1_rows(echo_on, n, echoed):
 
 
 def test_zero_keeps_every_row(echo_on, monkeypatch):
-    monkeypatch.setattr(settings, "thinking_echo_keep_rows", 0, raising=False)
+    monkeypatch.setattr("core.context.compaction.THINKING_ECHO_KEEP_ROWS", 0)
     assert _window(_rows(50)) is None
 
 
 def test_the_char_cap_moves_the_cut_by_whole_steps(echo_on, monkeypatch):
-    monkeypatch.setattr(settings, "thinking_echo_max_chars", 50_000, raising=False)
+    monkeypatch.setattr("core.context.compaction.THINKING_ECHO_MAX_CHARS", 50_000)
     # 11 rows of 10k: the step window is the newest 7 (70k), over the cap;
     # one more step leaves 3 (30k).
     assert _window(_rows(11, 10_000)) == {9, 10, 11}

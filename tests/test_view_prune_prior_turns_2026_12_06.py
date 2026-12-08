@@ -26,7 +26,7 @@ def cfg(monkeypatch):
     monkeypatch.setattr("core.context.compiler.model_factor", lambda m: 1.0)
     monkeypatch.setattr(settings, "view_prune_keep_recent", 4, raising=False)
     monkeypatch.setattr(settings, "view_prune_min_chars", 1_000, raising=False)
-    monkeypatch.setattr(settings, "view_prune_step", 0.5, raising=False)
+    monkeypatch.setattr("core.context.compiler.VIEW_PRUNE_STEP", 0.5)
     monkeypatch.setattr(settings, "view_prune_prior_turns", True, raising=False)
 
 

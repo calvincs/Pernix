@@ -73,7 +73,7 @@ async def test_update_skill_cooccurrence_rate_limit(tmp_path, monkeypatch):
 async def test_dedup_sweep_archives_duplicates(tmp_path, monkeypatch):
     """Dedup sweep archives exact duplicates."""
     monkeypatch.setattr("config.settings.memory_dir", str(tmp_path / "memories"))
-    monkeypatch.setattr("config.settings.snooze_dedup_interval_days", 0)
+    monkeypatch.setattr("core.snooze.DEDUP_INTERVAL_DAYS", 0)
     from db import models as db
 
     db.set_snooze_state("dedup_cai.config", _old_timestamp())
@@ -240,7 +240,7 @@ async def test_prune_stale_entries_with_data(tmp_path, monkeypatch, mock_llm_cli
 async def test_consolidate_files_trivial_merge(tmp_path, monkeypatch):
     """Trivial merge when two files normalize to the same name."""
     monkeypatch.setattr("config.settings.memory_dir", str(tmp_path / "memories"))
-    monkeypatch.setattr("config.settings.snooze_consolidation_interval_hours", 0)
+    monkeypatch.setattr("core.snooze.CONSOLIDATION_INTERVAL_HOURS", 0)
     from db import models as db
 
     db.set_snooze_state("last_consolidation_scan", _old_timestamp())

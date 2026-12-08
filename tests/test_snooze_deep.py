@@ -15,7 +15,7 @@ from core.snooze import SnoozeRunner
 async def test_dedup_sweep_finds_duplicates(tmp_path, monkeypatch):
     """Dedup finds near-duplicate entries and archives them."""
     monkeypatch.setattr("config.settings.memory_dir", str(tmp_path / "memories"))
-    monkeypatch.setattr("config.settings.snooze_dedup_interval_days", 0)
+    monkeypatch.setattr("core.snooze.DEDUP_INTERVAL_DAYS", 0)
     from core.memory.store import MemoryStore
 
     store = MemoryStore(str(tmp_path / "memories"))
@@ -41,7 +41,7 @@ async def test_dedup_sweep_finds_duplicates(tmp_path, monkeypatch):
 async def test_dedup_sweep_skips_small_files(tmp_path, monkeypatch):
     """Dedup skips files with fewer than 5 entries."""
     monkeypatch.setattr("config.settings.memory_dir", str(tmp_path / "memories"))
-    monkeypatch.setattr("config.settings.snooze_dedup_interval_days", 0)
+    monkeypatch.setattr("core.snooze.DEDUP_INTERVAL_DAYS", 0)
     from core.memory.store import MemoryStore
 
     store = MemoryStore(str(tmp_path / "memories"))
@@ -195,7 +195,7 @@ async def test_cleanup_cron_runs(tmp_path, monkeypatch):
 async def test_do_cycle_empty_store(tmp_path, monkeypatch):
     """Full _do_cycle with empty store — all activities run but do nothing."""
     monkeypatch.setattr("config.settings.memory_dir", str(tmp_path / "memories"))
-    monkeypatch.setattr("config.settings.snooze_dedup_interval_days", 0)
+    monkeypatch.setattr("core.snooze.DEDUP_INTERVAL_DAYS", 0)
     runner = SnoozeRunner()
     runner._cycle_generation = runner._cancel_generation  # not cancelled
     runner._llm_available = lambda: False  # no LLM

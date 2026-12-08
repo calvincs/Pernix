@@ -28,7 +28,7 @@ def _pending(n):
 
 def test_fetch_window_is_wider_than_the_cap(monkeypatch):
     """A window equal to the cap makes 'len(pending) > cap' unreachable."""
-    monkeypatch.setattr("config.settings.dream_max_pending", 200)
+    monkeypatch.setattr("core.dream.DREAM_MAX_PENDING", 200)
     fake = _FakeDB(_pending(310))
     monkeypatch.setattr(dream_mod, "db", fake)
 

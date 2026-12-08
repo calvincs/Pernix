@@ -10,9 +10,9 @@ store reached 143 MB with 9 MB live (2026-11-06 review).
 
 The ledger is the backstop that holds for any pair of rules, including ones
 nobody has written yet. A sweep move is refused when the body:
-  * moved within `memory_move_cooldown_days`;
+  * moved within `MOVE_COOLDOWN_DAYS`;
   * would go back to the file its last move came from (any age);
-  * moved `memory_move_breaker` times in the last 30 days.
+  * moved `MOVE_BREAKER` times in the last 30 days.
 Rows imported at first deploy (reason "seed") are history read from the files,
 not moves a sweep made under the ledger. They hold the cooldown and reversal
 rules, and they do not count toward the breaker.
@@ -34,6 +34,10 @@ from dataclasses import dataclass
 _WS = re.compile(r"\s+")
 _DAY = 86400
 SEED_REASON = "seed"
+# A body moved within this many days is not moved again.
+MOVE_COOLDOWN_DAYS = 7
+# A body moved this many times in 30 days is not moved again.
+MOVE_BREAKER = 3
 
 
 def body_key(content: str) -> str:
@@ -84,11 +88,10 @@ def refusal(history: MoveHistory | None, src: str, dst: str, *, entry_type: str 
     """Why the ledger refuses moving a body src → dst, or "" when it allows it."""
     if history is None:
         return ""
-    from config import settings
     from core.memory.routing import home_for, home_ok
 
     now = now or int(time.time())
-    cooldown = max(0, int(settings.memory_move_cooldown_days)) * _DAY
+    cooldown = max(0, int(MOVE_COOLDOWN_DAYS)) * _DAY
     if cooldown and now - history.last_at < cooldown:
         return "cooldown"
     # Into the type's home: a fixed point no sweep moves out of, so neither a
@@ -97,7 +100,7 @@ def refusal(history: MoveHistory | None, src: str, dst: str, *, entry_type: str 
         return ""
     if history.last_src == dst and history.last_dst == src:
         return "reversal"
-    if history.recent >= max(1, int(settings.memory_move_breaker)):
+    if history.recent >= max(1, int(MOVE_BREAKER)):
         return "breaker"
     return ""
 
@@ -165,8 +168,6 @@ def seed_from_store(store) -> int:
 
 def stats(conn, *, hours: int = 24) -> dict:
     """Moves in the last `hours`, and bodies at or past the breaker."""
-    from config import settings
-
     now = int(time.time())
     moved = conn.execute(
         "SELECT COUNT(*) FROM memory_moves WHERE at >= ? AND reason != 'seed'", (now - hours * 3600,)
@@ -174,6 +175,6 @@ def stats(conn, *, hours: int = 24) -> dict:
     at_breaker = conn.execute(
         "SELECT COUNT(*) FROM (SELECT body_key FROM memory_moves WHERE at >= ? AND reason != 'seed' "
         "GROUP BY body_key HAVING COUNT(*) >= ?)",
-        (now - 30 * _DAY, max(1, int(settings.memory_move_breaker))),
+        (now - 30 * _DAY, max(1, int(MOVE_BREAKER))),
     ).fetchone()[0]
     return {"moves_24h": moved, "bodies_at_breaker": at_breaker}

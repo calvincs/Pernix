@@ -109,14 +109,14 @@ def test_ledger_refuses_cooldown_then_reversal(store, monkeypatch):
     res = store.relocate_entries("pernix.beta_notes", "pernix.gamma_notes", [epoch], reason="test")
     assert res["refused"] == [(epoch, "cooldown")]
 
-    monkeypatch.setattr("config.settings.memory_move_cooldown_days", 0)
+    monkeypatch.setattr("core.memory.moves.MOVE_COOLDOWN_DAYS", 0)
     res = store.relocate_entries("pernix.beta_notes", "pernix.alpha_notes", [epoch], reason="test")
     assert res["refused"] == [(epoch, "reversal")]
     assert _live_count_everywhere(store, "A body that wants to bounce between files") == 1
 
 
 def test_breaker_trips_after_three_moves_in_30_days(store, monkeypatch):
-    monkeypatch.setattr("config.settings.memory_move_cooldown_days", 0)
+    monkeypatch.setattr("core.memory.moves.MOVE_COOLDOWN_DAYS", 0)
     _add(store, "A body moved too often", "pernix.hop0_file", 1000)
     for i in range(3):
         epoch = _live(store, f"pernix.hop{i}_file")[0].epoch
@@ -128,7 +128,7 @@ def test_breaker_trips_after_three_moves_in_30_days(store, monkeypatch):
 
 
 def test_a_move_into_the_type_home_is_allowed_after_the_cooldown(store, monkeypatch):
-    monkeypatch.setattr("config.settings.memory_move_cooldown_days", 0)
+    monkeypatch.setattr("core.memory.moves.MOVE_COOLDOWN_DAYS", 0)
     _add(store, "User prefers short replies", "user.profile", 1000, entry_type="profile")
     store.relocate_entries("user.profile", "pernix.style", [1000], reason="split")
     epoch = _live(store, "pernix.style")[0].epoch

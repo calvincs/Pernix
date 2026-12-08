@@ -45,8 +45,8 @@ async def test_worker_sessions_prune_once_their_work_is_done_with_unless_referen
     """
     from core.retention import prune_worker_sessions
 
-    monkeypatch.setattr("config.settings.worker_session_retention_days", 30)
-    monkeypatch.setattr("config.settings.worker_abandoned_after_days", 180)
+    monkeypatch.setattr("core.retention.WORKER_SESSION_RETENTION_DAYS", 30)
+    monkeypatch.setattr("core.retention.WORKER_ABANDONED_AFTER_DAYS", 180)
     parent = db.create_session(title="parent")
     stale = db.create_session(title="worker stale", session_type="worker", parent_session_id=parent)
     watched = db.create_session(title="worker watched", session_type="worker", parent_session_id=parent)

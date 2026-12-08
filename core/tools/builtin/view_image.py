@@ -90,7 +90,7 @@ def _check_image(path: str):
     if not resolved.exists() or not resolved.is_file():
         return f"Error: '{path}' does not exist (render it first, then call view_image)."
 
-    budget = int(settings.max_inline_attach_bytes or MAX_INLINE_ATTACH_BYTES)
+    budget = int(MAX_INLINE_ATTACH_BYTES)
     size = resolved.stat().st_size
     if int(size * 1.34) > budget:  # base64 overhead, same maths as the compiler
         return (

@@ -98,7 +98,7 @@ _ATTACHED_RE = re.compile(r"\[attached:\s*([^\]\s]+(?:\s+[^\]]*)?)\]")
 
 # Upper bound on the total byte size of attachment data we'll inline into a
 # single compile. Beyond this, we drop the oldest attachments first and fall
-# back to text markers. Settings-overridable via max_inline_attach_bytes.
+# back to text markers. A fixed limit (docs/internals/limits.md).
 # Bumped to 32MB to accommodate audio (a 19MB WAV → ~25MB base64).
 MAX_INLINE_ATTACH_BYTES = 32 * 1024 * 1024
 
@@ -1244,6 +1244,10 @@ def _count_text_cached(text: str, estimator) -> int:
 # history grows by another step. <= 0 restores the old rule.
 VIEW_PRUNE_STEP = 0.35
 
+# Fraction of the budget that reasoning shedding drops per step (see
+# _trim_history). <= 0 restores the old shed-until-it-fits rule.
+THINKING_SHED_STEP = 0.35
+
 
 def _stepwise_view_prune(history: list[dict], history_chars: int, pressure_chars: float) -> list[dict]:
     """Stub old tool results in whole steps so the cut holds across rounds.
@@ -1257,10 +1261,7 @@ def _stepwise_view_prune(history: list[dict], history_chars: int, pressure_chars
     time, and tool results after the last assistant row (the live round)
     are never stubbed. User rows are never stubbed at all.
     """
-    try:
-        step_frac = float(getattr(settings, "view_prune_step", VIEW_PRUNE_STEP))
-    except (TypeError, ValueError):
-        step_frac = VIEW_PRUNE_STEP
+    step_frac = float(VIEW_PRUNE_STEP)
     if step_frac <= 0:
         return apply_view_pruning(history)
     step_frac = min(step_frac, 0.9)
@@ -1336,10 +1337,7 @@ def _prior_turn_prune(history: list[dict], turn_user_msg_id: int | None, kept_id
 
     keep_recent = max(0, int(getattr(settings, "view_prune_keep_recent", 30)))
     min_chars = int(getattr(settings, "view_prune_min_chars", 2000))
-    try:
-        step_frac = float(getattr(settings, "view_prune_step", VIEW_PRUNE_STEP))
-    except (TypeError, ValueError):
-        step_frac = VIEW_PRUNE_STEP
+    step_frac = float(VIEW_PRUNE_STEP)
     block = max(1, int(keep_recent * min(step_frac, 0.9))) if step_frac > 0 else 1
     real_before = [i for i, m in enumerate(history[:root_idx]) if m.get("role") != "system"]
     q = max(0, ((len(real_before) - keep_recent) // block) * block)
@@ -1880,7 +1878,7 @@ def compile_context(
             last_user_idx = idx
             break
 
-    attach_budget = int(settings.max_inline_attach_bytes or MAX_INLINE_ATTACH_BYTES)
+    attach_budget = int(MAX_INLINE_ATTACH_BYTES)
 
     # Convert DB rows to chat format
     for idx, msg in enumerate(history):
@@ -2122,10 +2120,7 @@ def _trim_history(
     # it is what the model is reasoning on from. Step <= 0 = the old rule.
     if _total() > budget:
         shed = 0
-        try:
-            step_frac = float(getattr(settings, "thinking_shed_step", 0.35) or 0.0)
-        except (TypeError, ValueError):
-            step_frac = 0.35
+        step_frac = float(THINKING_SHED_STEP)
         drop_keys = (reasoning_mod.REASONING_KEY, reasoning_mod.REASONING_MODEL_KEY)
         if step_frac > 0:
             need = _total() - budget

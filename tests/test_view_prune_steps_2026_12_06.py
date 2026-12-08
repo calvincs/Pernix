@@ -99,7 +99,7 @@ def test_the_prefix_breaks_in_a_few_steps_not_every_round(prune_cfg):
 def test_the_old_rule_broke_the_prefix_every_round(prune_cfg, monkeypatch):
     from db import models as db
 
-    monkeypatch.setattr(settings, "view_prune_step", 0, raising=False)
+    monkeypatch.setattr("core.context.compiler.VIEW_PRUNE_STEP", 0)
     compiles = _run(db)
     start = _first_pruned_round(compiles)
     assert _breaks(compiles, start + 1) >= len(compiles) - start - 2

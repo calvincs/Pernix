@@ -65,7 +65,7 @@ async def test_enrich_tags_old_sparse_entries(tmp_path, monkeypatch):
 async def test_dedup_sweep_near_duplicates(tmp_path, monkeypatch):
     """Dedup sweep archives near-duplicate entries (>0.82 similarity)."""
     monkeypatch.setattr("config.settings.memory_dir", str(tmp_path / "memories"))
-    monkeypatch.setattr("config.settings.snooze_dedup_interval_days", 0)
+    monkeypatch.setattr("core.snooze.DEDUP_INTERVAL_DAYS", 0)
     from core.memory.store import MemoryStore
     from db import models as db
 
@@ -185,9 +185,9 @@ async def test_cleanup_cron_prunes_old_runs(tmp_path, monkeypatch):
 async def test_do_cycle_full_with_data(tmp_path, monkeypatch, mock_llm_client):
     """Full cycle with data in store triggers all activities."""
     monkeypatch.setattr("config.settings.memory_dir", str(tmp_path / "memories"))
-    monkeypatch.setattr("config.settings.snooze_dedup_interval_days", 0)
+    monkeypatch.setattr("core.snooze.DEDUP_INTERVAL_DAYS", 0)
     monkeypatch.setattr("config.settings.snooze_cooldown_minutes", 0)
-    monkeypatch.setattr("config.settings.snooze_consolidation_interval_hours", 0)
+    monkeypatch.setattr("core.snooze.CONSOLIDATION_INTERVAL_HOURS", 0)
 
     from core.llm.types import ChatResponse, TokenUsage
     from core.memory.store import MemoryStore
