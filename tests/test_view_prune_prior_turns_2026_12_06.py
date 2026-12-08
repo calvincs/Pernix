@@ -90,7 +90,9 @@ def test_finished_turns_lose_their_bulk_without_pressure(cfg):
     # Far below any pressure line, yet the old turns are stubbed.
     assert _tool(p, "t1a")["content"].startswith("[pruned")
     assert PRUNED_MARKER in _call_args(p, "t1b")
-    assert _tool(p, "t2a")["content"].startswith("[pruned")
+    # The newest keep_recent rows of the finished turns (block-aligned) stay
+    # whole: 13 rows before the root, keep 4 in blocks of 2, cut at row 8.
+    assert not _tool(p, "t2a")["content"].startswith("[pruned")
     # A finished turn's last assistant row stays whole: the reply, or the
     # call the run stopped on.
     assert any(str(m["content"]).startswith("t1 done:") and len(m["content"]) > 1_000 for m in p.messages)
@@ -104,18 +106,22 @@ def test_finished_turns_lose_their_bulk_without_pressure(cfg):
     assert call_ids == {m["tool_call_id"] for m in p.messages if m["role"] == "tool"}
 
 
-def test_the_newest_rows_overall_stay_whole(cfg):
-    """A goal continuation right after a run keeps that run's recent results."""
+def test_the_newest_finished_rows_stay_whole(cfg):
+    """A goal continuation right after a run keeps that run's recent results.
+
+    The window counts the rows before the live root (2026-12-07), so the
+    live turn's own rows do not push it."""
     from db import models as db
 
     sid = db.create_session()
     _finished_turn(db, sid, "first ask", "t1")
     root = db.add_message(sid, "user", "continue")
-    _tool_round(db, sid, root, "live0")
+    for i in range(4):
+        _tool_round(db, sid, root, f"live{i}")
     p = _compile(sid, root)
-    # 9 rows; keep 4 in blocks of 2: everything from row 4 (the t1b result)
-    # on stays whole, older rows of the finished turn are stubbed.
-    assert _tool(p, "t1a")["content"].startswith("[pruned")
+    # 6 rows before the root; keep 4 in blocks of 2: the cut is at row 2
+    # (the t1a result), so the whole finished run stays whole.
+    assert not _tool(p, "t1a")["content"].startswith("[pruned")
     assert not _tool(p, "t1b")["content"].startswith("[pruned")
 
 
