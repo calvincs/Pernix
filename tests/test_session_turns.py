@@ -401,11 +401,11 @@ def test_reflect_is_the_retry_chain_in_order(three_turns):
     assert turn["retry_count"] == 1
 
 
-def test_an_older_eval_row_is_counted_without_gate_detail(three_turns):
-    """The gate runner is gone (its rows went in migration v51); an eval row
-    left by an older build still counts as one attempt."""
+def test_an_older_eval_row_is_ignored(three_turns):
+    """Nothing writes role='eval' rows any more; one left by an older build
+    is ignored and the payload carries no `eval` key."""
     turn = _by_id(db.get_turns(three_turns))[2]
-    assert turn["eval"] == [{"attempt": 1}]
+    assert "eval" not in turn
     assert "eval_count" not in turn
 
 
@@ -432,13 +432,12 @@ def test_malformed_json_becomes_raw_not_a_crash(three_turns):
     assert turn["scout"] == {"raw": "{not json at all"}
 
 
-def test_malformed_reflect_and_eval_also_degrade(three_turns):
+def test_malformed_reflect_degrades_and_a_malformed_eval_is_ignored(three_turns):
     _msg(three_turns, "reflect", T1_START + 130 * SECOND, "not json either")
     _msg(three_turns, "eval", T1_START + 131 * SECOND, "]][[")
     turn = _by_id(db.get_turns(three_turns))[1]
     assert turn["reflect"][-1] == {"attempt": 3, "raw": "not json either"}
-    assert "gates" not in turn["eval"][-1]
-    assert turn["eval"][-1]["raw"] == "]][["
+    assert "eval" not in turn
 
 
 # ---------------------------------------------------------------------------

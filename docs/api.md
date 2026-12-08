@@ -117,7 +117,6 @@ One record per turn, newest first, holding everything the agent produced inside 
     "scout":  {"approach","tools","tool_rationale","memory","model","scout_model",
                "latency_ms","from_cache","from_fallback","reused_prior", …} | null,
     "reflect": [ {"attempt","verdict","reasoning","diagnostic","what_worked"} ],  // worker-check rows; older turns: LLM grades
-    "eval":    [ {"attempt"} ],  // older turns only; nothing writes eval rows now
     "compactions": [ {"summary","compacted_up_to","original_count","at"} ],
     "notices": [ {"text","at"} ],
     "tokens": {"prompt","completion","total","calls","cost_estimate","models"},
@@ -136,7 +135,7 @@ One record per turn, newest first, holding everything the agent produced inside 
 
 **Messages are joined by time window**, not by `metadata.parent_user_msg_id`: that stamp names the turn root a row was written under, but `current_turn_user_msg_id` survives turns that never refresh it — on session `e058985e52df` one user message is stamped as the parent of four different turns — so keying on it collapses their work together. In the gap between two turns the discriminator is role: a `user` row there is the prompt that opened the next turn, everything else is the previous turn's post-hook tail.
 
-Malformed JSON in a message never fails the request. A scout, reflect or eval body that will not parse comes back as `{"raw": "<head of the content>"}`; a compaction summary that is prose rather than the usual fenced JSON block comes back as that text. `reflect_count` is the old name of `retry_count`, sent as well until 3.5.3.
+Malformed JSON in a message never fails the request. A scout or reflect body that will not parse comes back as `{"raw": "<head of the content>"}`; a compaction summary that is prose rather than the usual fenced JSON block comes back as that text. `reflect_count` is the old name of `retry_count`, sent as well until 3.5.3. Old `role='eval'` rows (nothing writes them now) are ignored; the payload has no `eval` key.
 
 `/state-log` and the message endpoints are unchanged — this is an additional view over the same rows.
 

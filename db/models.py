@@ -1442,7 +1442,7 @@ _TURN_IDLE_STATES = frozenset({"idle_ready", "awaiting_user", "awaiting_workers"
 # Roles whose body is structured and must be read whole. Everything else
 # (tool results, assistant answers) is read as a 200-char head — only the
 # error heuristic looks at it, and a single tool result can be 100s of KB.
-_TURN_JSON_ROLES = ("scout", "reflect", "eval", "compaction", "notice")
+_TURN_JSON_ROLES = ("scout", "reflect", "compaction", "notice")
 _TURN_JSON_ROLES_SQL = "(" + ", ".join(f"'{r}'" for r in _TURN_JSON_ROLES) + ")"
 
 _ARGS_SUMMARY_CAP = 160
@@ -1749,7 +1749,6 @@ def _turn_record(page_turn: dict, rows: list[dict], msgs: list[dict], usage: lis
     tool_calls: list[dict] = []
     scouts: list[dict] = []
     reflects: list[dict] = []
-    evals: list[dict] = []
     compactions: list[dict] = []
     notices: list[dict] = []
     model_votes: dict[str, int] = {}
@@ -1796,15 +1795,6 @@ def _turn_record(page_turn: dict, rows: list[dict], msgs: list[dict], usage: lis
                 for key in ("verdict", "reasoning", "diagnostic", "what_worked"):
                     entry[key] = body.get(key)
             reflects.append(entry)
-        elif role == "eval":
-            body, raw = _turn_json_body(msg["content"])
-            # Older rows only: nothing writes role='eval' any more (the gate
-            # runner's rows went in migration v51). The turn keeps a count and
-            # the raw text of a row that does not parse.
-            if body is None:
-                evals.append({"attempt": len(evals) + 1, "raw": raw})
-                continue
-            evals.append({"attempt": body.get("attempt", len(evals) + 1)})
         elif role == "compaction":
             body, raw = _turn_json_body(msg["content"])
             meta = msg["_meta"] or {}
@@ -1839,7 +1829,6 @@ def _turn_record(page_turn: dict, rows: list[dict], msgs: list[dict], usage: lis
         # visible in `phases`.
         "scout": scouts[0] if scouts else None,
         "reflect": reflects,
-        "eval": evals,
         "compactions": compactions,
         "notices": notices,
         "tokens": _turn_tokens(usage),
