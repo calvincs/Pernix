@@ -2749,7 +2749,9 @@ class SessionManager:
                 current = sv2._current_state(session)
                 if current is not sv2.SessionStateV2.IDLE_READY:
                     reason = finalize_failure_reason(current)
-                    _go(session, sv2.SessionStateV2.IDLE_READY, reason, expect_reject=True)
+                    # Not a race: a state with no edge home here is a bug
+                    # that must be logged and counted, not skipped.
+                    _go(session, sv2.SessionStateV2.IDLE_READY, reason)
             finally:
                 if run_message_id is not None and not _requeued:
                     try:
