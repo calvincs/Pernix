@@ -1,0 +1,37 @@
+"""The web client still spoke for features the backend no longer has.
+
+After the reflect grader, gates, eval and the adaptive layer were removed, the
+client kept their words, styles and branches. These source-level checks pin
+each fix: the client names what the backend actually writes.
+"""
+
+from __future__ import annotations
+
+import re
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[2]
+
+
+def _src(rel: str) -> str:
+    return (ROOT / rel).read_text("utf-8")
+
+
+def _fn(src: str, name: str) -> str:
+    """The text of a top-level JS function, up to the next top-level one."""
+    start = src.index(f"function {name}(")
+    nxt = re.search(r"\n(?:async )?function \w+\(", src[start + 10 :])
+    return src[start : start + 10 + nxt.start()] if nxt else src[start:]
+
+
+# U1: the check card speaks as the checks, and every verdict has a style.
+def test_check_card_header_and_verdict_styles():
+    card = _fn(_src("static/js/app.js"), "renderReflectCard")
+    assert "check: ${verdict}" in card
+    assert "reflect —" not in card
+    assert "reflect_model" not in card and "deferred" not in card
+    assert "'unchecked'" in card
+    css = _src("static/css/layout.css")
+    wc = _src("core/worker_checks.py")
+    for verdict in set(re.findall(r'verdict(?:, verification)? = "(\w+)"', wc)):
+        assert f".reflect-{verdict} " in css, verdict

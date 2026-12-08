@@ -2354,6 +2354,8 @@ body.sidebar-resizing {
 .reflect-retry { background: var(--accent-subtle); color: var(--accent); }
 .reflect-escalate { background: var(--info-subtle); color: var(--info); }
 .reflect-exhausted { background: var(--error-subtle); color: var(--error); }
+.reflect-flagged { background: var(--error-subtle); color: var(--error); }
+.reflect-unchecked { background: var(--bg-subtle); color: var(--text-dim); }
 .reflect-model-chip {
     margin-left: auto;
     padding: 1px 6px;
