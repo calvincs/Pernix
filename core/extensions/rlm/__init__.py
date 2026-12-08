@@ -67,11 +67,17 @@ _ERROR_STATUSES = frozenset({"timeout", "failed", "budget_exhausted"})
 # the sub-call budget end real runs long before this.
 RLM_MAX_ITERATIONS = 500
 
+# Sub-calls one run keeps in flight: the sub-call provider's slot capacity,
+# never more than this. More would only queue on the same slots. When the
+# capacity cannot be read the run uses the fallback.
+RLM_SUBCALL_CONCURRENCY_MAX = 4
+_SUBCALL_CONCURRENCY_FALLBACK = 3
+
 # How often a tool thread re-checks a model call it is waiting on.
 _CHAT_POLL_S = 1.0
 
 # Parallel rlm_process runs per session. Each run can queue
-# rlm_max_concurrent_subcalls calls on the shared local slots, so runs
+# its sub-call concurrency worth of calls on the shared local slots, so runs
 # started side by side mostly wait on each other. A worker gets one.
 _MAX_PARALLEL_RUNS = 2
 _MAX_PARALLEL_RUNS_WORKER = 1
@@ -149,6 +155,21 @@ def _run_timeout(session, sid: str) -> float:
     a cut run only meant the work was redone (the queue credit is bounded
     instead; see RunClock)."""
     return float(settings.rlm_timeout_seconds)
+
+
+def _subcall_concurrency(client, model: str) -> int:
+    """In-flight sub-calls for a run: the slot capacity of the provider that
+    serves `model`, capped at RLM_SUBCALL_CONCURRENCY_MAX; the fallback on
+    any lookup error."""
+    try:
+        router = client.router
+        capacity = int(router.get_semaphore(router.get_provider(model)).capacity)
+        if capacity < 1:
+            raise ValueError(f"capacity {capacity}")
+    except Exception as e:
+        logger.debug("rlm_process: sub-call capacity lookup failed, using %d: %s", _SUBCALL_CONCURRENCY_FALLBACK, e)
+        return _SUBCALL_CONCURRENCY_FALLBACK
+    return min(capacity, RLM_SUBCALL_CONCURRENCY_MAX)
 
 
 def _resolve_sources(source) -> tuple[str | None, list[Path], str]:
@@ -733,7 +754,7 @@ def _rlm_process(task: str, source, model: str, continue_from: str, _context: di
     caps = RLMCaps(
         max_iterations=RLM_MAX_ITERATIONS,
         max_subcalls=settings.rlm_max_subcalls,
-        max_concurrent_subcalls=settings.rlm_max_concurrent_subcalls,
+        max_concurrent_subcalls=_subcall_concurrency(client, sub_model),
         timeout_seconds=run_timeout,
         max_depth=settings.rlm_max_depth,
     )
