@@ -137,12 +137,6 @@ class Settings:
     # and slots are taken one call at a time, so it never protected other
     # sessions. The stuck detector, max_tool_rounds and Stop are the guards.
     llm_session_timeout: int = 0
-    # After a provider rejects a call for exhausted quota (daily key cap,
-    # billing hard limit), the stream ladder refuses to fail over TO that
-    # model for this many seconds. Each failover attempt otherwise pays one
-    # doomed request and — worse — replaces the original error with the
-    # quota 403, masking what actually went wrong (0 disables the breaker).
-    provider_quota_cooldown_s: int = 600
     # How long a self-hosted model server that is down or restarting is
     # retried, with backoff, before a call falls back to the backup model.
     # Self-hosted means Ollama, or the openai provider with any base URL that
@@ -169,7 +163,6 @@ class Settings:
     # (data/model_prices_cache.json), refreshed after this many hours. A failed
     # fetch keeps the old copy.
     model_price_auto_fetch: bool = True
-    model_price_refresh_hours: int = 24
     # Per-model override of the catalog's tier and tags: model id →
     # {"tier": 1-3, "tags": ["vision", ...], "paid": bool}. Tier comes from
     # the price when absent, which is only a rough proxy for strength.
@@ -290,13 +283,6 @@ class Settings:
     # Which earlier assistant thinking is echoed back to the model: "turn" =
     # only the current turn's, "all" = every kept reply (the old behavior).
     thinking_echo_scope: str = "turn"
-    # Shed old thinking in steps of this fraction of the budget, so the cut
-    # point stays put for many rounds and the prompt cache survives.
-    thinking_shed_step: float = 0.35
-    # Prune old tool-result views in steps of this fraction of the
-    # view-prune pressure line, so the cut point holds for many rounds and
-    # the prompt cache survives. 0 = the old rule (no stepping).
-    view_prune_step: float = 0.35
     # A reply that is all thinking and hits the output cap gets one retry at
     # low reasoning effort before the turn ends.
     reasoning_cap_retry: bool = True
@@ -319,17 +305,6 @@ class Settings:
     # of a new turn, regardless of pressure (the newest
     # view_prune_keep_recent rows, user rows and each turn's last reply stay).
     view_prune_prior_turns: bool = True
-    # Inside the echo scope only the newest rows that carry thinking echo it,
-    # the cut moving in whole steps of this many rows (so N to 2N - 1 echo,
-    # and the prompt changes at the cut once every N rounds). 0 = no limit.
-    thinking_echo_keep_rows: int = 12
-    # When the windowed thinking is over this many chars, the cut moves
-    # forward by further whole steps until it is under. 0 = no cap.
-    thinking_echo_max_chars: int = 120_000
-    # Ceiling on the total bytes of attachment data inlined into one compile
-    # (core/context/compiler.py). Past it, the oldest attachments are dropped
-    # back to text markers. 32MB fits audio (a 19MB WAV → ~25MB base64).
-    max_inline_attach_bytes: int = 32 * 1024 * 1024
     # Turn-boundary ledger (agent-ergonomics plan, Tier 1): a delta block in
     # the volatile tail telling the agent what changed since its previous
     # turn — finished workers/jobs/RLM runs, its previous turn's failed check,
@@ -345,10 +320,6 @@ class Settings:
     # budgets and the stuck detector are the real spend guards.
     # Raised 50 -> 500 (2026-12-08); settings_version 1 migrates a saved 50.
     max_tool_rounds: int = 500
-    # Extra full round-budgets a healthy turn may receive when it exhausts
-    # max_tool_rounds mid-task (tools ran, no error, no stuck spiral). 0
-    # disables. ARC-3 sweep: the cap was the binding constraint on deep work.
-    round_cap_auto_continue: int = 1
     # (max_continuations removed in plan 3b — it was referenced nowhere in
     #  core logic; goal continuation_budget is the real, per-goal knob.)
     # Forced follow-up (spec Feature 9): when a turn ends with prose that
@@ -383,7 +354,6 @@ class Settings:
     # It never calls another model: the harness does not switch models itself.
 
     # --- Tools / Shell ---
-    tool_timeout: int = 300
     # Raised 30 -> 600 (2026-12-08); settings_version 1 migrates a saved 30.
     shell_timeout: int = 600
     # A user message sent mid-turn stops a bash command that has already run
@@ -424,20 +394,12 @@ class Settings:
     # A finished job is announced to its session once, at the next round
     # start (a `notified` marker in the job folder records it). Off: no notice.
     jobs_finish_notice: bool = True
-    # Longest job_status(wait_s=...) block; the call returns at job end, on a
-    # user message, or on cancel, whichever comes first.
-    jobs_status_max_wait_s: int = 600
     jobs_max_concurrent: int = 3  # running jobs per session
-    jobs_default_timeout_s: int = 7200  # wall-clock cap via coreutils timeout
-    jobs_max_timeout_s: int = 21600  # ceiling for caller-supplied caps
     # --- Interactive terminal (the `terminal` tool) ---
     # A program on a real pseudo-terminal that stays open between tool calls:
     # ssh sessions, REPLs, installers, full-screen text UIs. Shares bash's
     # command policy, environment and rlimit knobs above.
     terminal_enabled: bool = True
-    terminal_max_per_session: int = 4  # open terminals per session
-    terminal_idle_timeout_s: int = 1800  # closed after this long without a tool call. 0 = never
-    terminal_max_lifetime_s: int = 21600  # hard cap on one terminal's life. 0 = none
     # Max bytes for file_write / file_edit / multiedit per call. 0 = no cap.
     max_file_write_size: int = 100 * 1024 * 1024  # 100 MB
     # Max file size for file_edit's whole-file fuzzy-match path. Above this the
@@ -515,9 +477,6 @@ class Settings:
     # repaired) instead of staying invisible to every downstream consumer.
     distill_audit_enabled: bool = True
     distill_audit_per_day: int = 2  # sampled sessions per UTC day (0 disables)
-    # Distill caps the weight of a prohibition the agent asserted on its own
-    # (a refusal) until the turn's grade confirms it.
-    distill_cap_asserted_prohibitions: bool = True
 
     # --- Goals (long-running work, plan Phase 3) ---
     # Persistent cross-turn goals with budgets; only goal_complete finishes
@@ -541,21 +500,6 @@ class Settings:
     # per-variable dill snapshots — restarts. Same containment posture as
     # RLM (I7): defense-in-depth, the container/VM is the boundary.
     session_kernel_enabled: bool = False
-    # Idle reap threshold. Deliberately BELOW the session reap (1800s in
-    # maintenance.py): session reap pops the AgentSession, and a kernel
-    # outliving its session would leak as an orphan process.
-    kernel_idle_seconds: int = 1500
-    kernel_snapshot_max_bytes: int = 256 * 1024 * 1024
-    kernel_max_concurrent: int = 3  # live kernels across all sessions (LRU reap beyond)
-    # Warn the agent inside repl results when the kernel child's RSS passes
-    # this watermark (field case: 7.4GB child, then in-cell MemoryErrors —
-    # the crash arrived with no warning). 0 disables.
-    kernel_rss_warn_bytes: int = 4 * 1024 * 1024 * 1024  # 4 GB
-    # Tool results larger than this (chars) are loaded into the kernel as
-    # tool_result_<n> variables with only a head/tail stub in context
-    # (prompt-as-a-variable, plan 2c). Every tool except the small exclusion
-    # set in core/tools/executor.py qualifies.
-    large_result_bind_threshold: int = 20_000
 
     # --- RLM (recursive long-input processing add-on, off by default) ---
     # Recursive Language Models engine (core/extensions/rlm): processes inputs
@@ -564,32 +508,11 @@ class Settings:
     # follows the web-extension pattern (restart). The rlm_* caps exist to prevent
     # runaway recursion/spend; model roles fall back per resolve_*_model().
     rlm_enabled: bool = False
-    rlm_max_iterations: int = 20  # root REPL turns per run
     rlm_max_depth: int = 1  # 1 = llm_query only; 2+ enables rlm_query recursion
     rlm_max_subcalls: int = 50  # sub-LLM call ledger, shared across depths
-    rlm_max_concurrent_subcalls: int = 3
     # Raised 900 -> 3600 (2026-12-08); settings_version 1 migrates a saved 900.
     rlm_timeout_seconds: int = 3600  # wall clock per run
-    # Lower cap for a run started by a worker: the parent waits on the worker
-    # meanwhile. The run's timeout is min(rlm_timeout_seconds, this).
-    rlm_worker_timeout_seconds: int = 900
     rlm_run_retention_days: int = 30  # workspace/rlm/<run_id> purge age
-    # Worker sessions (spawned by spawn_worker) had no retention at all: the
-    # live box held 36, eleven older than a month, with 7 MB of messages.
-    # This is the TRANSCRIPT window, and it only starts once the work has
-    # reached a resting place: the result was read, or the task was abandoned.
-    # A parent that is mid-turn, paused, waiting, or was active inside this
-    # window holds its workers whatever their age.
-    worker_session_retention_days: int = 30
-    # The abandonment horizon. Protecting unread and non-terminal workers
-    # would otherwise retain every worker forever, which is its own defect —
-    # past this, a task nobody came back for is treated as abandoned and its
-    # transcript becomes prunable (its result manifest is kept regardless).
-    worker_abandoned_after_days: int = 180
-    # Result-manifest retention, deliberately far longer than the transcript
-    # window: the manifest is small and it is the last record of what a worker
-    # produced. A title-and-date digest is not a research result.
-    worker_result_manifest_retention_days: int = 365
     # Dream hypotheses accumulate ~57/day on the live box and nothing pruned
     # them; the readers cap their scans at 500 rows, so old rows also fell
     # out of dedup/evidence silently. Terminal statuses only (refuted,
@@ -626,9 +549,6 @@ class Settings:
     mcp_idle_seconds: int = 900
     mcp_max_servers: int = 10  # configured-server cap (sanity valve, not a quota)
     mcp_max_tools_per_server: int = 50  # excess tools are skipped with a warning
-    # Server-supplied tool descriptions are untrusted text headed for the
-    # system prompt: cap them (chars) before registration.
-    mcp_max_description_chars: int = 1024
     # Periodic tools/list re-check for servers that don't send listChanged
     # notifications. 0 disables the sweep (manual mcp_reload_server only).
     mcp_refresh_interval_s: int = 900
@@ -640,7 +560,6 @@ class Settings:
     # are read or written. All call sites gate on dream_enabled at runtime.
     dream_enabled: bool = False
     dream_hypotheses_per_cycle: int = 6  # cap on new hypotheses per dream step
-    dream_max_pending: int = 200  # validation backlog cap: above it, generation pauses
     dream_journal_retention_days: int = 14  # journal sessions kept (1/day)
 
     # --- Snooze (idle-time self-optimization) ---
@@ -656,34 +575,11 @@ class Settings:
     # wedged job should fail and notify within the hour.
     cron_dispatch_timeout: int = 3600
     snooze_cooldown_minutes: int = 5  # Min idle time before Snooze starts
-    snooze_dedup_interval_days: int = 7  # Days between dedup sweeps per file
-    snooze_consolidation_interval_hours: int = 24  # Hours between consolidation scans
-    snooze_consolidation_cluster_threshold: float = 0.55  # Min pair score to cluster
-    # Move ledger (2026-11-06): every sweep move goes through
-    # store.relocate_entries, which refuses a body moved within the cooldown,
-    # a move that reverses the body's last move, and a body already moved
-    # `memory_move_breaker` times in 30 days. Stops split<->reroute and
-    # split<->consolidate oscillation (143 MB store, 9 MB live).
-    memory_move_cooldown_days: int = 7
-    memory_move_breaker: int = 3
-    memory_reroute_high_cap: int = 50  # high-confidence reroutes per cycle
-    memory_compact_files_per_cycle: int = 25  # compaction rung budget
     # Lessons at the moment of need (core/lessons.py, 2026-11-06)
     lesson_hints_enabled: bool = True  # past-lesson hint on a matching tool error
     lesson_pitfalls_enabled: bool = True  # [KNOWN PITFALLS] block in scout reports
     capability_map_enabled: bool = True  # missing commands / blocked hosts from tool results
-    # User profile lifecycle (core/memory/profile.py, 2026-11-06)
-    profile_daily_cap: int = 15  # automatic profile facts written per 24 h (snooze)
-    # Calibrated for nomic task-prefixed vectors (2026-11-06): the prefix lifts
-    # every cosine, so the old 0.88 / 0.85 lines moved to the values that keep
-    # the same number of profile pairs above them (38 and 79 of 1.95M).
-    profile_gate_cosine: float = 0.92  # skip a fact this close to a stored one
-    profile_cluster_cosine: float = 0.89  # near-duplicates merged by the snooze pass
     profile_consolidation_enabled: bool = True
-    profile_alert_entries: int = 2500  # churn notice when live profile entries exceed this
-
-    # --- Session Queuing ---
-    max_pending_messages: int = 10  # Max queued messages per session (backpressure)
 
     # --- Orchestration (extension) ---
     max_concurrent_workers: int = 5
@@ -732,9 +628,6 @@ class Settings:
     workspace_cache_max_mb: int = 4096
     # A bell notice (at most daily) once the workspace passes this size.
     workspace_alert_gb: int = 75
-    # data/kernels/<session_id>/ snapshots untouched this long are deleted;
-    # that session's next kernel starts empty.
-    kernel_snapshot_retention_days: int = 30
 
     # --- Space suggestions ---
     # Pernix scans the last N days of ordinary chats at idle and offers to
@@ -770,7 +663,6 @@ class Settings:
     # Interactive pages (the `browser` tool): a page that stays open between
     # tool calls so the agent can click, type, take screenshots and run script.
     browser_max_sessions: int = 2  # open pages per session
-    browser_session_idle_s: int = 900  # a page is closed after this long without a tool call
 
     # --- Voice Input (STT) ---
     # How the mic button turns speech into chat input. Each engine has a
@@ -963,7 +855,6 @@ class Settings:
         "openai_max_concurrent": 1,
         "openrouter_max_concurrent": 1,
         "max_concurrent_workers": 1,
-        "max_pending_messages": 1,
         "max_tool_rounds": 1,
         "cron_dispatch_timeout": 1,
         "mcp_call_timeout": 1,

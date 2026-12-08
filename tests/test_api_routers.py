@@ -73,31 +73,25 @@ async def test_update_settings():
     assert "updated" in data or "status" in data
 
 
-async def test_kernel_settings_are_bounded():
-    """The four kernel knobs are bounds-checked like the RLM caps: an
-    out-of-range value is refused with a 400 instead of, say, reaping every kernel between
-    tool rounds or letting one snapshot eat the disk."""
+async def test_bounded_settings_refuse_every_bad_key_at_once():
+    """Several out-of-range values in one request are refused with one 400
+    that names each of them, and none is applied. (This used the kernel and
+    bind-threshold settings until they became constants on 2026-12-08.)"""
     from api.routers import health
     from config import settings
 
     app = _make_app(health.router)
     before = {
-        k: getattr(settings, k)
-        for k in (
-            "kernel_idle_seconds",
-            "kernel_snapshot_max_bytes",
-            "kernel_max_concurrent",
-            "large_result_bind_threshold",
-        )
+        k: getattr(settings, k) for k in ("rlm_max_depth", "rlm_max_subcalls", "mcp_max_servers", "max_fetch_size")
     }
     async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
         resp = await client.post(
             "/api/settings",
             json={
-                "kernel_idle_seconds": 5,  # below the 60s floor
-                "kernel_snapshot_max_bytes": 1024,  # below the 1MB floor
-                "kernel_max_concurrent": 0,  # below the 1 floor
-                "large_result_bind_threshold": 50_000_000,  # above the ceiling
+                "rlm_max_depth": 0,  # below the 1 floor
+                "rlm_max_subcalls": 1,  # below the 5 floor
+                "mcp_max_servers": 0,  # below the 1 floor
+                "max_fetch_size": 50_000_000,  # above the ceiling
             },
         )
     assert resp.status_code == 400
@@ -106,10 +100,10 @@ async def test_kernel_settings_are_bounded():
         assert getattr(settings, key) == original  # and none was applied
 
     async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
-        resp = await client.post("/api/settings", json={"kernel_max_concurrent": 8})
+        resp = await client.post("/api/settings", json={"mcp_max_servers": 8})
     assert resp.status_code == 200
-    assert settings.kernel_max_concurrent == 8
-    settings.kernel_max_concurrent = before["kernel_max_concurrent"]
+    assert settings.mcp_max_servers == 8
+    settings.mcp_max_servers = before["mcp_max_servers"]
 
 
 # ---------------------------------------------------------------------------

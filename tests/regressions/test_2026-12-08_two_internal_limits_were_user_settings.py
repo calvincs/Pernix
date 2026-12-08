@@ -21,7 +21,7 @@ from core.tools import executor
 def test_the_description_cap_is_a_constant(monkeypatch):
     assert bridge.MCP_MAX_DESCRIPTION_CHARS == 1024
     tool = SimpleNamespace(name="t", description="x" * 5000)
-    monkeypatch.setattr(settings, "mcp_max_description_chars", 8000, raising=False)
+    assert not hasattr(settings, "mcp_max_description_chars")
     assert len(bridge.build_description("srv", tool)) <= 1024
     monkeypatch.setattr(bridge, "MCP_MAX_DESCRIPTION_CHARS", 300)
     assert len(bridge.build_description("srv", tool)) <= 300

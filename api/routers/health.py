@@ -232,7 +232,6 @@ def is_local_client(host: str) -> bool:
 
 _SETTING_BOUNDS = {
     "shell_timeout": (1, 7200),
-    "tool_timeout": (1, 3600),
     "context_budget": (1000, 2_000_000),
     "max_tokens": (100, 200_000),
     # 0 = uncapped; otherwise must be a plausible window.
@@ -267,14 +266,11 @@ _SETTING_BOUNDS = {
     "skill_proposal_max_auto_applies_per_day": (1, 50),
     "compaction_threshold": (0.1, 0.95),
     "context_critical_threshold": (0.5, 0.99),
-    "max_pending_messages": (1, 100),
     "notify_webhook_timeout": (1, 60),
     "port": (1024, 65535),
     "post_mortem_retention_days": (7, 3650),
-    "rlm_max_iterations": (3, 1000),  # raised 100->1000 with max_tool_rounds (same request)
     "rlm_max_depth": (1, 3),
     "rlm_max_subcalls": (5, 5000),
-    "rlm_max_concurrent_subcalls": (1, 8),
     "rlm_timeout_seconds": (60, 14_400),
     "rlm_run_retention_days": (1, 365),
     # Archive horizons. 0 is a real setting on both — "never auto-archive"
@@ -290,7 +286,6 @@ _SETTING_BOUNDS = {
     "workspace_stale_venv_days": (0, 365),
     "workspace_cache_max_mb": (0, 1_048_576),
     "workspace_alert_gb": (0, 100_000),
-    "kernel_snapshot_retention_days": (0, 3650),
     # Space suggestions. The window has to be long enough for a habit to
     # show up across days and short enough that the prompt stays readable;
     # min_sessions/min_days are what "a habit" means, so they get real
@@ -300,13 +295,6 @@ _SETTING_BOUNDS = {
     "space_suggest_min_days": (1, 30),
     "space_suggest_scan_interval_hours": (1, 720),
     "space_suggest_ttl_days": (1, 365),
-    # Session kernel. kernel_idle_seconds must stay under the 1800s session
-    # reap in practice, but the hard ceiling is a day; below 60s the kernel
-    # would be reaped between tool rounds and never persist anything.
-    "kernel_idle_seconds": (60, 86_400),
-    "kernel_snapshot_max_bytes": (1_048_576, 4 * 1024 * 1024 * 1024),
-    "kernel_max_concurrent": (1, 64),
-    "large_result_bind_threshold": (1000, 10_000_000),
     "dream_hypotheses_per_cycle": (1, 20),
     "dream_journal_retention_days": (2, 365),
     # Mirrors scripts/backup.py's KEEP_MIN/KEEP_MAX so the API rejects what the
@@ -318,16 +306,11 @@ _SETTING_BOUNDS = {
     "mcp_idle_seconds": (0, 86_400),  # 0 = never suspend
     "mcp_max_servers": (1, 50),
     "mcp_max_tools_per_server": (1, 200),
-    "mcp_max_description_chars": (200, 8000),
     "mcp_refresh_interval_s": (0, 86_400),  # 0 = manual reload only
     # Cost and context knobs.
     "paid_spend_alert_usd": (0, 1_000_000),  # 0 = alert off
-    "rlm_worker_timeout_seconds": (0, 86_400),
     "call_model_max_tokens": (1, 200_000),
-    "thinking_shed_step": (0, 0.9),  # 0 = off (the old rule)
     "steer_interrupt_stream_after_s": (0, 600),  # 0 = off
-    "model_price_refresh_hours": (0, 8760),
-    "view_prune_step": (0, 0.9),  # 0 = off (the old rule)
 }
 
 # Enum settings: the accepted values. A typo would otherwise break the
@@ -488,11 +471,8 @@ _SETTING_UNITS = {
     "max_fetch_size": "bytes",
     "max_file_write_size": "bytes",
     "max_edit_read_size": "bytes",
-    "large_result_bind_threshold": "chars",
     "mcp_refresh_interval_s": "seconds",
-    "kernel_snapshot_max_bytes": "bytes",
     "view_prune_min_chars": "chars",
-    "mcp_max_description_chars": "chars",
 }
 
 # Suffixes that name their own unit.
