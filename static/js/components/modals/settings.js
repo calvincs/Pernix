@@ -2398,13 +2398,13 @@ function buildThisBrowserSection() {
 const NOTIFY_AREA_LABELS = {
     agent: ['Agent messages', 'The agent telling you something with notify_user'],
     external: ['External messages', 'Messages from outside services and integrations'],
-    sessions: ['Sessions', 'A turn that needs you, timed out, ran out of budget or errored'],
+    sessions: ['Sessions', 'A turn that ran out of goal budget or errored, or a session busy for over a day'],
     jobs: ['Scheduled jobs', 'Job failures, test runs, and jobs left uncertain by a restart'],
-    skills: ['Skills', 'Unsafe verifications, rollbacks and auto-applied proposals'],
+    skills: ['Skills', 'Rollbacks, auto-applied proposals and skills at their size cap'],
     review: ['Waiting for review', 'The one "N skill proposals wait for your decision" item'],
-    dream: ['Dreaming', 'Corrections applied and stalled queues'],
+    dream: ['Dreaming', 'Corrections applied, credential-like text found, and stalled queues'],
     spaces: ['Spaces', 'New space suggestions'],
-    system: ['System health', 'Model fallback, embeddings, MCP, search keys, quarantined tools'],
+    system: ['System health', 'Model fallback, embeddings, MCP, search keys, memory and storage size, rejected push'],
 };
 
 const NOTIFY_TIER_OPTIONS = [

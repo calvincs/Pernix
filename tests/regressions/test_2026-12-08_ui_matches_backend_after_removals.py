@@ -85,3 +85,17 @@ def test_settings_text_names_no_removed_graders():
     assert "reflect verdicts" not in st and "compaction/reflect/eval" not in st
     assert "(a gate," not in st and "terminals and gates" not in st
     assert "compaction summaries, the RLM root" in st
+
+
+# U7: the notification area blurbs describe the categories core/notices.py has.
+def test_notification_area_blurbs_match_the_registry():
+    st = _src("static/js/components/modals/settings.js")
+    m = re.search(r"const NOTIFY_AREA_LABELS = \{(.*?)\n\};", st, re.S)
+    assert m
+    labels = m.group(1)
+    for gone in ("timed out", "Unsafe verifications", "quarantined tools"):
+        assert gone not in labels, gone
+    notices = _src("core/notices.py")
+    assert '"dream.secrets_found"' in notices and "credential-like" in labels
+    assert '"system.push_rejected"' in notices and "rejected push" in labels
+    assert '"system.workspace_large"' in notices and "storage size" in labels
