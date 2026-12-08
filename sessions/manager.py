@@ -2513,6 +2513,7 @@ class SessionManager:
         run_message_id = session.current_turn_user_msg_id
         _was_cancelled = False
         _start_rejected = False
+        _requeued = False
         try:
             # The single turn boundary. Every path into a turn passes through
             # here — immediate prompt, queued-popped, answer-resumed and
@@ -2618,6 +2619,30 @@ class SessionManager:
                 # The turn never started: no scout, no agent, no finalize.
                 # The session stays in the state it really is in.
                 _start_rejected = True
+                _busy = sv2._current_state(session) not in (
+                    sv2.SessionStateV2.IDLE_READY,
+                    sv2.SessionStateV2.AWAITING_USER,
+                    sv2.SessionStateV2.AWAITING_WORKERS,
+                )
+                if _busy and run_message_id is not None and message:
+                    # Another turn or a cancel holds the session. A stored
+                    # message is not dropped: it goes back to the head of the
+                    # queue, still undelivered, and whatever ends the state
+                    # the session is really in drains it from there. Only
+                    # from a busy state: _process_pending does not dispatch
+                    # from one, so this cannot spin. A refusal from a ready
+                    # state (a failed state write) fails the turn instead.
+                    session.pending_messages.appendleft(
+                        PendingMessage(message, system_prompt, True, time.monotonic(), run_message_id)
+                    )
+                    _requeued = True
+                    logger.warning(
+                        "Session %s: turn start rejected in %s; message %s requeued",
+                        session.session_id[:12],
+                        sv2._current_state(session).value,
+                        run_message_id,
+                    )
+                    return
                 session.error = f"turn start rejected in {sv2._current_state(session).value}"
                 session.emit_event({"type": "stream.error", "error": session.error})
                 return
@@ -2726,14 +2751,19 @@ class SessionManager:
                     reason = finalize_failure_reason(current)
                     _go(session, sv2.SessionStateV2.IDLE_READY, reason, expect_reject=True)
             finally:
-                if run_message_id is not None:
+                if run_message_id is not None and not _requeued:
                     try:
                         db.set_message_delivery(session.session_id, [run_message_id], "settled")
                     except Exception:
                         logger.exception("Could not settle message delivery for %s", session.session_id)
                 self._restore_agent_model(session)
                 self._release_execution(session, execution)
-                if execution is not None:
+                if _requeued:
+                    # The handle waits with its message; the turn that runs
+                    # the message settles it.
+                    if execution is not None:
+                        self._register_pending_exec(session.session_id, run_message_id, execution)
+                elif execution is not None:
                     termination = session.termination_reason
                     if termination == "cancelled" or session.cancel_requested:
                         result = EXEC_CANCELLED
