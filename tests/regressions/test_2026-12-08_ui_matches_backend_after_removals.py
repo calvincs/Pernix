@@ -69,3 +69,11 @@ def test_check_exhausted_and_breaker_lines_use_sent_fields():
     assert "reflect asked" not in cb
     hooks = _src("sessions/hooks.py")
     assert '"type": "check.exhausted", "attempts"' in hooks and '"max": max_retries' in hooks
+
+
+# U5: the renewal line does not print granted/authorized, which read as a cap.
+def test_round_renewal_line_is_a_checkpoint_not_a_cap():
+    app = _src("static/js/app.js")
+    br = _branch(app, "type === 'turn.round_renewal'", "type === 'tool.call.intercepted'")
+    assert "event.authorized" not in br
+    assert "Round checkpoint ${event.granted}" in br and "event.rounds_spent" in br

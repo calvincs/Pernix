@@ -4980,7 +4980,9 @@ function handleEvent(event) {
         // progress, so the harness opened another one instead of forcing a
         // wrap-up. Worth a visible line: it is the difference between "the
         // agent stopped" and "the agent is still working".
-        appendMessage('system', `⟳ Round budget renewed ${event.granted}/${event.authorized} — ${event.rounds} more tool rounds; the agent is still working.`);
+        // granted counts checkpoints, not a cap; rounds_spent is the turn's
+        // total so far.
+        appendMessage('system', `⟳ Round checkpoint ${event.granted}: ${event.rounds} more tool rounds (${event.rounds_spent} so far); the agent is still working.`);
     }
 
     else if (type === 'tool.call.intercepted') {
