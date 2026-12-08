@@ -657,6 +657,11 @@ def _rlm_process(task: str, source, model: str, continue_from: str, _context: di
                 try:
                     return future.result(timeout=_CHAT_POLL_S).content
                 except TimeoutError:
+                    if future.done():
+                        # The call ended (perhaps with a timeout of its own):
+                        # take its result or its error. Looping on a finished
+                        # call that raised TimeoutError never sleeps.
+                        return future.result().content
                     now = time.monotonic()
                     if meter.queued:
                         if now < run_clock.hard_deadline():
