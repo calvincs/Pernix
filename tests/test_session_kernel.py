@@ -175,7 +175,7 @@ def test_bind_variable():
 
 
 def test_registry_lru_cap(monkeypatch):
-    monkeypatch.setattr("config.settings.kernel_max_concurrent", 1)
+    monkeypatch.setattr("core.kernel.kernel_cap", lambda: 1)
     reg = KernelRegistry()
     try:
         k1 = reg.get_or_create("lru-1")
@@ -191,7 +191,7 @@ def test_registry_lru_cap(monkeypatch):
 
 
 def test_registry_reap_idle(monkeypatch):
-    monkeypatch.setattr("config.settings.kernel_idle_seconds", 0)
+    monkeypatch.setattr("core.kernel.KERNEL_IDLE_SECONDS", 0)
     reg = KernelRegistry()
     try:
         k = reg.get_or_create("reap-1")

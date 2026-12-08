@@ -66,7 +66,7 @@ def test_truncation_footer_names_rlm_when_enabled(monkeypatch):
 def test_kernel_rss_watermark_appends_warning(monkeypatch):
     from core.kernel import SessionKernel
 
-    monkeypatch.setattr("config.settings.kernel_rss_warn_bytes", 1)  # anything trips
+    monkeypatch.setattr("core.kernel.KERNEL_RSS_WARN_BYTES", 1)  # anything trips
 
     class _Popen:
         pid = os.getpid()
@@ -79,5 +79,5 @@ def test_kernel_rss_watermark_appends_warning(monkeypatch):
     note = k._append_rss_warning(None)
     assert note is not None and "kernel memory" in note and "job_start" in note
 
-    monkeypatch.setattr("config.settings.kernel_rss_warn_bytes", 0)
+    monkeypatch.setattr("core.kernel.KERNEL_RSS_WARN_BYTES", 0)
     assert k._append_rss_warning("prior") == "prior"

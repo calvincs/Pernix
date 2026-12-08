@@ -40,6 +40,39 @@ logger = logging.getLogger("pernix.kernel")
 
 KERNEL_STATE_ROOT = Path("data/kernels")
 
+# A kernel idle this long is snapshotted and shut down. Must stay below the
+# 1,800 s session reap, so a parked session's kernel goes first.
+KERNEL_IDLE_SECONDS = 1500
+# Namespace snapshot ceiling; a variable that would push past it is skipped.
+KERNEL_SNAPSHOT_MAX_BYTES = 256 * 1024 * 1024
+# Child RSS at which a cell result carries an offload warning.
+KERNEL_RSS_WARN_BYTES = 4 * 1024 * 1024 * 1024
+# Days a dead kernel's snapshot is kept on disk.
+KERNEL_SNAPSHOT_RETENTION_DAYS = 30
+# The live-kernel cap never drops below this.
+KERNEL_MIN_LIVE = 3
+
+# Session states in which a kernel may be evicted at the cap: only a session
+# with no turn in progress at all. Anything else (scouting, processing,
+# compacting, waiting on its workers, finalizing ...) keeps its kernel.
+_EVICTABLE_STATES = ("idle_ready",)
+# States in which an idle kernel may be reaped: the session is at rest.
+# Wider than the eviction set so a session waiting days on the user or
+# paused does not pin its kernel forever; the idle reap bounds every kernel.
+_REAPABLE_STATES = ("idle_ready", "awaiting_user", "paused")
+
+
+def kernel_cap() -> int:
+    """Live kernels before the least recently used idle one is evicted:
+    every worker plus the parent plus one, read live. A soft cap: kernels of
+    sessions with a turn in progress are never evicted, so two parents with
+    full waves can pass it; each kernel is still bounded by the idle reap."""
+    try:
+        workers = int(settings.max_concurrent_workers)
+    except Exception:
+        workers = 0
+    return max(_this().KERNEL_MIN_LIVE, workers + 2)
+
 
 def kernel_state_dir(session_id: str) -> Path:
     """Where one kernel keeps its state. An incognito session's kernel lives
@@ -243,11 +276,11 @@ class SessionKernel:
 
     def _append_rss_warning(self, note: str | None) -> str | None:
         """Early warning before in-kernel MemoryError: when the child's RSS
-        passes settings.kernel_rss_warn_bytes, tell the agent to offload
+        passes KERNEL_RSS_WARN_BYTES, tell the agent to offload
         heavy compute (subprocess / background job) instead of crashing at
         the 8GB address-space cap with no warning (ARC-3 field case)."""
         try:
-            warn_at = int(getattr(settings, "kernel_rss_warn_bytes", 0) or 0)
+            warn_at = int(_this().KERNEL_RSS_WARN_BYTES)
             repl = self._repl
             if warn_at <= 0 or repl is None or repl.popen is None:
                 return note
@@ -294,7 +327,7 @@ class SessionKernel:
             self.state_dir.mkdir(parents=True, exist_ok=True)
             reply = self._repl.snapshot(
                 self.snapshot_path,
-                max_bytes=int(settings.kernel_snapshot_max_bytes),
+                max_bytes=int(_this().KERNEL_SNAPSHOT_MAX_BYTES),
             )
             manifest = {
                 "created_at": datetime.now(timezone.utc).isoformat(),
@@ -340,7 +373,7 @@ class SessionKernel:
 
 
 class KernelRegistry:
-    """All live kernels, LRU-capped at settings.kernel_max_concurrent."""
+    """All live kernels, LRU-capped at kernel_cap()."""
 
     def __init__(self):
         self._kernels: dict[str, SessionKernel] = {}
@@ -359,7 +392,7 @@ class KernelRegistry:
 
     # A kernel can look idle while its SESSION is mid-turn: a long bash call
     # (e.g. a 10-minute solver run) keeps the agent away from the repl past
-    # kernel_idle_seconds, and reaping then loses every live unpicklable
+    # KERNEL_IDLE_SECONDS, and reaping then loses every live unpicklable
     # object (sockets, game envs) to the snapshot. Field case: cd82 session
     # 41e10cf3c7bd — kernel reaped at idle 1524s during a solver bash call,
     # the live env didn't survive the snapshot, and the agent paid a
@@ -368,19 +401,21 @@ class KernelRegistry:
     # lookup error we allow the reap (snapshot still preserves picklable
     # state) rather than risk kernels that can never be collected.
     @staticmethod
-    def _session_mid_turn(session_id: str) -> bool:
-        """Mid-turn check by registry key. A shared space kernel
-        ("space-<id>") is mid-turn while ANY member session of that space is
-        processing — evicting it under one member's feet because a different
-        member was the last to touch it is exactly the reap-during-turn bug
-        the single-session check exists to prevent."""
+    def _session_mid_turn(session_id: str, rest_states: tuple[str, ...] = _EVICTABLE_STATES) -> bool:
+        """True when the session (by registry key) is in none of
+        `rest_states`. The default is the eviction test: any state but
+        idle_ready protects the kernel (a worker scouting or waiting on its
+        own workers is mid-turn too). A shared space kernel ("space-<id>")
+        is protected while ANY member session is: evicting it under one
+        member's feet because a different member was the last to touch it is
+        exactly the reap-during-turn bug the single-session check prevents."""
         try:
             from db import models as db
 
             if session_id.startswith("space-"):
-                return db.any_space_session_mid_turn(session_id[len("space-") :])
+                return db.any_space_session_mid_turn(session_id[len("space-") :], rest_states=rest_states)
             row = db.get_session(session_id)
-            return bool(row and row.get("state_v2") == "processing")
+            return bool(row) and (row.get("state_v2") or "idle_ready") not in rest_states
         except Exception:
             logger.debug("kernel: mid-turn check failed for %s", session_id[:12], exc_info=True)
             return False
@@ -400,7 +435,7 @@ class KernelRegistry:
         return kernel
 
     def _pick_lru_beyond_cap(self, exclude: str) -> list[SessionKernel]:
-        cap = max(1, int(settings.kernel_max_concurrent))
+        cap = _this().kernel_cap()
         live = [k for sid, k in self._kernels.items() if k.alive and sid != exclude]
         overflow = len(live) + 1 - cap  # +1 for the kernel about to start
         if overflow <= 0:
@@ -422,9 +457,10 @@ class KernelRegistry:
             return self._kernels.get(session_id)
 
     def reap_idle(self, max_idle: float | None = None) -> int:
-        """Snapshot + shut down kernels idle past kernel_idle_seconds.
-        Called from maintenance OFF the event loop (blocking dill IO)."""
-        max_idle = max_idle if max_idle is not None else float(settings.kernel_idle_seconds)
+        """Snapshot + shut down kernels idle past KERNEL_IDLE_SECONDS whose
+        session is at rest. Called from maintenance OFF the event loop
+        (blocking dill IO)."""
+        max_idle = max_idle if max_idle is not None else float(_this().KERNEL_IDLE_SECONDS)
         now = time.monotonic()
         with self._lock:
             candidates = [
@@ -433,7 +469,7 @@ class KernelRegistry:
         # Off the registry lock (sqlite read per candidate); any_reapable()
         # stays cheap on the event loop and may say yes spuriously — this is
         # the authoritative check.
-        candidates = [k for k in candidates if not self._session_mid_turn(k.session_id)]
+        candidates = [k for k in candidates if not self._session_mid_turn(k.session_id, _REAPABLE_STATES)]
         for kernel in candidates:
             logger.info("Reaping idle kernel %s (idle %.0fs)", kernel.session_id[:12], now - kernel.last_used)
             kernel.shutdown(snapshot=True)
@@ -444,7 +480,7 @@ class KernelRegistry:
         return len(candidates)
 
     def any_reapable(self) -> bool:
-        max_idle = float(settings.kernel_idle_seconds)
+        max_idle = float(_this().KERNEL_IDLE_SECONDS)
         now = time.monotonic()
         with self._lock:
             return any(k.alive and now - k.last_used > max_idle for k in self._kernels.values()) or any(
@@ -491,3 +527,8 @@ def get_kernel_registry() -> KernelRegistry:
             if _registry is None:
                 _registry = KernelRegistry()
     return _registry
+
+
+def _this():
+    """This module, so constants are read at call time (monkeypatchable)."""
+    return sys.modules[__name__]
