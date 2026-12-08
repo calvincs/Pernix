@@ -1217,7 +1217,7 @@ def _detect_duplicate_workspace_prefix(command: str, workspace: Path) -> str | N
 # registration as max_timeout so the executor's dispatch wait_for agrees with
 # the clamp applied below — otherwise the outer wait fires first and the
 # override is silently inert.
-BASH_MAX_TIMEOUT = 30 * 60  # 30 minutes
+BASH_MAX_TIMEOUT = 2 * 60 * 60  # 2 hours
 
 # Upper bound on how much captured output is read back INTO MEMORY from the
 # temp files. truncate_output then trims to MAX_OUTPUT; this cap only guards
@@ -1353,8 +1353,8 @@ def bash(command: str, timeout: int | None = None, _context: dict | None = None)
     timeout: optional per-call override (seconds) for the shell timeout. Use
     when a single long-running command (Whisper transcription, large clone,
     expensive build) needs more than the default settings.shell_timeout.
-    Capped at 30 minutes to prevent runaway agents from holding the worker
-    indefinitely. Defaults to settings.shell_timeout when omitted.
+    Capped at BASH_MAX_TIMEOUT (2 hours); a user message or Stop still
+    interrupts the call at any point. Defaults to settings.shell_timeout when omitted.
     """
     blocked = check_shell_command(command)
     if blocked:
@@ -1440,7 +1440,7 @@ def bash(command: str, timeout: int | None = None, _context: dict | None = None)
                 _proc_handle = _session.register_process(process, (_context or {}).get("_call_id", ""))
             _started = time.monotonic()
 
-            # Resolve effective timeout: caller override (capped at 30 min)
+            # Resolve effective timeout: caller override (capped at BASH_MAX_TIMEOUT)
             # falls back to global setting. Negative/zero treated as "use default".
             if timeout is not None and int(timeout) > 0:
                 effective_timeout = min(int(timeout), BASH_MAX_TIMEOUT)
@@ -1784,7 +1784,7 @@ def register(reg) -> None:
             "cap is configurable via settings.shell_address_space_limit_bytes "
             "(default 8 GB — high enough for Playwright/V8/NumPy). Output capped "
             "at 50KB. Covers git, curl, pip, node, python, etc. "
-            "Pass `timeout` (seconds, max 1800) for commands that legitimately "
+            "Pass `timeout` (seconds, max 7200) for commands that legitimately "
             "need more than the default — Whisper transcription, large clones, "
             "long builds. Without an override, the default shell_timeout applies. "
             "To start a long-lived background process (server, daemon), fully "
@@ -1804,7 +1804,7 @@ def register(reg) -> None:
                     "description": (
                         "Optional override for the per-call timeout in seconds. "
                         "Use for commands that legitimately need >180s (e.g. "
-                        "Whisper transcription). Capped at 1800s (30 min)."
+                        "Whisper transcription). Capped at 7200s (2 hours)."
                     ),
                 },
             },

@@ -25,7 +25,7 @@ _call_id_counter = itertools.count()
 # route also hops that pool for its DB reads (`await asyncio.to_thread(db...)`
 # in api/routers/*, ~150 call sites). Running tools there put the web UI in
 # direct competition with agent work for the same 20 slots: one `bash` call can
-# hold a slot for BASH_MAX_TIMEOUT (30 minutes) and http_get for ~150s (15s ×
+# hold a slot for BASH_MAX_TIMEOUT (2 hours) and http_get for ~150s (15s ×
 # 10 redirect hops), so a handful of concurrent tool calls starved every API
 # request. The symptom is a UI that looks hung while the event loop is idle and
 # CPU sits near zero, recovering in batches as tool calls release slots.
