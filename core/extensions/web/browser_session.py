@@ -56,6 +56,8 @@ _ELEMENT_CAP = 80
 _EVAL_CAP = 20000
 _ACTION_TIMEOUT_MS = 8000
 _MAX_WAIT_S = 60.0
+# A page is closed after this long without a tool call (<= 0 = never).
+SESSION_IDLE_S = 900
 _USER_AGENT = "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36"
 
 _ACTIONS = (
@@ -321,7 +323,7 @@ async def _close_one(page_id: str) -> None:
 
 
 async def _sweep_idle() -> None:
-    cap = float(settings.browser_session_idle_s or 0)
+    cap = float(SESSION_IDLE_S or 0)
     if cap <= 0:
         return
     now = time.monotonic()

@@ -195,6 +195,8 @@ class StreamOutcome:
 # request and masked the primary's real error — killing two workers and a
 # turn before anyone saw the word "budget".
 _quota_block_until: dict[str, float] = {}
+# Failover to a model that 403'd on an exhausted quota is refused this long.
+PROVIDER_QUOTA_COOLDOWN_S = 600
 
 _QUOTA_ERR_RE = re.compile(
     r"key limit exceeded|quota exceeded|insufficient[_ ]quota|billing hard limit",
@@ -212,7 +214,7 @@ def _is_quota_error(err: str) -> bool:
 
 
 def _note_quota_block(model: str) -> None:
-    cooldown = float(getattr(settings, "provider_quota_cooldown_s", 600) or 0)
+    cooldown = float(PROVIDER_QUOTA_COOLDOWN_S or 0)
     if cooldown > 0:
         _quota_block_until[model] = time.monotonic() + cooldown
 

@@ -46,6 +46,8 @@ _last_failed_at: float = 0.0
 # After a failed refetch (offline box, provider down) wait this long before
 # trying again, so a stale copy does not cost a request on every scout run.
 REFETCH_BACKOFF_S = 600.0
+# The disk copy of the catalog is refetched once it is this many hours old.
+MODEL_PRICE_REFRESH_HOURS = 24
 
 
 def cache_path() -> Path:
@@ -171,7 +173,7 @@ async def maybe_refresh(force: bool = False) -> bool:
     """
     if not getattr(settings, "model_price_auto_fetch", True):
         return False
-    hours = float(getattr(settings, "model_price_refresh_hours", 24) or 24)
+    hours = float(MODEL_PRICE_REFRESH_HOURS or 24)
     age = disk_age_hours()
     if not force and age is not None and age < hours:
         return False
