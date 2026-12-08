@@ -602,6 +602,12 @@ function _buildLaneRow(turn) {
             title: `${turn.retry_index} retr${turn.retry_index === 1 ? 'y' : 'ies'}`,
         }, [text(`·${turn.retry_index}`)]));
     }
+    if (_workerWaitTimedOut(turn)) {
+        label.appendChild(el('span', {
+            class: 'tl-lane-timeout',
+            title: 'Worker wait timed out',
+        }, [icon('clock', { size: 11 })]));
+    }
     const violations = turn.invariant_violations || [];
     if (violations.length) {
         label.appendChild(el('span', {
@@ -660,6 +666,15 @@ export function endReasonLabel(reason) {
     return END_REASON_LABELS[reason] || String(reason);
 }
 
+// A parent's wait on its workers ended by the worker-timeout edge
+// (sessions/state_v2.py: awaiting_workers -> idle_ready).
+function _workerWaitTimedOut(turn) {
+    return (turn.phases || []).some(p => p.reason_out === 'worker-timeout');
+}
+
+const WORKER_TIMEOUT_TEXT = 'The wait for workers timed out: the turn stopped waiting, and the agent '
+    + 'was told which workers had not finished.';
+
 function _laneRowLabel(turn) {
     const parts = [`Turn ${turn.turn_id}`];
     if (turn.parent_turn_id != null) parts.push(`continuing turn ${turn.parent_turn_id}`);
@@ -668,6 +683,7 @@ function _laneRowLabel(turn) {
     const tools = (turn.tool_calls || []).length;
     if (tools) parts.push(`${tools} tool call${tools === 1 ? '' : 's'}`);
     if (turn.termination_reason) parts.push(endReasonLabel(turn.termination_reason));
+    if (_workerWaitTimedOut(turn)) parts.push('worker wait timed out');
     return parts.join(', ');
 }
 
@@ -777,6 +793,11 @@ function _renderStory() {
             : []),
     ]));
 
+    if (_workerWaitTimedOut(turn)) {
+        _storyEl.appendChild(el('p', { class: 'tl-story-prose tl-story-timeout' }, [
+            icon('clock', { size: 11 }), text(` ${WORKER_TIMEOUT_TEXT}`),
+        ]));
+    }
     _storyEl.appendChild(_planCard(turn));
     _storyEl.appendChild(_actCard(turn));
     _storyEl.appendChild(_verifyCard(turn));
@@ -2213,6 +2234,7 @@ function _buildStateRow(row, ts) {
     ]);
     const retryLabel = _retryLabel(reason);
     if (retryLabel) badges.push(badge('tl-badge-retry', 'refresh', retryLabel));
+    if (reason === 'worker-timeout') badges.push(badge('tl-badge-warn', 'warning', 'worker wait timed out'));
     if (toState === 'awaiting_user') badges.push(badge('tl-badge-await', 'clock', 'awaiting'));
     else if (toState === 'awaiting_workers') badges.push(badge('tl-badge-await', 'clock', 'workers'));
     if (toState === 'paused' || toState === 'pause_requested') badges.push(badge('tl-badge-pause', 'pause', 'paused'));

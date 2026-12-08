@@ -2777,6 +2777,8 @@ body.sidebar-resizing {
 .tl-lane-parent { color: var(--text-faint); }
 .tl-lane-retry { color: var(--accent-dim); }
 .tl-lane-warn { color: var(--warning); display: inline-flex; align-items: center; }
+.tl-lane-timeout { color: var(--warning); display: inline-flex; align-items: center; }
+.tl-story-prose.tl-story-timeout { color: var(--warning); }
 .tl-lane-elapsed {
     color: var(--text-dim);
     text-align: right;
@@ -3225,6 +3227,7 @@ body.sidebar-resizing {
 .tl-badge-retry   { background: var(--accent-subtle); color: var(--accent); border: 1px solid color-mix(in srgb, var(--accent) 35%, transparent); }
 .tl-badge-await   { background: var(--state-awaiting_user-bg); color: var(--state-awaiting_user-fg); border: 1px solid color-mix(in srgb, var(--state-awaiting_user-fg) 35%, var(--state-awaiting_user-bg)); }
 .tl-badge-pause   { background: var(--state-paused-bg); color: var(--state-paused-fg); border: 1px solid color-mix(in srgb, var(--state-paused-fg) 35%, var(--state-paused-bg)); }
+.tl-badge-warn    { background: var(--warning-subtle); color: var(--warning); border: 1px solid color-mix(in srgb, var(--warning) 35%, transparent); }
 
 /* Tool call tally — shown in graph tab between diagram and caption */
 .tl-tool-tally {

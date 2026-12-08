@@ -1278,6 +1278,16 @@ def check_rows(browser):
     pg.wait_for_selector("#timeline-lane .tl-lane-row", timeout=15000)
     s1 = _select_lane_turn(pg, 1)
     s2 = _select_lane_turn(pg, 2)
+    s4 = _select_lane_turn(pg, 4)
+    lane4 = pg.evaluate(
+        "() => !!document.querySelector('#timeline-lane .tl-lane-row[data-turn=\"4\"] .tl-lane-timeout')"
+    )
+    check(
+        "check-rows",
+        "Lane and Story: a worker wait that timed out is marked and named",
+        lane4 and "wait for workers timed out" in s4["story"],
+        {"lane": lane4, "story": s4["story"][:160]},
+    )
     pg.screenshot(path=f"{shots}/{tag}-check-rows-story.png")
     pg.evaluate(
         "() => [...document.querySelectorAll('#timeline-modal .tab-btn')]"
@@ -1292,6 +1302,12 @@ def check_rows(browser):
         "check-rows",
         "Timeline: an old eval-retry edge reads as a plain retry badge",
         any("tl-badge-retry" in c and t == "retry" for c, t in badges) and not any("eval" in t for _, t in badges),
+        badges,
+    )
+    check(
+        "check-rows",
+        "Timeline: a worker-timeout edge carries the warning badge",
+        any("tl-badge-warn" in c and t == "worker wait timed out" for c, t in badges),
         badges,
     )
     check(

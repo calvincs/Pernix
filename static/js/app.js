@@ -4940,6 +4940,11 @@ function handleEvent(event) {
 
     else if (type === 'session.state_changed') {
         _renderStateBadge(event);
+        if (event.reason === 'worker-timeout') {
+            // The parent stopped waiting on its workers; the harness queues
+            // the agent a note naming the ones that had not finished.
+            appendMessage('system', 'Worker wait timed out: the agent stopped waiting and is told which workers had not finished.');
+        }
         _announceState(event.to || 'idle_ready');
         const idleStates = ['idle_ready', 'awaiting_user', 'awaiting_workers'];
         const isNowIdle = idleStates.includes(event.to || '');

@@ -757,6 +757,14 @@ tl_log(
     retry_count=1,
 )
 
+# turn 4: a parent whose wait on its workers timed out.
+c4 = CK_BASE + 360 * SEC
+tl_msg(ck_sid, "user", c4 - 2, "Fan the survey out to three workers.")
+tl_log(ck_sid, 4, "idle_ready", "scouting", "prompt-arrived", c4, elapsed_ms=70 * SEC)
+tl_log(ck_sid, 4, "scouting", "processing", "scout-done", c4 + 4 * SEC, elapsed_ms=4 * SEC)
+tl_log(ck_sid, 4, "processing", "awaiting_workers", "workers-dispatched", c4 + 12 * SEC, elapsed_ms=8 * SEC)
+tl_log(ck_sid, 4, "awaiting_workers", "idle_ready", "worker-timeout", c4 + 70 * SEC, elapsed_ms=58 * SEC)
+
 # --- notifications: one row per tier, a coalesced repeat, a dismissed row ------
 # check.py's bell pass finds these by title. Only the interrupt row may count
 # on the badge; the two open bell rows make the dot; the log row and the
