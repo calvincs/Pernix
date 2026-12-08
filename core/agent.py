@@ -168,7 +168,6 @@ _GRIND_MIN_BYTES = 200_000
 
 def _workspace_roots(session) -> list[Path]:
     """The session's space home, then the shared (or overridden) workspace."""
-    from core.tools import paths as _paths
 
     roots: list[Path] = []
     home = getattr(session, "workspace_home", None)

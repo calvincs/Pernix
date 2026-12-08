@@ -145,9 +145,7 @@ def resolve_mtime(path: str | None, roots) -> float | None:
     return None
 
 
-def stamp(
-    tool_name: str, args: dict | None, content: str, now: float | None = None, mtime: float | None = None
-) -> str:
+def stamp(tool_name: str, args: dict | None, content: str, now: float | None = None, mtime: float | None = None) -> str:
     """The note line for this tool result, or "" when it reads nothing dated.
 
     `mtime` is the read file's modification time when it lives in a workspace
