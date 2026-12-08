@@ -24,8 +24,8 @@ let _ollamaError = '';
 let _ollamaLoading = false;
 
 // Settings the server refuses to change over the API (api/routers/health.py
-// _LOCKED_FIELDS). A POST carrying them is dropped without a word, so the
-// controls render read-only instead of pretending the edit took.
+// _LOCKED_FIELDS). A POST carrying one is refused with a 400, so the
+// controls render read-only instead of offering an edit that cannot take.
 //
 // The schema's `locked` flag is the authority (_isLocked); this set is only
 // the fallback for a server whose schema did not load or does not publish
@@ -38,6 +38,13 @@ const LOCKED_KEYS = new Set([
     'shell_env_allowlist',
     'auto_approve_dangerous',
     'auth_token',
+    'mcp_stdio_enabled',
+    'trust_local_requests',
+    'cors_origins',
+    // The Web Push key pair: core/push.py writes both at boot; changing
+    // either alone breaks push for every stored subscription.
+    'vapid_private_key',
+    'vapid_public_key',
 ]);
 
 const LOCKED_NOTE = 'Edit-locked. The settings API rejects changes to this field so a prompt-injected '
@@ -4132,8 +4139,8 @@ export async function openSettings(opts = {}) {
                             return;
                         }
 
-                        // The server drops rejected values (unknown key, locked
-                        // field, bad enum, out of bounds, coercion failure) and
+                        // A locked key or a bad value refuses the whole save
+                        // with a 400; an unknown key is skipped and the server
                         // reports only what it accepted. Anything we asked for
                         // and did not get back never happened — say so, and put
                         // the control back to the value the server actually holds

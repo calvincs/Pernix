@@ -114,3 +114,24 @@ def test_every_notice_tab_link_has_a_target():
     assert tabs <= targets, tabs - targets
     assert "focusSuggestedSpaces" in m.group(1)
     assert "export function focusSuggestedSpaces" in _src("static/js/components/sidebar.js")
+
+
+def _py_set(src: str, name: str) -> set[str]:
+    m = re.search(rf"^{name} = \{{(.*?)^\}}", src, re.S | re.M)
+    assert m, name
+    return set(re.findall(r'^\s*"(\w+)"', m.group(1), re.M))
+
+
+# U9: the client lock fallback covers every key the server locks, and the
+# comments say a locked key is refused with a 400, not dropped.
+def test_client_lock_fallback_covers_the_server_list():
+    st = _src("static/js/components/modals/settings.js")
+    m = re.search(r"const LOCKED_KEYS = new Set\(\[(.*?)\]\);", st, re.S)
+    assert m
+    client = set(re.findall(r"'(\w+)'", m.group(1)))
+    server = _py_set(_src("api/routers/health.py"), "_LOCKED_FIELDS")
+    # settings_version is machine-only: no settings row ever shows it.
+    assert server - {"settings_version"} <= client, server - client
+    assert {"vapid_private_key", "vapid_public_key"} <= client
+    assert "dropped without a word" not in st
+    assert "The server drops rejected values (unknown key, locked" not in st
