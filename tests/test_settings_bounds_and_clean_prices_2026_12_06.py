@@ -13,7 +13,6 @@ from config import settings
 
 KEYS = {
     "paid_spend_alert_usd": (-0.01, 0, 25.5),
-    "rlm_worker_timeout_seconds": (86_401, 0, 1800),
     "call_model_max_tokens": (0, 1, 200_000),
     "thinking_shed_step": (0.95, 0, 0.9),
     "steer_interrupt_stream_after_s": (601, 0, 600),

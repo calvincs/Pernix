@@ -139,20 +139,11 @@ def _session_identity(context: dict | None):
 
 
 def _run_timeout(session, sid: str) -> float:
-    """Wall clock for one run. A worker gets the lower worker cap: its
-    parent sits waiting for it the whole time."""
-    timeout = float(settings.rlm_timeout_seconds)
-    stype = getattr(session, "session_type", None)
-    if stype is None and sid:
-        try:
-            stype = (db.get_session(sid) or {}).get("session_type")
-        except Exception:
-            stype = None
-    if stype == "worker":
-        cap = float(getattr(settings, "rlm_worker_timeout_seconds", 0) or 0)
-        if cap > 0:
-            timeout = min(timeout, cap)
-    return timeout
+    """Wall clock for one run: the one run clock, the same for every
+    session. A worker's parent waits on it, but a worker gets no lower cap:
+    a cut run only meant the work was redone (the queue credit is bounded
+    instead; see RunClock)."""
+    return float(settings.rlm_timeout_seconds)
 
 
 def _resolve_sources(source) -> tuple[str | None, list[Path], str]:
@@ -918,9 +909,8 @@ def register(reg: ToolRegistry) -> None:
             "then call with source=path or source=[path, ...]; a single non-path string is treated as "
             "inline text. `task` is the question to answer about the source. Runs take minutes (caps: "
             f"{settings.rlm_max_iterations} turns, {settings.rlm_max_subcalls} sub-calls, "
-            f"{settings.rlm_timeout_seconds}s, or "
-            f"{min(settings.rlm_timeout_seconds, settings.rlm_worker_timeout_seconds or settings.rlm_timeout_seconds)}s "
-            "when called from a worker, counted as model time: time queued for a busy model is not counted) "
+            f"{settings.rlm_timeout_seconds}s counted as model time: time queued for a busy model is not "
+            "counted) "
             "and return one answer plus a trace in workspace rlm/<run_id>/. "
             "The optional `model` overrides the sub-call model for this run. If a run ends partial "
             "(timeout/caps), its durable outputs are saved — call again with continue_from=<run_id>, the "
