@@ -116,7 +116,18 @@ _LOCKED_FIELDS = {
     "auto_approve_dangerous",  # runtime-only: set via --dangerous flag at startup, never via API
     "auth_token",
     "settings_version",  # moved only by config.load()'s migration
+    # Sandbox and access keys: stdio MCP servers run commands on the host,
+    # trusting loopback skips the token, and an origin entry lets that site's
+    # pages call the API. The lock covers the settings API and the browser;
+    # it is not a sandbox against an agent with a shell, which can still
+    # edit data/settings.json.
+    "mcp_stdio_enabled",
+    "trust_local_requests",
+    "cors_origins",
 }
+
+# The 400 a locked key gets; the UI shows the same advice.
+_LOCKED_NOTE = "is edit-locked in the settings API: change it in data/settings.json and restart"
 
 # Locked keys the schema leaves out: bookkeeping, not a setting to show.
 _SCHEMA_HIDDEN_FIELDS = {"settings_version"}
@@ -520,6 +531,10 @@ async def update_settings(body: dict):
     if settings.network_enabled:
         locked |= {"llm_base_url", "openrouter_base_url"}
     valid_fields = {f.name for f in fields(settings)} - _NO_PERSIST - locked
+    # A locked key is refused, not skipped: a silent 200 read as "saved".
+    refused = sorted(k for k in body if k in locked)
+    if refused:
+        raise HTTPException(400, detail="; ".join(f"{k} {_LOCKED_NOTE}" for k in refused))
     # Rejected outright (not skipped) before anything is applied, so a bad
     # override never half-saves the rest of the request.
     _validate_notify_settings(body)
