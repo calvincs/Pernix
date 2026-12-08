@@ -50,6 +50,9 @@ _NEVER_READY_ALERT_CYCLES = 3
 # Consecutive protocol-level call failures before the breaker forces a
 # reconnect cycle (transport-level failures reconnect immediately).
 _CALL_FAILURE_BREAKER = 3
+# A session the server forgets within this long of making it is a fault, not
+# an idle expiry: reconnect with backoff instead of at once.
+_SESSION_LOST_FAST_S = 60.0
 _MAX_TOOLS_HARD = 500  # pagination sanity bound
 
 
@@ -72,6 +75,30 @@ def session_lost(e: BaseException) -> bool:
     tool refresh for hours (box, 2026-11-21).
     """
     return bool(_SESSION_LOST_RE.search(describe_error(e)))
+
+
+class _GoneSessionDeleteFilter(logging.Filter):
+    """Demote the SDK's "Session termination failed: 404" to debug.
+
+    Closing an HTTP session sends DELETE. When the server already forgot the
+    session it answers 404, which is the state the DELETE asks for, yet the
+    SDK warns about it on every reconnect after an expiry.
+    """
+
+    def filter(self, record: logging.LogRecord) -> bool:
+        if record.levelno >= logging.WARNING and record.getMessage().strip() == "Session termination failed: 404":
+            logger.debug("MCP session was already gone when closed (DELETE answered 404)")
+            return False
+        return True
+
+
+def install_session_delete_filter() -> None:
+    log = logging.getLogger("mcp.client.streamable_http")
+    if not any(isinstance(f, _GoneSessionDeleteFilter) for f in log.filters):
+        log.addFilter(_GoneSessionDeleteFilter())
+
+
+install_session_delete_filter()
 
 
 class MCPUnavailable(RuntimeError):
@@ -165,6 +192,10 @@ class MCPConnection:
         # set() landing while the supervisor isn't waiting stays pending and
         # short-circuits the next wait instead of being lost.
         self._resume_evt = asyncio.Event()  # wakes idle/backoff waits
+        # Set when a refresh finds a just-made session already gone; the
+        # supervisor then reconnects after a growing wait, not at once.
+        self._backoff_next_drop = False
+        self._fast_loss_streak = 0
         self._drop_evt = asyncio.Event()  # drops the held connection
         self._ready_waiters: list[asyncio.Future] = []
 
@@ -454,6 +485,19 @@ class MCPConnection:
                 logger.info("MCP server '%s' suspended (idle)", self.cfg.name)
                 await self._wait_event("_resume_evt", None)
                 continue
+            if self._backoff_next_drop:
+                # The server forgot a session right after it was made. An
+                # immediate reconnect would only repeat that, so wait, and
+                # wait longer each time it happens in a row.
+                self._backoff_next_drop = False
+                self._fast_loss_streak += 1
+                wait = min(_BACKOFF_INITIAL * 2 ** (self._fast_loss_streak - 1), _BACKOFF_MAX)
+                self.status = "degraded"
+                self._degraded_until = time.time() + wait
+                # request_reconnect set this; left set, the wait is skipped.
+                self._resume_evt = asyncio.Event()
+                await self._wait_event("_resume_evt", wait)
+                continue
             if clean_drop:
                 # Dropped on purpose (breaker/reload) — retry immediately once;
                 # a failure on that attempt lands in the backoff branch below.
@@ -520,6 +564,7 @@ class MCPConnection:
             tools = await asyncio.wait_for(self._list_all_tools(session), settings.mcp_connect_timeout)
             self._manager.register_server_tools(self, tools)
             self.last_refresh = time.time()
+            self._fast_loss_streak = 0
         except asyncio.CancelledError:
             raise
         except Exception as e:
@@ -528,13 +573,34 @@ class MCPConnection:
             if self._suspend_requested or self._closing or self.status != "ready":
                 logger.debug("MCP server '%s' tool refresh dropped (suspend/close): %s", self.cfg.name, e)
             else:
-                logger.warning("MCP server '%s' tool refresh failed: %s", self.cfg.name, describe_error(e))
                 # The refresh is the only request an unused server sees, so it
                 # is also the only place a dead session shows up. Anything
                 # else (a slow or erroring tools/list) keeps the connection.
                 if session_lost(e):
-                    logger.info("MCP server '%s' lost its session; reconnecting", self.cfg.name)
+                    # A hosted server that expires idle sessions does this on
+                    # every refresh (box, 2026-12-08: a warning pair every 20
+                    # minutes). The reconnect starts a new session and lists
+                    # the tools again, which is the retried refresh. Only a
+                    # session lost again soon after it was made is a fault:
+                    # that one warns and waits out the backoff.
+                    fresh = time.time() - self.connected_at < _SESSION_LOST_FAST_S
+                    if fresh:
+                        logger.warning(
+                            "MCP server '%s' lost a new session (%s); reconnecting with backoff",
+                            self.cfg.name,
+                            describe_error(e),
+                        )
+                        self._backoff_next_drop = True
+                    else:
+                        self._fast_loss_streak = 0
+                        logger.info(
+                            "MCP server '%s' session expired (%s); starting a new one",
+                            self.cfg.name,
+                            describe_error(e),
+                        )
                     self.request_reconnect()
+                else:
+                    logger.warning("MCP server '%s' tool refresh failed: %s", self.cfg.name, describe_error(e))
 
     async def _on_message(self, message) -> None:
         """SDK message handler: watch for tools/list_changed, ignore the rest."""
