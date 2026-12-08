@@ -1214,6 +1214,11 @@ body[data-touch] .ce-fallback {
     font-size: var(--text-xs);
 }
 
+.settings-advanced-summary {
+    min-height: 44px;
+    font-size: var(--text-sm);
+}
+
 .settings-search-input {
     font-size: 16px;
     min-height: 44px;

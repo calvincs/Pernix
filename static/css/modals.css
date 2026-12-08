@@ -248,6 +248,25 @@
 .modal-card.settings-search-active .tab-content { display: block; }
 .modal-card .filtered-out { display: none !important; }
 
+/* Advanced fold — the rarely changed limits of a section, closed by default.
+   The summary is a real target: at least 28px tall on every tier. */
+.settings-advanced {
+    margin-top: var(--sp-2);
+    border-top: 1px dashed var(--border);
+}
+.settings-advanced-summary {
+    display: flex;
+    align-items: center;
+    min-height: 28px;
+    cursor: pointer;
+    font-size: var(--text-xs);
+    color: var(--text-dim);
+    letter-spacing: 0.04em;
+    user-select: none;
+}
+.settings-advanced-summary:hover { color: var(--text); }
+.settings-advanced-summary:focus-visible { outline: 1px solid var(--accent); outline-offset: 1px; }
+
 /* Section headings stay visible while their controls scroll past, so you can
    always tell which group the control under your thumb belongs to. */
 .modal-body .settings-section h3 {

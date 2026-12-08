@@ -1144,6 +1144,7 @@ function _setInvalid(key, message) {
     else _invalidKeys.delete(key);
     const row = document.getElementById(`row-${key}`);
     if (row) row.classList.toggle('setting-invalid', !!message);
+    if (row && message) _openFoldOf(row);
     const errEl = document.getElementById(`err-${key}`);
     if (errEl) {
         errEl.textContent = message || '';
@@ -1316,7 +1317,9 @@ function buildField(field, value) {
 // the first validation pass has nowhere to paint. Replay it once it does.
 function _refreshValidationUI() {
     for (const [key, message] of _invalidKeys) {
-        document.getElementById(`row-${key}`)?.classList.add('setting-invalid');
+        const row = document.getElementById(`row-${key}`);
+        row?.classList.add('setting-invalid');
+        _openFoldOf(row);
         const errEl = document.getElementById(`err-${key}`);
         if (errEl) { errEl.textContent = message; errEl.hidden = false; }
     }
@@ -3613,6 +3616,7 @@ function _applySettingsFilter(query) {
             section.classList.remove('filtered-out');
             for (const row of section.querySelectorAll('.setting-row')) row.classList.remove('filtered-out');
         }
+        _restoreFolds(body);
         if (countEl) countEl.textContent = '';
         return;
     }
@@ -3622,14 +3626,18 @@ function _applySettingsFilter(query) {
     for (const section of sections) {
         const titleHit = _sectionTitle(section).toLowerCase().includes(q);
         let hitsHere = 0;
+        const ownHits = new Set();
         for (const row of section.querySelectorAll('.setting-row')) {
             // Rows a conditional already hid (voice engine, SSL mode, network
             // off) stay hidden — the filter must not resurrect them.
             if (row.style.display === 'none') continue;
-            const hit = titleHit || `${row.dataset.key || ''} ${row.textContent}`.toLowerCase().includes(q);
+            const own = `${row.dataset.key || ''} ${row.textContent}`.toLowerCase().includes(q);
+            const hit = titleHit || own;
             row.classList.toggle('filtered-out', !hit);
             if (hit) hitsHere++;
+            if (own) ownHits.add(row);
         }
+        _foldFilter(section, ownHits);
         const show = titleHit || hitsHere > 0;
         section.classList.toggle('filtered-out', !show);
         if (show) sectionHits++;
@@ -3642,6 +3650,34 @@ function _applySettingsFilter(query) {
             : sectionHits
                 ? `${sectionHits} section${sectionHits === 1 ? '' : 's'}`
                 : 'No matches';
+    }
+}
+
+// A fold that holds a row matching the query in its own text opens (and is
+// marked as opened by the search); a fold with no visible row is hidden so a
+// bare "Advanced" line never sits in the results. A section-title hit shows
+// the fold's rows without forcing it open.
+function _foldFilter(section, ownHits) {
+    for (const fold of section.querySelectorAll('details.settings-advanced')) {
+        const rows = [...fold.querySelectorAll('.setting-row')];
+        const visible = rows.some(r => !r.classList.contains('filtered-out') && r.style.display !== 'none');
+        fold.classList.toggle('filtered-out', !visible);
+        if (rows.some(r => ownHits.has(r)) && !fold.open) {
+            fold.open = true;
+            fold.dataset.searchOpened = '1';
+        }
+    }
+}
+
+// Clearing the filter puts every fold back the way the user had it: a fold
+// the search opened closes again, one the user opened stays open.
+function _restoreFolds(body) {
+    for (const fold of body.querySelectorAll('details.settings-advanced')) {
+        fold.classList.remove('filtered-out');
+        if (fold.dataset.searchOpened) {
+            fold.open = false;
+            delete fold.dataset.searchOpened;
+        }
     }
 }
 
@@ -3713,12 +3749,33 @@ function _activateSettingsTab(key) {
     return true;
 }
 
+// The Advanced fold: a native <details>, so it opens from the keyboard and is
+// announced as expandable with no script. Closed by default. The search opens
+// it when a row inside matches, and an invalid row inside opens it so the
+// reason Save is disabled is never hidden.
+function _buildAdvancedFold(rows) {
+    return el('details', { class: 'settings-advanced' }, [
+        el('summary', { class: 'settings-advanced-summary' }, [text(`Advanced (${rows.length})`)]),
+        ...rows,
+    ]);
+}
+
+/** Open the Advanced fold that holds this row, if any. */
+function _openFoldOf(row) {
+    const fold = row?.closest?.('details.settings-advanced');
+    if (fold && !fold.open) fold.open = true;
+}
+
 function _buildSettingsSection(section, settings) {
     const known = section.fields.filter(_serverKnows);
     // A section whose every control belongs to a release this server does not
     // have yet is a heading over nothing. Drop it whole.
     if (!known.length) return null;
-    const fields = known.map(f => buildField(f, settings[f.key]));
+    // Rows flagged `advanced` go into one fold per section, after the
+    // section's main rows and before anything the section builds itself.
+    const fields = known.filter(f => !f.advanced).map(f => buildField(f, settings[f.key]));
+    const advanced = known.filter(f => f.advanced).map(f => buildField(f, settings[f.key]));
+    if (advanced.length) fields.push(_buildAdvancedFold(advanced));
     const heading = [text(section.title)];
     if (section.description) heading.push(buildHelpIcon(section.description));
     // `data-section` is a handle for a tab that has to place one of its

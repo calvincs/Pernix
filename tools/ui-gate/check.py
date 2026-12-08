@@ -719,6 +719,13 @@ def run_vp(browser, name, w, h, opts):
         sm = small_filtered(m)
         check(name, "m2: no visible interactive element <28px (settings)", len(sm) == 0, sm[:12], "m2")
         check(name, "m2: no input <16px (settings)", len(m["inputs"]) == 0, m["inputs"][:8], "m2")
+        # The Advanced folds' summaries are the only way into their rows, and
+        # a <summary> is not in SMALL_JS's selector, so measure them here.
+        folds = pg.evaluate(
+            "() => [...document.querySelectorAll('.settings-advanced-summary')]"
+            ".map(s => s.getBoundingClientRect()).filter(r => r.width > 0).map(r => Math.round(r.height))"
+        )
+        check(name, "m2: Advanced fold summaries are at least 28px tall", all(h >= 28 for h in folds), folds[:8], "m2")
     shot("settings")
     pg.evaluate("() => document.querySelector('.modal-close')?.click()")
     time.sleep(0.4)
