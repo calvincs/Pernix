@@ -44,3 +44,11 @@ def test_verify_card_labels_checks_and_styles_flagged():
     assert "`reflect ${entry.attempt}`" not in tl
     m = re.search(r"const _VERDICT_CLASS = \{(.*?)\};", tl, re.S)
     assert m and "flagged: 'tl-chip-fail'" in m.group(1)
+
+
+# U3: a retry reads as a check retry in the status bar and the sidebar.
+def test_retry_status_names_the_check():
+    app = _src("static/js/app.js")
+    assert "Reflect:" not in app and "reflect: retry" not in app
+    assert "`Check: retry #${event.attempt}" in app
+    assert "`check: retry #${event.attempt}`" in app

@@ -5028,8 +5028,8 @@ function handleEvent(event) {
         }
         appendMessage('system',
             `Check failed \u2014 retrying (attempt ${event.attempt}/${event.max}). ${event.reasoning || ''}`);
-        updateStatus(`Reflect: retry #${event.attempt}\u2026`);
-        if (state.sid) updateSessionActivity(state.sid, `reflect: retry #${event.attempt}`);
+        updateStatus(`Check: retry #${event.attempt}\u2026`);
+        if (state.sid) updateSessionActivity(state.sid, `check: retry #${event.attempt}`);
     }
     // check.* since 3.5.2; reflect.* is the old name a replayed or older
     // record can still carry.
