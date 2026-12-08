@@ -24,9 +24,10 @@ from datetime import datetime
 from pathlib import Path
 
 from config import settings
+from core.extensions.rlm import engine as _engine
 from core.extensions.rlm import runs
 from core.extensions.rlm.child_env import MAX_SOURCE_BYTES, SOURCE_WARN_BYTES, stage_context
-from core.extensions.rlm.engine import _SLOT_CREDIT_FACTOR, RLMEngine, RunClock
+from core.extensions.rlm.engine import RLMEngine, RunClock
 from core.extensions.rlm.types import RLMBudgetExhausted, RLMCaps, RLMRunError, RLMRunResult
 from core.tools.registry import ToolRegistry
 from db import models as db
@@ -686,7 +687,7 @@ def _rlm_process(task: str, source, model: str, continue_from: str, _context: di
     # with an answer the agent can act on instead of retrying.
     if sid:
         # Up to the run's hard ceiling: queue time is credited back to it.
-        needed = run_timeout * (1 + _SLOT_CREDIT_FACTOR) + _BUDGET_GRACE
+        needed = _engine.hard_ceiling_seconds(run_timeout) + _BUDGET_GRACE
         try:
             ensure_session_budget(sid, needed + _GUARD_SLACK)
             remaining = session_seconds_remaining(sid)
@@ -910,7 +911,7 @@ def register(reg: ToolRegistry) -> None:
             "inline text. `task` is the question to answer about the source. Runs take minutes (caps: "
             f"{settings.rlm_max_iterations} turns, {settings.rlm_max_subcalls} sub-calls, "
             f"{settings.rlm_timeout_seconds}s counted as model time: time queued for a busy model is not "
-            "counted) "
+            f"counted, up to {_engine.hard_ceiling_seconds(settings.rlm_timeout_seconds):.0f}s in all) "
             "and return one answer plus a trace in workspace rlm/<run_id>/. "
             "The optional `model` overrides the sub-call model for this run. If a run ends partial "
             "(timeout/caps), its durable outputs are saved — call again with continue_from=<run_id>, the "
@@ -950,7 +951,7 @@ def register(reg: ToolRegistry) -> None:
         category="analysis",
         tags=["rlm", "long-context", "recursive", "summarize", "corpus", "transcript"],
         # The run clock credits slot-queue time up to the hard ceiling.
-        timeout=settings.rlm_timeout_seconds * (1 + _SLOT_CREDIT_FACTOR) + _DISPATCH_GRACE,
+        timeout=int(_engine.hard_ceiling_seconds(settings.rlm_timeout_seconds)) + _DISPATCH_GRACE,
         long_poll=True,
         parallel_safe=False,
         safety_level="caution",
