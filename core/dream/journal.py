@@ -81,6 +81,8 @@ def prune_old_journals_sync() -> int:
 
     cutoff = (datetime.now(timezone.utc) - timedelta(days=max(2, settings.dream_journal_retention_days))).isoformat()
     today_title = f"Dream journal — {datetime.now(timezone.utc).astimezone().strftime('%Y-%m-%d')}"
+    from core.tools.builtin.jobs_tool import delete_session_and_jobs
+
     deleted = 0
     try:
         # Direct query by type and age: list_sessions(500) only showed the
@@ -89,7 +91,9 @@ def prune_old_journals_sync() -> int:
             s = db.get_session(sid)
             if s is None or s.get("title") == today_title:
                 continue
-            db.delete_session(sid)
+            # A journal runs no turns and so owns no job; the shared helper
+            # keeps every direct delete on the same path all the same.
+            delete_session_and_jobs(sid)
             deleted += 1
     except Exception as e:
         logger.warning("dream journal prune failed: %s", e)

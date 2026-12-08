@@ -1504,7 +1504,11 @@ class SessionManager:
         try:
             _apply_incognito_fields(session, incognito_root)
         except Exception:
-            db.delete_session(sid)
+            # Same helper as every other direct delete; a session made a
+            # moment ago owns no job, so this is the row delete alone.
+            from core.tools.builtin.jobs_tool import delete_session_and_jobs
+
+            delete_session_and_jobs(sid)
             raise
         self._sessions[sid] = session
         from core.snooze import get_snooze
@@ -1926,12 +1930,13 @@ class SessionManager:
         # loaded in memory are found through the parent tree, before their
         # rows go. Archive keeps jobs running; only delete stops them.
         try:
-            from core.tools.builtin.jobs_tool import kill_for_sessions as _kill_jobs
+            from core.tools.builtin.jobs_tool import stop_jobs_of_deleted as _stop_jobs
 
             family: list[str] = list(ids)
             for sid in ids:
                 family.extend(db.descendant_ids(sid))
-            _kill_jobs(list(dict.fromkeys(family)))
+            # Log folders go now, rows later; incognito ones go in the purge.
+            _stop_jobs(list(dict.fromkeys(family)), keep_logs=private)
         except Exception as e:
             logger.warning("Job cleanup failed during delete: %s", type(e).__name__)
 
@@ -3723,8 +3728,7 @@ class SessionManager:
             else f"the wait reached its {waited}s ceiling while workers were still working"
         )
         lines = [
-            f"{_WORKER_TIMEOUT_PREFIX} after {waited}s — {why}; "
-            f"{len(listed)} to read, {len(running)} still running]",
+            f"{_WORKER_TIMEOUT_PREFIX} after {waited}s — {why}; {len(listed)} to read, {len(running)} still running]",
         ]
         status_lines, problem_workers = self._worker_status_lines(listed, rows)
         lines.extend(status_lines)
