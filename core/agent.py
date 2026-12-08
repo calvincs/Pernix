@@ -2508,6 +2508,9 @@ async def run_agent(
             continue
         _routing_requested_model = outcome.requested_model
         _routing_failure_reason = outcome.failure_reason
+        # A round that failed over was compiled for another model than the
+        # one that answered; its usage says nothing about the compile model.
+        _failed_over_this_round = bool(outcome.tried_fallback and not _tried_fallback)
         _tried_fallback = outcome.tried_fallback
         _stream_current_model = outcome.model
         collected_content = outcome.content
@@ -2524,6 +2527,13 @@ async def run_agent(
         # a gap between them is tokens the provider added, not Pernix
         # (session 7fdaf04b6918: 17k compiled, 77k billed on a paid model).
         _round_prompt_tokens = outcome.usage.prompt_tokens if outcome.usage else 0
+        # Learn how far the cl100k estimate runs under this model's real count
+        # (core/context/tokens.observe_ratio); the compiler reads it back
+        # through model_factor, keyed by the same model it compiled for.
+        if outcome.usage and not _failed_over_this_round:
+            from core.context import tokens as _tokens_mod
+
+            _tokens_mod.observe_ratio(effective_model, _last_context_tokens or 0, _round_prompt_tokens)
         _round_cache_read = outcome.usage.cache_read_tokens if outcome.usage else 0
 
         if outcome.context_overflow is not None:

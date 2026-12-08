@@ -8,6 +8,8 @@ import json
 import logging
 import math
 import os
+import threading
+from dataclasses import dataclass
 from pathlib import Path
 
 from core.llm.types import extract_tool_call_fields
@@ -249,21 +251,88 @@ def estimate_image_tokens(part: dict) -> int:
     return tokens
 
 
+# Learned correction (2026-12-07): cl100k ran 12-15 % under the provider's
+# own prompt count, so compaction fired late. Each round the agent reports
+# (our estimate, the provider's prompt_tokens); the ratio is learned per model.
+_LEARN_MIN_ESTIMATE = 2000
+_LEARN_MIN_SAMPLES = 3
+_LEARN_ALPHA = 0.3
+_LEARN_MARGIN = 0.03
+_LEARN_STEP = 0.05
+
+
+@dataclass
+class _Ratio:
+    ema: float = 0.0
+    samples: int = 0
+    factor: float = 1.0  # ratchet: only ever increases within a process
+
+
+_learned: dict[str, _Ratio] = {}
+_learned_lock = threading.Lock()
+
+
+def _reset_learned() -> None:
+    """Forget every learned ratio (tests)."""
+    with _learned_lock:
+        _learned.clear()
+
+
+def observe_ratio(model: str, estimated: int, actual: int) -> None:
+    """Record one round's (our estimate, provider prompt_tokens) for `model`.
+
+    Keeps an EMA of actual/estimated. From _LEARN_MIN_SAMPLES samples the
+    factor is (ratio + margin) rounded up to the next 0.05, clamped to
+    [1.0, _FACTOR_MAX], and it only ever rises: a stable factor keeps the
+    history budget, the trim boundary and the prefix cache from moving. Not
+    persisted; relearned within a few rounds after a restart.
+    """
+    if not model or not estimated or estimated < _LEARN_MIN_ESTIMATE or not actual or actual <= 0:
+        return
+    sample = actual / estimated
+    if not math.isfinite(sample):
+        return
+    with _learned_lock:
+        r = _learned.setdefault(model, _Ratio())
+        r.ema = sample if r.samples == 0 else _LEARN_ALPHA * sample + (1 - _LEARN_ALPHA) * r.ema
+        r.samples += 1
+        if r.samples < _LEARN_MIN_SAMPLES:
+            return
+        steps = math.ceil(round((r.ema + _LEARN_MARGIN) / _LEARN_STEP, 6))
+        candidate = min(max(round(steps * _LEARN_STEP, 2), 1.0), _FACTOR_MAX)
+        if candidate <= r.factor:
+            return
+        old, r.factor = r.factor, candidate
+        logger.info(
+            "token estimate factor for %s: %.2f -> %.2f (n=%d, ratio %.3f)", model, old, candidate, r.samples, r.ema
+        )
+
+
+def _learned_factor(model: str) -> float:
+    with _learned_lock:
+        r = _learned.get(model)
+        return r.factor if r is not None else 1.0
+
+
 def model_factor(model: str | None) -> float:
-    """Per-model correction for the cl100k estimate (settings.token_estimate_factors).
+    """Per-model correction for the cl100k estimate.
 
     The estimator is cl100k for every model; a model whose tokenizer packs
-    text less tightly can be given a factor > 1. Default 1.0; clamped so a
-    typo cannot starve or overflow the window.
+    text less tightly needs a factor > 1. An explicit
+    settings.token_estimate_factors entry wins (clamped so a typo cannot
+    starve or overflow the window); otherwise the factor learned from the
+    provider's own counts (observe_ratio), else 1.0.
     """
+    if not model:
+        return 1.0
     factors = _setting("token_estimate_factors", None) or {}
-    if not isinstance(factors, dict) or not model:
-        return 1.0
-    raw = factors.get(model)
-    if raw is None and "/" in model:
-        raw = factors.get(model.rsplit("/", 1)[-1])
+    raw = None
+    if isinstance(factors, dict):
+        raw = factors.get(model)
+        if raw is None and "/" in model:
+            raw = factors.get(model.rsplit("/", 1)[-1])
     if raw is None:
-        return 1.0
+        return _learned_factor(model)
     try:
         value = float(raw)
     except (TypeError, ValueError):
