@@ -95,7 +95,7 @@ async def test_a_cancelling_session_is_a_failure_not_a_completion(cron):
 
 async def test_a_full_queue_is_a_failure_not_a_completion(cron, monkeypatch):
     mgr, bus = cron
-    monkeypatch.setattr("config.settings.max_pending_messages", 1)
+    monkeypatch.setattr("sessions.manager.MAX_PENDING_MESSAGES", 1)
     sid = mgr.create_session(title="backed up")
     session = mgr.get(sid)
     session._state_v2 = sv2.SessionStateV2.PROCESSING

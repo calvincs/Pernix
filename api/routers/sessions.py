@@ -411,6 +411,7 @@ async def cancel_session(session_id: str):
     # 5. Cancel the parent asyncio task — the v2 state machine's
     # CancelledError path inside _run_agent_safe will transition
     # through CANCELLING → IDLE_READY cleanly (with post-hooks skipped).
+    cancelled = True
     if session.task and not session.task.done():
         session.task.cancel()
     else:
@@ -430,21 +431,23 @@ async def cancel_session(session_id: str):
                 "settle-cancelled-parent",
             )
         elif current == sv2.SessionStateV2.AWAITING_USER:
-            try:
-                sv2.transition(
-                    session,
-                    sv2.SessionStateV2.CANCELLING,
-                    "cancel-requested",
-                    termination_reason=sv2.TerminationReason.CANCELLED,
-                )
+            from sessions.manager import _go
+
+            # A rejected first hop cancelled nothing: say so, not "cancelled".
+            cancelled = _go(
+                session,
+                sv2.SessionStateV2.CANCELLING,
+                "cancel-requested",
+                termination_reason=sv2.TerminationReason.CANCELLED,
+            )
+            if cancelled:
                 session.cancel_requested = False
-                sv2.transition(session, sv2.SessionStateV2.IDLE_READY, "cancel-complete")
-            except Exception:
-                pass
+                _go(session, sv2.SessionStateV2.IDLE_READY, "cancel-complete")
 
     session.error = None
     session.last_scout_report = None
-    session.emit_event({"type": "session.cancelled"})
+    if cancelled:
+        session.emit_event({"type": "session.cancelled"})
     return {"status": "cancelled"}
 
 

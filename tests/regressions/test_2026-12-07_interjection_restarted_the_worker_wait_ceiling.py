@@ -1,6 +1,6 @@
 """Regression — 2026-12-07: an interjection restarted the worker-wait ceiling.
 
-A park on workers is bounded by a hard ceiling (four hours by default),
+A park on workers is bounded by a hard ceiling (24 hours by default),
 counted from the time the parent parked. Every turn cleared that time when
 it started, the interjection turn included, and the parent that parked
 again after it started a new count. A user who asked "status?" once an hour
@@ -26,7 +26,9 @@ from sessions.manager import _WORKER_TIMEOUT_PREFIX, SessionManager
 from sessions.state_v2 import _set_state
 
 S = sv2.SessionStateV2
-MAX_IDLE = 100  # stall threshold 200 s, ceiling 800 s
+MAX_IDLE = 100
+STALL_S = 200  # the stall threshold
+CEILING_S = 800  # the park ceiling
 
 
 @pytest.fixture
@@ -35,6 +37,8 @@ def mgr(monkeypatch):
     monkeypatch.setattr("sessions.manager._manager", fresh)
     monkeypatch.setattr("sessions.manager.get_manager", lambda: fresh)
     monkeypatch.setattr(settings, "goals_enabled", False)
+    monkeypatch.setattr("sessions.manager.WORKER_STALL_S", STALL_S)
+    monkeypatch.setattr("sessions.manager.WORKER_WAIT_CEILING_S", CEILING_S)
     monkeypatch.setattr(hooks, "_schedule_distill", lambda *a, **k: None)
 
     async def runner(*args, **kwargs):

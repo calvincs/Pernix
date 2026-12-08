@@ -346,7 +346,7 @@ async def test_execute_cron_job_error_path(monkeypatch):
 
 async def test_execute_cron_job_records_a_refusal_as_a_failure(monkeypatch):
     """A full queue is a job that did not run. It used to read 'completed'."""
-    monkeypatch.setattr("config.settings.max_pending_messages", 1)
+    monkeypatch.setattr("sessions.manager.MAX_PENDING_MESSAGES", 1)
     mgr = _cron_env(monkeypatch)
     sid = mgr.create_session(title="busy")
     session = mgr.get(sid)

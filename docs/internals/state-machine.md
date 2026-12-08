@@ -85,6 +85,22 @@ counted per edge in `sessions.state_v2.rejected_transition_stats()`, which
 non-zero count there means some producer emits a pair the graph never
 declared — declare the edge.
 
+**Manager code moves a session only through `_go()`** (`sessions/manager.py`).
+It wraps `transition()`, swallows a failed state-log write or emit (logged at
+ERROR, returns `False`), and returns the bool; a refusal is also logged at
+WARNING as "the step after it is skipped". Sites whose next step depends on the
+move branch on `False` and leave the session in its real state: turn start (no
+scout, no agent, no finalize), `scout-done` (no agent run; still SCOUTING means
+the write failed, so the turn fails through `scout-error`), `reflect-retry` (no
+retry run), `workers-still-pending` (no park stamp; the turn closes through
+`turn-complete`), pause and resume (the pause gate is put back and the control
+returns `rejected`), and the cancel endpoint's AWAITING_USER path (no
+`session.cancelled` event when the first hop is refused). A cancel entry that is
+refused still cascades to watched workers: nothing stops the user's Stop. Calls
+that can lose a benign race pass `expect_reject=True`: the reaper, boot
+reconcile and the cancel races in turn finalization. An undeclared edge there is
+not attempted, so it neither logs nor counts in `rejected_transitions`.
+
 The producers that compose a reason at runtime are enumerable, so the edges
 they can emit are checked by test rather than discovered in production:
 
@@ -171,7 +187,7 @@ Sessions/manager.py `reap_idle_sessions()`:
 | CANCELLING | Force IDLE_READY (cancel-timeout) at 30s |
 | FINALIZING | Force IDLE_READY (finalize-error) at 120s if no background refs remain |
 | AWAITING_USER | Never reap for inactivity. Force IDLE_READY only if the question row is gone and `idle > max_idle` |
-| AWAITING_WORKERS | Auto-resumes when watched workers settle. Empty watch-set: force IDLE_READY (reaper-unstick) at `idle ≥ max_idle` (1800s). Non-empty watch-set: force IDLE_READY (worker-timeout) when no watched worker has progressed for `2×max_idle` (3600s; a live subprocess or a queued LLM slot counts as progress), or when the park reaches `min(24 h, 4×2×max_idle)`. The watch set is kept, and a synthetic note lists the finished and still-running workers; when a user message is already queued the note is injected into that turn instead. A user message to a parked parent starts an interjection turn at once (`prompt-arrived`); it parks again (`workers-still-pending`) if watched workers are still running when it ends |
+| AWAITING_WORKERS | Auto-resumes when watched workers settle. Empty watch-set: force IDLE_READY (reaper-unstick) at `idle ≥ max_idle` (1800s). Non-empty watch-set: force IDLE_READY (worker-timeout) when no watched worker has progressed for `WORKER_STALL_S` (3600s, its own constant, not tied to `max_idle`; a live subprocess or a queued LLM slot counts as progress), or when the park reaches `WORKER_WAIT_CEILING_S` (24 h; the only bound on a parent whose worker keeps a live child process). The watch set is kept, and a synthetic note lists the finished and still-running workers; when a user message is already queued the note is injected into that turn instead. A user message to a parked parent starts an interjection turn at once (`prompt-arrived`); it parks again (`workers-still-pending`) if watched workers are still running when it ends |
 
 **Interjections on a parked parent.** A message a person sends to a session in AWAITING_WORKERS runs at once as its own turn (`prompt-arrived`), and the session parks again afterwards if watched workers still run (`workers-still-pending`). Rules that hold around it:
 
@@ -219,7 +235,7 @@ Three ways a request lands in a session:
 
 - **ready** (IDLE_READY / AWAITING_USER, and not still settling a prior turn — `_turn_in_flight`) → launch `_run_agent_safe()` (`manager.py:1211`). Which states count as ready, and which reject rather than queue, is §0.6.
 - **busy** → fold into the running turn's message row if it lands within the 3s rapid-fire window (`RAPID_FIRE_WINDOW_SECONDS`, `manager.py:24`), else append to `session.pending_messages` deque and emit `session.queued` (`manager.py:1071-1080`)
-- **queue full** (`len >= max_pending_messages`) → reject with `session.queue_full` event (`manager.py:995-1008`)
+- **queue full** (`len >= MAX_PENDING_MESSAGES`, 50, a constant in `sessions/manager.py`) → reject with `session.queue_full` event (`manager.py:995-1008`)
 
 When the turn finishes, `_process_pending()` (`manager.py:2359`) drains the next queued message under the same lock.
 
@@ -334,6 +350,7 @@ Snooze (`core/snooze.py`) is a singleton background runner doing memory consolid
 - agent returns with `termination_reason="cancelled"`
 - `_finalize_turn` **skips post-hooks entirely** on the `was_cancelled or session.cancel_requested` early-return branch (`manager.py:1456-1528`)
 - still drains any message that landed during the cancel race (`manager.py:1526-1527`) — but the retry/post-hooks loop itself never runs
+- one helper closes every cancel inside a turn, `_complete_cancel(session, notice=, notify_parent=)`: clears the cancel flag, takes the edge `_cancel_edge()` picks (`cancel-complete` from CANCELLING, `cancel-timeout` from any other busy state, none when already IDLE_READY), writes the `[turn cancelled — <edge>]` notice row, clears `current_turn_user_msg_id`, emits `turn.complete` and, for a worker, fires `worker.done` and the parent's watch-set callback. It serves both the cancelled branch and a cancel that lands during a verification retry. A cancel that interrupts `_finalize_turn` itself uses `_cancel_edge()` only and emits nothing
 
 ### 1.9 Reaper (background correction, `reap_idle_sessions` at `manager.py:2701`)
 
@@ -588,7 +605,7 @@ Mechanics:
 
 ### 3.8 Session deletion cascades
 
-`manager.delete_session()` (`manager.py:844`) splits into a loop-affine phase 1 (`_delete_session_phase1`, `manager.py:861-874`: cancel the turn, recurse into `worker_ids`, pop each session from the in-memory dict) and a blocking phase 2 (`_delete_session_phase2`, `manager.py:876-900`: delete the auto-summary file, purge the LLM scheduler budget, purge RLM artifacts, purge kernel state, delete the DB row) — `delete_session_async` runs phase 2 off the event loop. Deletion is not a state. (The pre-v2 enum carried a `DELETED` value that no code path ever set; it was deleted with the rest of that enum.)
+`manager.delete_session()` (`manager.py:844`) splits into a loop-affine phase 1 (`_delete_session_phase1`, `manager.py:861-874`: cancel the turn, recurse into `worker_ids`, pop each session from the in-memory dict) and a blocking phase 2 (`_delete_session_phase2`, `manager.py:876-900`: stop the background jobs of the session and every descendant (archive leaves jobs running), delete the auto-summary file, purge the LLM scheduler budget, purge RLM artifacts, purge kernel state, delete the DB row) — `delete_session_async` runs phase 2 off the event loop. Deletion is not a state. (The pre-v2 enum carried a `DELETED` value that no code path ever set; it was deleted with the rest of that enum.)
 
 ### 3.9 Same safety gate, no privilege escalation
 
