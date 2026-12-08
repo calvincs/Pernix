@@ -59,6 +59,9 @@ _BUDGET_GRACE = 120.0
 # (session c87e64f87fae: "~1920s left, but needs up to 1920s — refused").
 _GUARD_SLACK = 30.0
 
+# Run endings that count as a tool failure (OUTCOME_KEY=True).
+_ERROR_STATUSES = frozenset({"timeout", "failed", "budget_exhausted"})
+
 # How often a tool thread re-checks a model call it is waiting on.
 _CHAT_POLL_S = 1.0
 
@@ -875,6 +878,17 @@ def _rlm_process(task: str, source, model: str, continue_from: str, _context: di
     if result.status != "completed" and not (result.answer and result.answer.strip()):
         return f"Error: RLM run {run_id} ended with status={result.status} and no answer. {result.error}{footer}"
     truncated, meta = truncate_output(f"{header}{size_warning}\n{result.answer}{footer}", "rlm_process")
+    # State the outcome: a timed-out or failed run is a tool error even when
+    # it salvaged a partial answer (it read as a success, so the task record
+    # showed zero failures). A completed run says so explicitly, so an answer
+    # that happens to start with "Error" is not misread. A cancel stays
+    # undeclared: the user stopped it, the tool did not fail.
+    meta = dict(meta or {})
+    meta["rlm_status"] = result.status
+    if result.status in _ERROR_STATUSES:
+        meta[OUTCOME_KEY] = True
+    elif result.status == "completed":
+        meta[OUTCOME_KEY] = False
     return truncated, meta
 
 
