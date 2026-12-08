@@ -165,6 +165,11 @@ TRANSITIONS: dict[tuple[S, str], S] = {
     (S.AWAITING_WORKERS, "worker-timeout"): S.IDLE_READY,
     (S.AWAITING_WORKERS, "cancel-requested"): S.CANCELLING,
     (S.AWAITING_WORKERS, "reaper-unstick"): S.IDLE_READY,
+    # A user message to a parked parent runs at once as an interjection turn
+    # (the workers keep running); if they are still running when it ends,
+    # the parent parks again.
+    (S.AWAITING_WORKERS, "prompt-arrived"): S.SCOUTING,
+    (S.FINALIZING, "workers-still-pending"): S.AWAITING_WORKERS,
     # Compaction phase: cancellation and error escape hatches
     (S.COMPACTING, "cancel-requested"): S.CANCELLING,
     (S.COMPACTING, "agent-error"): S.FINALIZING,

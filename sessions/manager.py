@@ -354,36 +354,176 @@ def _map_termination_to_v2_reason(tr: str | None) -> tuple[str, sv2.TerminationR
 # reads it to recognize a Gap-1 resume (parent already idle when the workers
 # finished, so the resume enters as an ordinary "prompt-arrived" turn).
 _WORKER_RESUME_PREFIX = "[Watched workers have completed"
+# The fixed head of the note queued when a worker wait times out.
+_WORKER_TIMEOUT_PREFIX = "[Worker wait timed out"
 
 
-def _next_turn_state(session: AgentSession) -> TurnState:
+def _merge_tool_summary(into: dict, add: dict) -> dict:
+    """Merge one tool summary into another: counters add, preview lists
+    unite (order kept), nested dicts merge. Copes with summaries that lack
+    newer keys on either side."""
+    for name, entry in (add or {}).items():
+        if not isinstance(entry, dict):
+            continue
+        dst = into.setdefault(name, {})
+        for key, val in entry.items():
+            cur = dst.get(key)
+            if isinstance(val, bool):
+                dst[key] = bool(cur) or val
+            elif isinstance(val, (int, float)):
+                dst[key] = (cur if isinstance(cur, (int, float)) and not isinstance(cur, bool) else 0) + val
+            elif isinstance(val, list):
+                merged = list(cur) if isinstance(cur, list) else []
+                merged.extend(v for v in val if v not in merged)
+                dst[key] = merged
+            elif isinstance(val, dict):
+                dst[key] = {**(cur if isinstance(cur, dict) else {}), **copy.deepcopy(val)}
+            elif cur is None:
+                dst[key] = copy.deepcopy(val)
+    return into
+
+
+def _park_leg(session: AgentSession) -> None:
+    """Fold a leg that just parked into the session's parked record."""
+    turn = session.turn
+    session._parked_tools = _merge_tool_summary(session._parked_tools or {}, copy.deepcopy(turn.tool_summary))
+    session._parked_attempts = list(session._parked_attempts or []) + copy.deepcopy(turn.tool_summary_attempts)
+    if session._parked_root_msg_id is None:
+        session._parked_root_msg_id = getattr(turn, "root_msg_id", None) or session.current_turn_user_msg_id
+    session._parked_legs = int(session._parked_legs or 0) + int(getattr(turn, "legs", 1) or 1)
+
+
+def _clear_parked(session: AgentSession) -> None:
+    session._parked_tools = {}
+    session._parked_attempts = []
+    session._parked_root_msg_id = None
+    session._parked_legs = 0
+
+
+def _next_turn_state(session: AgentSession, *, continues_parked: bool = False) -> TurnState:
     """The TurnState for the turn about to start on this session.
 
-    Fresh, with one exception. A turn that parked on the user (ask_user) or
-    on its workers (await_workers with suspend) never reached the post-turn
-    hooks, so it wrote no outcome row, and the turn that resumes it is the
-    same task. Its tool record rides along, so the row written when the task
-    finishes covers every leg. Everything else (retry counters, lessons)
-    starts clean, as before. Must be called before the SCOUTING transition,
-    while the session still reads as suspended.
+    Fresh, unless `continues_parked`: the turn continues a task whose
+    earlier legs parked (ask_user, await_workers with suspend) and wrote no
+    outcome row. Then their tool record moves into this turn, so the row
+    written when the task finishes covers every leg, and the parked record
+    is cleared so no later turn inherits it again. Only _run_agent_safe
+    passes it, from the start state and message; it no longer reads the
+    state, so a parent moved to IDLE_READY by the worker timeout still
+    carries its legs, and an interjection does not take them.
     """
     fresh = TurnState()
-    try:
-        suspended = sv2._current_state(session) in (
-            sv2.SessionStateV2.AWAITING_USER,
-            sv2.SessionStateV2.AWAITING_WORKERS,
-        )
-    except Exception:
-        suspended = False
-    if suspended and session.turn.tool_summary:
-        fresh.tool_summary = copy.deepcopy(session.turn.tool_summary)
+    if not continues_parked:
+        return fresh
+    legs = int(getattr(session, "_parked_legs", 0) or 0)
+    if legs <= 0:
+        return fresh
+    fresh.tool_summary = copy.deepcopy(session._parked_tools or {})
+    fresh.tool_summary_attempts = copy.deepcopy(session._parked_attempts or [])
+    fresh.root_msg_id = session._parked_root_msg_id
+    fresh.legs = legs + 1
+    _clear_parked(session)
     return fresh
+
+
+def _resident_worker_settled(w) -> bool:
+    """True when an in-memory worker ran a turn (or failed at spawn) and has
+    settled back to IDLE_READY. A just-spawned worker is IDLE_READY too, so
+    a turn id, an error or a termination reason is what tells them apart."""
+    try:
+        if sv2._current_state(w) is not sv2.SessionStateV2.IDLE_READY:
+            return False
+    except Exception:
+        return False
+    return getattr(w, "_turn_id", 0) > 0 or bool(w.error) or bool(w.termination_reason)
+
+
+def _mark_finished_watch(parent: AgentSession, ids) -> None:
+    """Record watched workers as finished, with the time they finished."""
+    now = time.time()
+    at = parent.__dict__.setdefault("_finished_watch_at", {})
+    for wid in ids:
+        parent._finished_watch_ids.add(wid)
+        at[wid] = now
+
+
+def _consume_finished_watch(parent: AgentSession, ids) -> None:
+    parent._finished_watch_ids.difference_update(ids)
+    at = getattr(parent, "_finished_watch_at", None)
+    if at:
+        for wid in ids:
+            at.pop(wid, None)
+
+
+def _clear_finished_watch(parent: AgentSession) -> None:
+    parent._finished_watch_ids.clear()
+    at = getattr(parent, "_finished_watch_at", None)
+    if at:
+        at.clear()
+
+
+def _iso_to_epoch(value) -> float | None:
+    if not value:
+        return None
+    try:
+        from datetime import datetime, timezone
+
+        dt = datetime.fromisoformat(str(value))
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=timezone.utc)
+        return dt.timestamp()
+    except (ValueError, TypeError):
+        return None
+
+
+def _slot_wait_seconds(session_id: str) -> float:
+    """Seconds this session has been queued for an LLM slot (0.0 if none).
+
+    Wraps core.llm.client.slot_wait_seconds, which may not exist yet in
+    every build; a missing meter reads as "not waiting"."""
+    try:
+        from core.llm.client import slot_wait_seconds
+    except ImportError:
+        return 0.0
+    try:
+        return float(slot_wait_seconds(session_id) or 0.0)
+    except Exception:
+        return 0.0
+
+
+def worker_stall_seconds(w) -> float:
+    """How long a resident worker has gone without progress.
+
+    0 while it has a live subprocess or is queued for an LLM slot: both are
+    progress the session's activity clock does not see. Otherwise the
+    session's idle time."""
+    try:
+        if any(p.poll() is None for p in w.all_processes()):
+            return 0.0
+    except Exception:
+        pass
+    if _slot_wait_seconds(w.session_id) > 0:
+        return 0.0
+    return max(0.0, w.idle_seconds)
+
+
+def _worker_wait_ceiling(workers_timeout: float) -> float:
+    """Hard bound on one AWAITING_WORKERS park, whatever the workers do."""
+    from core.llm.client import MAX_SESSION_WALL_CLOCK_S
+
+    return min(MAX_SESSION_WALL_CLOCK_S, 4 * workers_timeout)
 
 
 def _is_worker_resume(entry) -> bool:
     """True for a queued synthetic worker-resume message (never persisted)."""
     e = PendingMessage.coerce(entry)
     return e.msg_id is None and str(e.message or "").startswith(_WORKER_RESUME_PREFIX)
+
+
+def _is_worker_timeout(entry) -> bool:
+    """True for a queued synthetic worker-timeout note (never persisted)."""
+    e = PendingMessage.coerce(entry)
+    return e.msg_id is None and str(e.message or "").startswith(_WORKER_TIMEOUT_PREFIX)
 
 
 def _apply_space_fields(session: AgentSession, space_id: str | None) -> None:
@@ -1909,10 +2049,14 @@ class SessionManager:
                 self._reject_admission(TurnExecution(session_id, origin=origin), session, session_id, reason)
                 return {"status": "rejected", "session_id": session_id, "reason": reason}
             live = session.task is not None and not session.task.done()
+            # A parent parked on its workers has no live loop to read a
+            # correction. A person's message there runs at once as an
+            # interjection turn (prompt() below); a worker's message keeps
+            # the pending row, read when the parent resumes.
             if (
                 live
                 and current in {sv2.S.SCOUTING, sv2.S.PROCESSING, sv2.S.COMPACTING, sv2.S.PAUSE_REQUESTED, sv2.S.PAUSED}
-            ) or current is sv2.S.AWAITING_WORKERS:
+            ) or (current is sv2.S.AWAITING_WORKERS and origin != "user"):
                 # origin tells a worker's message apart from a person's: both
                 # are corrections to the live turn, but only one came from the
                 # user, and the readers that judge the user's intent need that.
@@ -2023,17 +2167,23 @@ class SessionManager:
             # re-prompting should be an explicit user act. Other mid-turn
             # states queue, subject to max_pending_messages.
             current_v2 = sv2._current_state(session)
+            # A person's message to a parent parked on its workers runs now,
+            # as an interjection: the workers keep running and the parent
+            # parks again afterwards if they still are. Scheduled and worker
+            # messages still wait for the resume.
+            interject = current_v2 is sv2.SessionStateV2.AWAITING_WORKERS and origin == "user"
             # A turn whose task is still alive owns the session even when the
             # state already reads IDLE_READY / AWAITING_USER — see
             # _turn_in_flight. Treat that as busy so the message queues instead
             # of opening a second concurrent turn on the same transcript.
-            settling = self._turn_in_flight(session) and current_v2 in (
-                sv2.SessionStateV2.IDLE_READY,
-                sv2.SessionStateV2.AWAITING_USER,
+            settling = self._turn_in_flight(session) and (
+                current_v2 in (sv2.SessionStateV2.IDLE_READY, sv2.SessionStateV2.AWAITING_USER) or interject
             )
             if current_v2 is sv2.SessionStateV2.CANCELLING:
                 return self._reject_admission(execution, session, session_id, "cancelling")
-            if settling or current_v2 not in (sv2.SessionStateV2.IDLE_READY, sv2.SessionStateV2.AWAITING_USER):
+            if settling or (
+                current_v2 not in (sv2.SessionStateV2.IDLE_READY, sv2.SessionStateV2.AWAITING_USER) and not interject
+            ):
                 # Backpressure: reject if queue is full
                 if len(session.pending_messages) >= settings.max_pending_messages:
                     session.emit_event(
@@ -2163,7 +2313,15 @@ class SessionManager:
                         self._dispatch_after_turn(
                             session,
                             session.task,
-                            (sv2.SessionStateV2.IDLE_READY, sv2.SessionStateV2.AWAITING_USER),
+                            (
+                                (
+                                    sv2.SessionStateV2.IDLE_READY,
+                                    sv2.SessionStateV2.AWAITING_USER,
+                                    sv2.SessionStateV2.AWAITING_WORKERS,
+                                )
+                                if interject
+                                else (sv2.SessionStateV2.IDLE_READY, sv2.SessionStateV2.AWAITING_USER)
+                            ),
                         ),
                         "dispatch-after-turn",
                     )
@@ -2229,7 +2387,14 @@ class SessionManager:
             # leaving the answer message queued but never run.
             import time as _time
 
-            _orphans = [] if current_v2 is sv2.SessionStateV2.AWAITING_USER else self._find_db_orphans(session)
+            # An interjection skips it too: a correction an older client left
+            # pending on the parked parent is injected and is read by this
+            # turn's context, not re-run as a turn of its own.
+            _orphans = (
+                []
+                if current_v2 in (sv2.SessionStateV2.AWAITING_USER, sv2.SessionStateV2.AWAITING_WORKERS)
+                else self._find_db_orphans(session)
+            )
             # Filter orphans already swept — same guard as _sweep_db_pending.
             _orphans = [_o for _o in _orphans if _o["id"] not in session.swept_orphan_ids]
             if _orphans:
@@ -2295,7 +2460,14 @@ class SessionManager:
             execution.mark_running()
             session.task = self._start_turn_task(
                 session,
-                self._run_agent_safe(session, message, system_prompt, pre_saved=bool(message), execution=execution),
+                self._run_agent_safe(
+                    session,
+                    message,
+                    system_prompt,
+                    pre_saved=bool(message),
+                    execution=execution,
+                    **({"interjection": True} if interject else {}),
+                ),
             )
             return Admission(ADMIT_STARTED, session_id, execution, msg_id=_started_id)
 
@@ -2352,6 +2524,7 @@ class SessionManager:
         system_prompt: str,
         pre_saved: bool = False,
         execution: TurnExecution | None = None,
+        interjection: bool = False,
     ) -> None:
         """Wrapper: runs scout → agent loop → post-task hooks, routed through
         the v2 state machine. State mutations go through sv2.transition() which
@@ -2396,7 +2569,18 @@ class SessionManager:
             # instead, where no prior turn can still be in flight: prompt(),
             # _process_pending (the queued-popped path) and
             # _resume_from_workers.
-            session.turn = _next_turn_state(session)
+            _entry_state = sv2._current_state(session)
+            _continues = (
+                _entry_state is sv2.SessionStateV2.AWAITING_USER
+                or (_entry_state is sv2.SessionStateV2.AWAITING_WORKERS and not interjection)
+                or (
+                    isinstance(message, str)
+                    and (message.startswith(_WORKER_RESUME_PREFIX) or message.startswith(_WORKER_TIMEOUT_PREFIX))
+                )
+            )
+            session.turn = _next_turn_state(session, continues_parked=_continues)
+            session.turn.interjection = interjection
+            session._awaiting_workers_since = None
 
             # This turn's own execution options go on HERE — at the boundary of
             # the turn that owns them, not when their message was admitted. A
@@ -2413,7 +2597,11 @@ class SessionManager:
             start_reason = (
                 "answer-received"
                 if start_state is sv2.SessionStateV2.AWAITING_USER
-                else "workers-complete" if start_state is sv2.SessionStateV2.AWAITING_WORKERS else "prompt-arrived"
+                else (
+                    "workers-complete"
+                    if start_state is sv2.SessionStateV2.AWAITING_WORKERS and not interjection
+                    else "prompt-arrived"
+                )
             )
 
             # Persist the user message immediately so it's visible in the DB
@@ -2421,7 +2609,7 @@ class SessionManager:
             # would otherwise show an empty chat on return.
             # Only for fresh IDLE_READY turns not already persisted by the caller.
             _pre_saved = pre_saved
-            if start_state is sv2.SessionStateV2.IDLE_READY and message and not pre_saved:
+            if (start_state is sv2.SessionStateV2.IDLE_READY or interjection) and message and not pre_saved:
                 _new_id = await asyncio.to_thread(db.add_message, session.session_id, "user", message)
                 # Track for the rapid-fire combiner — if more messages arrive
                 # within RAPID_FIRE_WINDOW_SECONDS of this turn starting, they
@@ -2435,6 +2623,8 @@ class SessionManager:
                 run_message_id = _new_id
                 _pre_saved = True
 
+            if session.current_turn_user_msg_id is not None and not _is_worker_timeout(PendingMessage(message or "")):
+                session.last_user_turn_started_at = time.monotonic()
             sv2.transition(session, sv2.SessionStateV2.SCOUTING, start_reason)
             await self._run_scout_and_process(
                 session,
@@ -2451,7 +2641,8 @@ class SessionManager:
                 # are recognized by the fixed prefix _build_resume_message
                 # stamps. Reuse falls back to a fresh scout whenever
                 # last_scout_report is None (restart-lost).
-                reuse_scout=(
+                reuse_scout=not interjection
+                and (
                     start_reason in ("answer-received", "workers-complete")
                     or (isinstance(message, str) and message.startswith(_WORKER_RESUME_PREFIX))
                 ),
@@ -2460,6 +2651,7 @@ class SessionManager:
         except asyncio.CancelledError:
             _was_cancelled = True
             session.termination_reason = "cancelled"
+            _clear_parked(session)
             current = sv2._current_state(session)
             if current != sv2.SessionStateV2.CANCELLING:
                 # Use "cancel-during-pause" for the two paused states — that's
@@ -2496,6 +2688,7 @@ class SessionManager:
                         self.cancel_session(w, cascade=False)
                 session._watched_worker_ids.clear()
                 self._persist_watched(session)
+            session._awaiting_workers_since = None
             logger.info("Session %s agent task cancelled", session.session_id)
         except Exception as e:
             logger.error("Agent error in session %s: %s", session.session_id, e, exc_info=True)
@@ -2594,7 +2787,15 @@ class SessionManager:
                     else:
                         result = EXEC_COMPLETED
                     execution.settle(result, error=session.error, termination_reason=termination)
-            await self._process_pending(session)
+            if sv2._current_state(session) is sv2.SessionStateV2.AWAITING_WORKERS:
+                # Re-parked after an interjection: a message queued meanwhile
+                # (or a resume) is dispatched from the parked state.
+                await self._process_pending(
+                    session,
+                    ready_states=(sv2.SessionStateV2.IDLE_READY, sv2.SessionStateV2.AWAITING_WORKERS),
+                )
+            else:
+                await self._process_pending(session)
 
     async def _finalize_turn(
         self,
@@ -2828,16 +3029,38 @@ class SessionManager:
             except Exception as _e:
                 logger.warning("Goal continuation check failed for %s: %s", session.session_id[:12], _e)
 
-        # FINALIZING → IDLE_READY — turn fully done.
+        # FINALIZING → IDLE_READY — turn fully done. An interjection that
+        # ends while watched workers still run parks the parent again.
+        _reparked = False
         if sv2._current_state(session) == sv2.SessionStateV2.FINALIZING:
-            try:
-                sv2.transition(
-                    session,
-                    sv2.SessionStateV2.IDLE_READY,
-                    "turn-complete",
-                )
-            except Exception as _e:
-                logger.error("Turn-complete transition failed: %s", _e)
+            if self._should_repark(session):
+                try:
+                    sv2.transition(
+                        session,
+                        sv2.SessionStateV2.AWAITING_WORKERS,
+                        "workers-still-pending",
+                    )
+                    session._awaiting_workers_since = None
+                    _reparked = True
+                except Exception as _e:
+                    logger.error("Workers-still-pending transition failed: %s", _e)
+            if sv2._current_state(session) == sv2.SessionStateV2.FINALIZING:
+                try:
+                    sv2.transition(
+                        session,
+                        sv2.SessionStateV2.IDLE_READY,
+                        "turn-complete",
+                    )
+                except Exception as _e:
+                    logger.error("Turn-complete transition failed: %s", _e)
+
+        # A leg that parked wrote no row: keep its tools for the leg that
+        # continues the task. A re-parked interjection wrote its own row.
+        if not _reparked and sv2._current_state(session) in (
+            sv2.SessionStateV2.AWAITING_USER,
+            sv2.SessionStateV2.AWAITING_WORKERS,
+        ):
+            _park_leg(session)
 
         # Clear the turn-scoped user-msg id; the next turn will set its own.
         # Capture it first — the sweep uses it to exclude the just-completed
@@ -3397,7 +3620,7 @@ class SessionManager:
                 await self._resume_from_workers(parent)
             return
         watched.discard(worker_session.session_id)
-        parent._finished_watch_ids.add(worker_session.session_id)
+        _mark_finished_watch(parent, (worker_session.session_id,))
         self._persist_watched(parent)
         if watched:
             # Purge any stale IDs for workers that already completed but were
@@ -3409,17 +3632,14 @@ class SessionManager:
                 if w is None:
                     stale.add(wid)  # reaped = done
                     continue
-                w_v2 = sv2._current_state(w)
-                has_started = w.task is not None or getattr(w, "_turn_id", 0) > 0
-                if w_v2 is sv2.SessionStateV2.IDLE_READY:
-                    # Started-then-settled OR a never-started worker that
-                    # was marked errored by spawn-time cleanup. Either way
-                    # it will never fire its own callback, so purge it.
-                    if has_started or w.error or w.termination_reason:
-                        stale.add(wid)
+                # Started-then-settled OR a never-started worker that was
+                # marked errored by spawn-time cleanup. Either way it will
+                # never fire its own callback, so purge it.
+                if _resident_worker_settled(w):
+                    stale.add(wid)
             if stale:
                 watched -= stale
-                parent._finished_watch_ids.update(stale)
+                _mark_finished_watch(parent, stale)
                 self._persist_watched(parent)
             if watched:
                 return  # other workers still outstanding
@@ -3433,6 +3653,30 @@ class SessionManager:
         # Hand off to resume — extends LLM budget and starts/queues the
         # synthesis turn.
         await self._resume_from_workers(parent)
+
+    def _should_repark(self, session: AgentSession) -> bool:
+        """True when a finishing interjection turn must park on its workers
+        again: watched workers are still running and the turn ended clean.
+
+        Purges settled workers from the watch set first (their callback may
+        have been missed). If that empties a non-empty set, the resume is
+        scheduled here, since nothing else would fire it."""
+        if not getattr(session.turn, "interjection", False):
+            return False
+        if session.error or session.cancel_requested or session.termination_reason == "cancelled":
+            return False
+        watched = session._watched_worker_ids
+        if not watched:
+            return False
+        stale = {wid for wid in watched if (w := self.get(wid)) is None or _resident_worker_settled(w)}
+        if stale:
+            watched -= stale
+            _mark_finished_watch(session, stale)
+            self._persist_watched(session)
+            if not watched:
+                self._spawn_detached(self._resume_from_workers(session), "resume-from-workers")
+                return False
+        return bool(watched)
 
     def _worker_results_already_collected(self, parent: AgentSession) -> bool:
         """True when the parent's current turn already read every worker's
@@ -3494,21 +3738,163 @@ class SessionManager:
         # just finished and any worker whose result was never collected. The
         # whole inventory used to be listed with "MUST read every worker
         # listed", so a parent on its third batch re-read the first two.
+        listed, running, rows = self._resume_worker_sets(parent, inventory)
+        earlier = len(inventory) - len(listed) - len(running)
+        lines = [
+            f"{_WORKER_RESUME_PREFIX} — {len(listed)} to read, {len(running)} still running, {len(inventory)} total]",
+        ]
+        if not listed:
+            lines.append("No finished worker has an unread result.")
+        status_lines, problem_workers = self._worker_status_lines(listed, rows)
+        lines.extend(status_lines)
+        if running:
+            lines.append(
+                f"{len(running)} worker(s) are still running and are not listed: {', '.join(running)}. "
+                "Do not call get_worker_result on them; use check_workers or await_workers."
+            )
+        if earlier > 0:
+            lines.append(f"{earlier} earlier worker(s) already read: not listed.")
+        if listed:
+            lines.append(
+                "Call get_worker_result(worker_id) for each worker (use the full id "
+                "exactly as listed above) to read its full output."
+            )
+        if problem_workers:
+            lines.append(f"⚠ Inspect transcripts before proceeding for: {', '.join(problem_workers)}.")
+        lines.append(
+            "\n⚠ TASK PRIORITY: This message resumes your active task. You MUST call "
+            "get_worker_result() for every worker listed above before addressing any "
+            "other messages in context. Complete the original task first — any injected "
+            "messages are secondary and should be handled only after the primary "
+            "deliverable is done."
+        )
+        return "\n".join(lines)
+
+    def _build_timeout_message(self, parent: AgentSession, waited: int, reason: str, stall: int = 0) -> str:
+        """The note a parent gets when its worker wait times out.
+
+        Lists what is ready to read and what is still running (with how
+        long each has gone without progress), and which rule fired. Blocking
+        DB reads — callers run it off the loop."""
+        inventory = self.worker_inventory(parent)
+        watched = set(getattr(parent, "_watched_worker_ids", ()) or ())
+        listed, running, rows = self._resume_worker_sets(parent, inventory)
+        why = (
+            f"no watched worker made progress for {stall}s"
+            if reason == "stall"
+            else f"the wait reached its {waited}s ceiling while workers were still working"
+        )
+        lines = [
+            f"{_WORKER_TIMEOUT_PREFIX} after {waited}s — {why}; "
+            f"{len(listed)} to read, {len(running)} still running]",
+        ]
+        status_lines, problem_workers = self._worker_status_lines(listed, rows)
+        lines.extend(status_lines)
+        for wid in running:
+            w = self.get(wid)
+            tag = " (watched)" if wid in watched else ""
+            if w is not None:
+                lines.append(f"  - {wid}{tag}: still running, {int(worker_stall_seconds(w))}s without progress")
+            else:
+                lines.append(f"  - {wid}{tag}: still running")
+        if listed:
+            lines.append("Call get_worker_result(worker_id) for each finished worker listed above.")
+        if problem_workers:
+            lines.append(f"⚠ Inspect transcripts before proceeding for: {', '.join(problem_workers)}.")
+        lines.append(
+            "Running workers are still watched: a resume arrives when they finish. Use check_workers() "
+            "to inspect them, and decide whether to wait, cancel, or proceed without them."
+        )
+        return "\n".join(lines)
+
+    async def _queue_worker_timeout(self, session: AgentSession, waited: int, reason: str, stall: int) -> None:
+        """Build the worker-timeout note off the loop, queue it and drain."""
+        finished_snap = frozenset(session._finished_watch_ids)
+        try:
+            msg = await asyncio.to_thread(self._build_timeout_message, session, waited, reason, stall)
+        except Exception as e:
+            logger.error("worker-timeout note failed for %s: %s", session.session_id, e)
+            msg = (
+                f"{_WORKER_TIMEOUT_PREFIX} after {waited}s]\n"
+                "Use check_workers() to inspect your workers and call get_worker_result(worker_id) "
+                "for any that finished."
+            )
+        _consume_finished_watch(session, finished_snap)
+        watched = frozenset(session._watched_worker_ids)
+        if any(_is_worker_timeout(e) for e in session.pending_messages):
+            return  # one note is enough
+        if any(PendingMessage.coerce(e).msg_id is not None for e in session.pending_messages):
+            # A real message is already waiting. Deliver the note inside
+            # that turn, as an injected harness row, rather than as a later
+            # turn that would answer an outdated question.
+            meta = {
+                "injected": True,
+                "delivery_kind": "correction",
+                "delivery_status": "pending",
+                "origin": "harness",
+            }
+            try:
+                await asyncio.to_thread(db.add_message, session.session_id, "user", msg, metadata=json.dumps(meta))
+            except Exception as e:
+                logger.error("worker-timeout note insert failed for %s: %s", session.session_id, e)
+        else:
+            session.pending_messages.append(
+                PendingMessage(msg, None, False, time.monotonic(), watch_key=watched or None)
+            )
+        await self._process_pending(session)
+
+    def _worker_settled(self, wid: str, row: dict | None = None) -> bool:
+        """True when worker `wid` ran (or failed) and has settled: it will
+        not produce more output without a new prompt. Resident workers are
+        read from memory; others from the durable row and state log, the
+        same test check_workers uses. Blocking DB read for non-resident ids."""
+        w = self.get(wid)
+        if w is not None:
+            return _resident_worker_settled(w)
+        if row is None:
+            row = db.get_session(wid) or {}
+        if (row.get("state_v2") or "idle_ready") != sv2.SessionStateV2.IDLE_READY.value:
+            return False
+        try:
+            return db.latest_turn_id(wid) > 0 or bool(db.recent_termination_reasons(wid, 1))
+        except Exception:
+            return False
+
+    def _resume_worker_sets(self, parent: AgentSession, inventory: list[str]):
+        """Split the inventory for a resume or timeout note.
+
+        Returns (listed, running, rows). `listed` is the settled workers the
+        parent still has to read: never consumed, or finished again after
+        the last read. `running` is the workers that have not settled.
+        Blocking DB reads — callers run it off the loop."""
         finished = frozenset(getattr(parent, "_finished_watch_ids", ()) or ())
+        finished_at = dict(getattr(parent, "_finished_watch_at", None) or {})
         rows: dict[str, dict] = {}
         listed: list[str] = []
+        running: list[str] = []
         for wid in inventory:
             row = db.get_session(wid) or {}
             rows[wid] = row
-            unread = not row.get("result_consumed_at") and not row.get("abandoned_at")
-            if wid in finished or unread:
+            if not self._worker_settled(wid, row):
+                if not row.get("abandoned_at"):
+                    running.append(wid)
+                continue
+            if row.get("abandoned_at"):
+                continue
+            consumed = row.get("result_consumed_at")
+            if not consumed:
                 listed.append(wid)
-        if not listed:
-            listed = list(inventory)
-        earlier = len(inventory) - len(listed)
-        lines = [
-            f"{_WORKER_RESUME_PREFIX} — {len(listed)} to read, {len(inventory)} total]",
-        ]
+                continue
+            if wid in finished:
+                fin = finished_at.get(wid)
+                cons = _iso_to_epoch(consumed)
+                if fin is not None and cons is not None and fin > cons:
+                    listed.append(wid)
+        return listed, running, rows
+
+    def _worker_status_lines(self, listed: list[str], rows: dict) -> tuple[list[str], list[str]]:
+        """One status line per listed worker, plus the ids that need a look."""
+        lines: list[str] = []
         problem_workers: list[str] = []
         for wid in listed:
             w = self.get(wid)
@@ -3578,22 +3964,7 @@ class SessionManager:
                 lines.append(f"  - {wid}{suffix}: complete (no reflect verdict)")
             else:
                 lines.append(f"  - {wid}{suffix}: {tr}")
-        if earlier > 0:
-            lines.append(f"{earlier} earlier worker(s) already read: not listed.")
-        lines.append(
-            "Call get_worker_result(worker_id) for each worker (use the full id "
-            "exactly as listed above) to read its full output."
-        )
-        if problem_workers:
-            lines.append(f"⚠ Inspect transcripts before proceeding for: {', '.join(problem_workers)}.")
-        lines.append(
-            "\n⚠ TASK PRIORITY: This message resumes your active task. You MUST call "
-            "get_worker_result() for every worker listed above before addressing any "
-            "other messages in context. Complete the original task first — any injected "
-            "messages are secondary and should be handled only after the primary "
-            "deliverable is done."
-        )
-        return "\n".join(lines)
+        return lines, problem_workers
 
     async def _settle_cancelled_awaiting_workers_locked(self, parent: AgentSession) -> bool:
         """Release a parent parked in AWAITING_WORKERS whose turn was cancelled.
@@ -3630,7 +4001,9 @@ class SessionManager:
         # what the reaper reads to decide a parked session is stuck. A
         # cancelled turn wants neither.
         parent._watched_worker_ids.clear()
-        parent._finished_watch_ids.clear()
+        _clear_finished_watch(parent)
+        parent._awaiting_workers_since = None
+        _clear_parked(parent)
         self._persist_watched(parent)
         parent.emit_event({"type": "turn.complete"})
         try:
@@ -3709,7 +4082,7 @@ class SessionManager:
                         parent.session_id[:12],
                     )
                     parent._watched_worker_ids.clear()
-                    parent._finished_watch_ids.clear()
+                    _clear_finished_watch(parent)
                     self._persist_watched(parent)
                     parent.emit_event(
                         {
@@ -3724,14 +4097,18 @@ class SessionManager:
                 # SSE stream for the duration when this ran inline.
                 finished_snap = frozenset(parent._finished_watch_ids)
                 resume_msg = await asyncio.to_thread(self._build_resume_message, parent)
-                parent._finished_watch_ids.difference_update(finished_snap)
+                _consume_finished_watch(parent, finished_snap)
                 watch_key = finished_snap or None
                 # Re-validate before dispatching. Both awaits above are
                 # to_thread hops, and neither cancel route takes this lock, so a
                 # cancel that landed during the transcript read is invisible to
                 # every check made before it. Launching anyway restarted the work
                 # the user had just stopped and cleared the flag that said so.
-                if parent.cancel_requested or sv2._current_state(parent) is not current_v2:
+                # A live turn (an interjection) moving through its own states
+                # is not a reason to abandon: the resume is queued behind it.
+                if parent.cancel_requested or (
+                    sv2._current_state(parent) is not current_v2 and not self._turn_in_flight(parent)
+                ):
                     logger.info(
                         "Session %s: worker resume abandoned — cancelled or state moved during prep",
                         parent.session_id[:12],
@@ -3848,6 +4225,9 @@ class SessionManager:
             if self._drop_stale_resumes(session):
                 if not session.pending_messages:
                     return
+            if await self._drop_answered_timeout_notes(session):
+                if not session.pending_messages:
+                    return
             # A resume queued while the turn was still running (it was blocked
             # in await_workers, watching the same workers) is redundant once
             # that turn read every result — the same check the idle path in
@@ -3861,7 +4241,7 @@ class SessionManager:
                 session.pending_messages.clear()
                 session.pending_messages.extend(_keep)
                 session._watched_worker_ids.clear()
-                session._finished_watch_ids.clear()
+                _clear_finished_watch(session)
                 self._persist_watched(session)
                 logger.info(
                     "Session %s: queued worker resume dropped — results already collected this turn",
@@ -3945,6 +4325,9 @@ class SessionManager:
             _exec = self._take_pending_exec(session.session_id, entry.msg_id)
             if _exec is not None:
                 _exec.mark_running()
+            # A real message popped while the parent is parked on its
+            # workers runs as an interjection, not as their resume.
+            _interject = entry.msg_id is not None and sv2._current_state(session) is sv2.SessionStateV2.AWAITING_WORKERS
             session.task = self._start_turn_task(
                 session,
                 self._run_agent_safe(
@@ -3953,6 +4336,7 @@ class SessionManager:
                     entry.system_prompt,
                     pre_saved=entry.pre_saved,
                     execution=_exec,
+                    **({"interjection": True} if _interject else {}),
                 ),
             )
             # Settle the claim now that the turn exists. A crash before this
@@ -3978,10 +4362,15 @@ class SessionManager:
         watching = frozenset(session._watched_worker_ids)
         if not watching:
             return 0
+        # A resume still describes the parent's wait if it shares any worker
+        # with what is watched or finished-but-unlisted: after an
+        # interjection re-parks on a subset, the earlier resume still covers
+        # it. Only a resume about a wholly different batch is dropped.
+        relevant = watching | frozenset(session._finished_watch_ids)
         kept, dropped = [], []
         for raw in session.pending_messages:
             entry = PendingMessage.coerce(raw)
-            if _is_worker_resume(entry) and entry.watch_key is not None and entry.watch_key != watching:
+            if _is_worker_resume(entry) and entry.watch_key is not None and entry.watch_key.isdisjoint(relevant):
                 dropped.append(entry)
             else:
                 kept.append(raw)
@@ -4004,6 +4393,30 @@ class SessionManager:
                 }
             )
         return len(dropped)
+
+    async def _drop_answered_timeout_notes(self, session: AgentSession) -> bool:
+        """Drop queued worker-timeout notes that no longer say anything new:
+        every worker they waited on has settled (its resume covers it), or a
+        user turn started after the note was queued (it was answered there).
+        Caller holds the lock. Returns True when something was dropped."""
+        notes = [PendingMessage.coerce(e) for e in session.pending_messages if _is_worker_timeout(e)]
+        if not notes:
+            return False
+        drop = []
+        for note in notes:
+            if note.queued_at and note.queued_at < session.last_user_turn_started_at:
+                drop.append(note)
+                continue
+            ids = list(note.watch_key or ())
+            if ids and await asyncio.to_thread(lambda ids=ids: all(self._worker_settled(w) for w in ids)):
+                drop.append(note)
+        if not drop:
+            return False
+        kept = [e for e in session.pending_messages if PendingMessage.coerce(e) not in drop]
+        session.pending_messages.clear()
+        session.pending_messages.extend(kept)
+        logger.info("Session %s: dropped %d answered worker-timeout note(s)", session.session_id[:12], len(drop))
+        return True
 
     async def _admit_continuation(self, session: AgentSession, entry: PendingMessage) -> bool:
         """Claim a durable continuation immediately before it runs.
@@ -4140,7 +4553,7 @@ class SessionManager:
         # with no result header. A queued worker-resume is the harness's own
         # follow-up to THIS turn and supersedes nothing (field case, session
         # 810bc5142b05).
-        superseded = any(not _is_worker_resume(e) for e in session.pending_messages)
+        superseded = any(not (_is_worker_resume(e) or _is_worker_timeout(e)) for e in session.pending_messages)
 
         from sessions.hooks import run_post_task_hooks
 
@@ -4565,15 +4978,12 @@ class SessionManager:
                         if w is None:
                             stale.add(wid)  # reaped from memory = done
                             continue
-                        w_v2 = sv2._current_state(w)
-                        has_started = w.task is not None or getattr(w, "_turn_id", 0) > 0
-                        if w_v2 is sv2.SessionStateV2.IDLE_READY:
-                            # IDLE_READY-after-start = ran and settled.
-                            # IDLE_READY without start but with error/term
-                            # reason = spawn-time failure that already
-                            # cleaned up. Either way, no longer pending.
-                            if has_started or w.error or w.termination_reason:
-                                stale.add(wid)
+                        # IDLE_READY-after-start = ran and settled.
+                        # IDLE_READY without start but with error/term
+                        # reason = spawn-time failure that already cleaned
+                        # up. Either way, no longer pending.
+                        if _resident_worker_settled(w):
+                            stale.add(wid)
                     if stale:
                         watched -= stale
                         self._persist_watched(session)
@@ -4606,38 +5016,48 @@ class SessionManager:
                     unstuck += 1
                     continue
 
-                # Wall-clock timeout. The blocking-poll path of await_workers
-                # caps at 1800s; suspend mode had no equivalent (worker-timeout
-                # was a dead transition until this fix). Use 2x max_idle to
-                # give legitimately long-running orchestrations more headroom
-                # than the blocking variant, but still bound the wait.
+                # Worker-wait timeout. Measured on the WORKERS, not on the
+                # parent: a parked parent never touches itself, so its own
+                # idle time fired the timeout a fixed time after parking
+                # whatever the workers were doing. The stall rule fires when
+                # no watched worker has progressed for 2x max_idle; the
+                # ceiling bounds the whole park.
+                now_mono = time.monotonic()
+                if getattr(session, "_awaiting_workers_since", None) is None:
+                    session._awaiting_workers_since = now_mono
                 workers_timeout = max_idle * 2
-                if watched and idle >= workers_timeout:
+                ceiling = _worker_wait_ceiling(workers_timeout)
+                waited = now_mono - session._awaiting_workers_since
+                resident = [w for w in (self.get(wid) for wid in watched) if w is not None]
+                stall = min((worker_stall_seconds(w) for w in resident), default=idle)
+                reason = None
+                if watched and stall >= workers_timeout:
+                    reason = "stall"
+                elif watched and waited >= ceiling:
+                    reason = "ceiling"
+                if reason:
                     logger.warning(
-                        "AWAITING_WORKERS session %s timed out (idle=%ds, watched=%d); firing worker-timeout",
+                        "AWAITING_WORKERS session %s timed out (%s, waited=%ds, stall=%ds, watched=%d); "
+                        "firing worker-timeout",
                         sid,
-                        int(idle),
+                        reason,
+                        int(waited),
+                        int(stall),
                         len(watched),
                     )
                     try:
                         sv2.transition(session, sv2.SessionStateV2.IDLE_READY, "worker-timeout")
                     except Exception as _e:
                         logger.error("worker-timeout transition failed for %s: %s", sid, _e)
-                    # Without a synthetic prompt, the parent silently resumes
-                    # IDLE_READY and the LLM has no idea its workers timed out.
-                    # Queue a message so the next turn (whoever triggers it)
-                    # has the timeout context.
-                    timeout_msg = (
-                        f"[Worker wait timed out after {int(idle)}s — "
-                        f"{len(watched)} worker(s) did not complete in time]\n"
-                        "Use check_workers() to inspect their state and call "
-                        "get_worker_result(worker_id) for any that did finish. "
-                        "Decide whether to retry, cancel, or proceed without them."
+                    session._awaiting_workers_since = None
+                    # The watch set is kept: a worker that finishes later
+                    # takes the Gap-1 route (_on_watched_worker_done ->
+                    # _resume_from_workers from IDLE_READY). The note tells
+                    # the LLM what timed out; it is built off the loop.
+                    self._spawn_detached(
+                        self._queue_worker_timeout(session, int(waited), reason, int(stall)),
+                        "worker-timeout",
                     )
-                    session.pending_messages.append(PendingMessage(timeout_msg, None, False))
-                    session._watched_worker_ids.clear()
-                    self._persist_watched(session)
-                    self._spawn_detached(self._process_pending(session), "process-pending")
                     session.touch()
                     unstuck += 1
                 continue

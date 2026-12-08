@@ -1604,6 +1604,8 @@ const MAP_EDGES = [
     { from: 'processing', to: 'awaiting_workers', d: 'M324,138 V168 H240 V200', l: [282, 165] },
     { from: 'processing', to: 'awaiting_user', d: 'M336,138 V176 H104 V200', l: [220, 173] },
     { from: 'processing', to: 'idle_ready', d: 'M316,138 V184 H120 V138', l: [218, 181] },
+    // An interjection that ends with its workers still running parks again.
+    { from: 'finalizing', to: 'awaiting_workers', d: 'M500,138 V188 H264 V200', l: [382, 185] },
     { from: 'awaiting_user', to: 'scouting', d: 'M124,200 V192 H202 V138', l: [163, 189] },
     { from: 'paused', to: 'processing', d: 'M476,200 V192 H380 V138', l: [428, 189] },
     // Straight down (or up) between a wait and the row above it.

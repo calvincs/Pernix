@@ -200,9 +200,10 @@ async def test_reaper_purges_errored_never_started_worker(mgr, monkeypatch):
 
 async def test_reaper_fires_worker_timeout_when_watch_set_persists(mgr, monkeypatch):
     """Suspend mode previously had no timeout — `worker-timeout` was a
-    dead transition. The reaper now fires it after 2× max_idle if the
-    watch-set is still populated with genuinely-pending workers, and
-    queues a synthetic prompt so the LLM has timeout context."""
+    dead transition. The reaper now fires it once no watched worker has
+    progressed for 2× max_idle, and queues a synthetic prompt so the LLM
+    has timeout context. (Since 2026-12-07 the stall is measured on the
+    workers, and the watch set is kept.)"""
     worker_id = mgr.create_session(title="W", session_type="worker")
     parent_id = _make_parent_in_awaiting_workers(mgr, [worker_id])
     parent = mgr.get(parent_id)
@@ -211,8 +212,9 @@ async def test_reaper_fires_worker_timeout_when_watch_set_persists(mgr, monkeypa
     w = mgr.get(worker_id)
     w._state_v2 = sv2.SessionStateV2.PROCESSING
     w._turn_id = 1
+    w.last_activity_time = 0  # stalled — well past 2*max_idle
 
-    parent.last_activity_time = 0  # very old — well past 2*max_idle
+    parent.last_activity_time = 0
 
     transitions: list[tuple] = []
     real_transition = sv2.transition
@@ -230,8 +232,15 @@ async def test_reaper_fires_worker_timeout_when_watch_set_persists(mgr, monkeypa
 
     monkeypatch.setattr(mgr, "_process_pending", noop)
 
-    mgr.reap_idle_sessions(max_idle=10)  # 2*max_idle = 20s; idle is ~now
-    await asyncio.sleep(0)  # let the scheduled _process_pending task run
+    # The worker's turn task is alive (a long round), so the PROCESSING
+    # unstick leaves it alone; it has just not touched itself for a while.
+    w.task = asyncio.get_running_loop().create_future()
+    mgr.reap_idle_sessions(max_idle=10)  # 2*max_idle = 20s
+    w.task.cancel()
+    for _ in range(100):  # let the detached note task build and queue
+        await asyncio.sleep(0.01)
+        if parent.pending_messages:
+            break
 
     # The parent should have transitioned via worker-timeout.
     parent_transitions = [(to, r) for sid, to, r in transitions if sid == parent_id]
@@ -245,8 +254,9 @@ async def test_reaper_fires_worker_timeout_when_watch_set_persists(mgr, monkeypa
     assert any("timed out" in m.lower() for m in queued), f"Expected timeout-context message in queue; got {queued}"
     # Synthetic timeout prompts carry no DB row.
     assert all(e.msg_id is None for e in parent.pending_messages)
-    # Watch-set is cleared so future ticks don't re-fire timeout.
-    assert not parent._watched_worker_ids
+    # The watch set is kept, so a worker that finishes later still resumes
+    # the parent. The parent left AWAITING_WORKERS, so no tick re-fires.
+    assert parent._watched_worker_ids == {worker_id}
 
 
 # ---------------------------------------------------------------------------

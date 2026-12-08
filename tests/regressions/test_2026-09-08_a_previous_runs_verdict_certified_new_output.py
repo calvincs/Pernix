@@ -238,9 +238,11 @@ def test_every_retrieval_path_agrees(run_a, mgr, monkeypatch):
     _turn(w, sv2.TerminationReason.CANCELLED)
     asyncio.run(mgr._finalize_worker(w))
 
+    # The manifest is built first: get_worker_result marks the result read,
+    # and a read result is (correctly) not listed again.
+    manifest = mgr._build_resume_message(mgr.get(parent))
     result = get_worker_result(wid)
     stamp = _report_path(wid).read_text()
-    manifest = mgr._build_resume_message(mgr.get(parent))
 
     assert result.startswith("# CANCELLED") and stamp.startswith("# CANCELLED")
     assert "CANCELLED" in manifest

@@ -65,6 +65,8 @@ PROCESSING       → AWAITING_WORKERS  reason=workers-dispatched
 AWAITING_WORKERS → SCOUTING          reason=workers-complete
 AWAITING_WORKERS → IDLE_READY        reason=worker-timeout
 AWAITING_WORKERS → CANCELLING        reason=cancel-requested
+AWAITING_WORKERS → SCOUTING          reason=prompt-arrived     (a user message interjects; workers keep running)
+FINALIZING       → AWAITING_WORKERS  reason=workers-still-pending  (an interjection ended with watched workers still running)
 (9 states)       → IDLE_READY        reason=reaper-unstick     (every state except IDLE_READY)
 (any active)     → IDLE_READY        reason=cancel-timeout     (cancel raced the turn's own exit)
 ```
@@ -169,7 +171,7 @@ Sessions/manager.py `reap_idle_sessions()`:
 | CANCELLING | Force IDLE_READY (cancel-timeout) at 30s |
 | FINALIZING | Force IDLE_READY (finalize-error) at 120s if no background refs remain |
 | AWAITING_USER | Never reap for inactivity. Force IDLE_READY only if the question row is gone and `idle > max_idle` |
-| AWAITING_WORKERS | Auto-resumes when watched workers settle. Empty watch-set: force IDLE_READY (reaper-unstick) at `idle ≥ max_idle` (1800s). Non-empty watch-set stalled past `idle ≥ 2×max_idle` (3600s): force IDLE_READY (worker-timeout) and queue a synthetic message naming the workers that didn't finish |
+| AWAITING_WORKERS | Auto-resumes when watched workers settle. Empty watch-set: force IDLE_READY (reaper-unstick) at `idle ≥ max_idle` (1800s). Non-empty watch-set: force IDLE_READY (worker-timeout) when no watched worker has progressed for `2×max_idle` (3600s; a live subprocess or a queued LLM slot counts as progress), or when the park reaches `min(24 h, 4×2×max_idle)`. The watch set is kept, and a synthetic note lists the finished and still-running workers; when a user message is already queued the note is injected into that turn instead. A user message to a parked parent starts an interjection turn at once (`prompt-arrived`); it parks again (`workers-still-pending`) if watched workers are still running when it ends |
 
 ### 0.8 API / observability
 

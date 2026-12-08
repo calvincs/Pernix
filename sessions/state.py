@@ -132,6 +132,19 @@ class TurnState:
     # last compiled is how that case is caught.
     user_row_version: int = 0
 
+    # --- Interjection ---
+    # True for a user turn that started while the session was parked on its
+    # workers. When it ends with watched workers still running, the session
+    # parks again (FINALIZING -> AWAITING_WORKERS, workers-still-pending).
+    interjection: bool = False
+
+    # --- Multi-leg tasks ---
+    # A task that parked (ask_user, await_workers) and resumed runs as several
+    # legs; the row written when it finishes covers all of them. root_msg_id
+    # is the user row that started the first leg, legs the number of legs.
+    root_msg_id: int | None = None
+    legs: int = 1
+
 
 def turn_state(session_obj) -> TurnState:
     """Read a session-like object's TurnState, tolerating objects that have none.
@@ -313,6 +326,23 @@ class AgentSession:
     # Watched workers that finished since the last resume message was built.
     # The resume manifest lists these (plus any unread worker) in full.
     _finished_watch_ids: set = field(default_factory=set)
+    # Wall-clock time (time.time()) each id entered _finished_watch_ids. The
+    # resume manifest compares it with the row's result_consumed_at, so a
+    # worker read after it finished is not listed again.
+    _finished_watch_at: dict = field(default_factory=dict)
+    # time.monotonic() when the reaper first saw this session parked in
+    # AWAITING_WORKERS. Measures the worker-wait ceiling; None when not parked.
+    _awaiting_workers_since: float | None = None
+    # time.monotonic() when the last turn rooted in a user row started. A
+    # queued worker-timeout note older than this was answered by that turn.
+    last_user_turn_started_at: float = 0.0
+    # Tool record of legs that parked (ask_user / await_workers) and wrote no
+    # row. Memory only; moved into the TurnState of the leg that continues
+    # the task, and cleared on cancel.
+    _parked_tools: dict = field(default_factory=dict)
+    _parked_attempts: list = field(default_factory=list)
+    _parked_root_msg_id: int | None = None
+    _parked_legs: int = 0
 
     # Subprocesses tools are currently blocked on (bash, RLM children), keyed
     # by an opaque handle. A single slot used to live here, but two concurrent

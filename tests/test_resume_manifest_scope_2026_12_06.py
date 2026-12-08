@@ -80,7 +80,7 @@ def test_the_second_batch_manifest_lists_only_the_second_batch(mgr):
 
     text = mgr._build_resume_message(mgr.get(parent_id))
 
-    assert text.startswith(f"{_WORKER_RESUME_PREFIX} — 1 to read, 3 total]")
+    assert text.startswith(f"{_WORKER_RESUME_PREFIX} — 1 to read, 0 still running, 3 total]")
     assert _listed(text, c)
     assert not _listed(text, a) and not _listed(text, b)
     assert "2 earlier worker(s) already read: not listed." in text
