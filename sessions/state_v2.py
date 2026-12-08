@@ -73,7 +73,7 @@ class TerminationReason(str, Enum):
     CANCELLED = "cancelled"
     ERROR = "error"
     SCOUT_ERROR = "scout_error"
-    BUDGET_EXHAUSTED = "budget_exhausted"  # LLM session-time budget hit mid-turn
+    BUDGET_EXHAUSTED = "budget_exhausted"  # a goal budget (tokens or time) ran out mid-turn
     INTERRUPTED = "interrupted"  # the process died mid-turn; boot reconcile found the wreck
 
 

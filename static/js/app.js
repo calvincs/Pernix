@@ -3323,7 +3323,7 @@ function _cancelStreamPaint() {
 /**
  * Paint the accumulated answer into the open bubble and make it that bubble's
  * authoritative content. EVERY terminal path has to call this before it drops
- * _collected, and two did not: stream.error and stream.budget_exhausted ended
+ * _collected, and stream.error (with a budget handler since removed) ended
  * the turn with no final render at all.
  *
  * With a bounded cadence that would merely be a missing last frame. With the
