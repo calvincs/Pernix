@@ -86,6 +86,14 @@ async def lifespan(app: FastAPI):
         await asyncio.to_thread(remove_leftovers)
     except Exception as e:
         logger.warning("Upgrade cleanup failed: %s", e)
+    # Job rows and log folders that deleted sessions left. Before the tools
+    # load, so no job is being started while the folders are read.
+    try:
+        from core.upgrade_cleanup import remove_orphan_jobs
+
+        await asyncio.to_thread(remove_orphan_jobs)
+    except Exception as e:
+        logger.warning("Orphan job cleanup failed: %s", e)
 
     # 2. Tool registry + extensions
     from core.extensions import load_extensions

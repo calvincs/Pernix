@@ -5302,6 +5302,43 @@ def list_jobs(session_id: str | None = None, limit: int = 20) -> list[dict]:
         return [dict(r) for r in rows]
 
 
+_ORPHAN_FINAL_JOB = "state != 'running' AND session_id NOT IN (SELECT id FROM sessions)"
+
+
+def list_orphan_final_jobs(before: str | None = None) -> list[dict]:
+    """Job rows in a final state whose session no longer exists: the
+    tombstones a session delete leaves. With `before`, only rows that ended
+    (or, with no finish time, started) earlier than that ISO time."""
+    sql = f"SELECT * FROM jobs WHERE {_ORPHAN_FINAL_JOB}"
+    params: tuple = ()
+    if before:
+        sql += " AND COALESCE(finished_at, created_at) < ?"
+        params = (before,)
+    with connect_sessions() as conn:
+        return [dict(r) for r in conn.execute(sql, params).fetchall()]
+
+
+def delete_orphan_final_jobs(job_ids: list[str]) -> int:
+    """Delete these job rows if they are still final and orphaned. Re-checked
+    in the statement, so a row that went back to a live session is kept."""
+    if not job_ids:
+        return 0
+    marks = ",".join("?" * len(job_ids))
+    with connect_sessions() as conn:
+        cur = conn.execute(f"DELETE FROM jobs WHERE id IN ({marks}) AND {_ORPHAN_FINAL_JOB}", job_ids)
+        return cur.rowcount or 0
+
+
+def job_ids_to_keep() -> set[str]:
+    """Ids of jobs whose log folder must stay: still running, or their
+    session still exists (archived sessions keep their jobs)."""
+    with connect_sessions() as conn:
+        rows = conn.execute(
+            "SELECT id FROM jobs WHERE state = 'running' OR session_id IN (SELECT id FROM sessions)"
+        ).fetchall()
+        return {r["id"] for r in rows}
+
+
 def list_running_jobs(limit: int = 100, after_id: str = "") -> list[dict]:
     with connect_sessions() as conn:
         return [

@@ -18,6 +18,9 @@ What it removes, and nothing else:
   <data>/adaptive/                  the retired adaptive layer's rendered
                                     rule file and its retirement export
 
+And, in remove_orphan_jobs, the job rows and `<workspace>/.jobs/<id>/` log
+folders that deleted sessions left before a session delete removed them.
+
 Every path is fixed under the data folder or the workspace. A symlink at
 one of them is unlinked, never followed. The step is idempotent, logs each
 thing it removed, and never raises: a leftover folder is not a reason to
@@ -108,3 +111,63 @@ def remove_leftovers(data_root: Path | str | None = None, workspace: Path | str 
     except Exception as e:
         logger.warning("Upgrade cleanup failed: %s", e)
     return removed
+
+
+# Set once remove_orphan_jobs has run on this install, so its summary line
+# is written the first time even when there was nothing to remove.
+ORPHAN_JOBS_MARKER = "upgrade_cleanup.orphan_jobs"
+
+
+def remove_orphan_jobs(workspace: Path | str | None = None) -> dict:
+    """Remove what deleted sessions left of their jobs.
+
+    1. Job rows in a final state whose session no longer exists, any age.
+    2. Folders under `<workspace>/.jobs/` whose job row is missing or whose
+       session no longer exists. Never the folder of a running job or of a
+       job whose session exists (an archived session keeps its logs).
+
+    Runs at every start; after the first run it finds nothing and costs one
+    query and one folder listing. Logs one summary line the first time (so a
+    deploy can see it ran) and afterwards only when it removed something.
+    Never raises. Returns {"rows", "folders", "first_run"}.
+    """
+    out = {"rows": 0, "folders": 0, "first_run": False}
+    try:
+        import config
+        from core.tools.builtin.jobs_tool import _remove_job_dir
+        from db import models as db
+
+        out["first_run"] = not db.get_snooze_state(ORPHAN_JOBS_MARKER)
+        rows = db.list_orphan_final_jobs()
+        out["folders"] += sum(_remove_job_dir(r) for r in rows)
+        out["rows"] = db.delete_orphan_final_jobs([r["id"] for r in rows])
+
+        root = Path(workspace) if workspace is not None else Path(config.settings.workspace_dir)
+        jobs_dir = root / ".jobs"
+        if jobs_dir.is_dir() and not jobs_dir.is_symlink():
+            keep = db.job_ids_to_keep()
+            for entry in sorted(jobs_dir.iterdir()):
+                if entry.name in keep:
+                    continue
+                try:
+                    if entry.is_symlink() or entry.is_file():
+                        entry.unlink()
+                    elif entry.is_dir():
+                        shutil.rmtree(entry)
+                    else:
+                        continue
+                    out["folders"] += 1
+                except OSError as e:
+                    logger.warning("Upgrade cleanup: could not remove job folder %s: %s", entry.name, e)
+
+        if out["first_run"] or out["rows"] or out["folders"]:
+            logger.info(
+                "Upgrade cleanup: orphan jobs: %d row(s) and %d log folder(s) of deleted sessions removed",
+                out["rows"],
+                out["folders"],
+            )
+        if out["first_run"]:
+            db.set_snooze_state(ORPHAN_JOBS_MARKER, "done")
+    except Exception as e:
+        logger.warning("Upgrade cleanup of orphan jobs failed: %s", e)
+    return out

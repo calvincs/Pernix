@@ -43,6 +43,7 @@ import json
 import logging
 import os
 import shlex
+import shutil
 import signal
 import subprocess
 import time
@@ -77,6 +78,8 @@ _NOTICE_MAX_AGE_S = 24 * 3600
 _NOTICE_TAIL_LINES = 3
 # How often job_status(wait_s=...) re-checks the job, the turn and the inbox.
 _WAIT_POLL_S = 2.0
+# How long a deleted session's job rows stay as a record of how each ended.
+JOB_TOMBSTONE_TTL_S = 24 * 3600
 
 
 def _now_iso() -> str:
@@ -405,8 +408,9 @@ def _notified_path(job: dict) -> Path | None:
 
 
 def _is_notified(job: dict) -> bool:
+    # A job whose folder went with its deleted session has nobody to tell.
     path = _notified_path(job)
-    return path is None or path.exists()
+    return path is None or path.exists() or not path.parent.exists()
 
 
 def _mark_notified(job: dict) -> None:
@@ -493,6 +497,66 @@ def reconcile_running_jobs(limit: int = 100) -> int:
     return sum(_refresh(job)["state"] != "running" for job in jobs)
 
 
+def _log_removed(job: dict) -> bool:
+    """True when a finished job's log folder is gone: a session delete
+    removes it and keeps the row for a while as a record."""
+    try:
+        return job.get("state") != "running" and not Path(job["log_path"]).parent.exists()
+    except (KeyError, TypeError):
+        return False
+
+
+def _remove_job_dir(job: dict) -> bool:
+    """Remove one job's log folder. Only `<...>/.jobs/<job id>/`, never a
+    path the row merely points at; a symlink there is unlinked, not
+    followed. True when a folder (or link) was removed."""
+    try:
+        folder = Path(job["log_path"]).parent
+    except (KeyError, TypeError):
+        return False
+    if folder.name != job.get("id") or folder.parent.name != ".jobs":
+        return False
+    try:
+        if folder.is_symlink():
+            folder.unlink()
+            return True
+        if not folder.is_dir():
+            return False
+        shutil.rmtree(folder)
+        return True
+    except OSError as e:
+        logger.warning("could not remove log folder of job %s: %s", str(job.get("id"))[:12], type(e).__name__)
+        return False
+
+
+def prune_job_tombstones(max_age_s: int = JOB_TOMBSTONE_TTL_S) -> int:
+    """Delete job rows a session delete left behind once they are older than
+    `max_age_s`: a final state, no session row, and finished (or, with no
+    finish time, started) before the cutoff. Their log folder goes too if
+    one somehow remains. Never a running row (the reconcile owns those) and
+    never a row whose session exists. Returns rows deleted. Never raises."""
+    from datetime import timedelta
+
+    from db import models as db
+
+    try:
+        cutoff = (datetime.now(timezone.utc) - timedelta(seconds=max_age_s)).isoformat()
+        rows = db.list_orphan_final_jobs(before=cutoff)
+        folders = sum(_remove_job_dir(r) for r in rows)
+        deleted = db.delete_orphan_final_jobs([r["id"] for r in rows])
+    except Exception as e:
+        logger.warning("job tombstone prune failed: %s", type(e).__name__)
+        return 0
+    if deleted:
+        logger.info(
+            "Job tombstones: removed %d row(s) of deleted sessions older than %dh (%d log folder(s))",
+            deleted,
+            max_age_s // 3600,
+            folders,
+        )
+    return deleted
+
+
 def _tail_lines(log_path: str, n: int) -> list[str]:
     try:
         with open(log_path, "rb") as fh:
@@ -554,6 +618,8 @@ def _format_job(job: dict, verbose: bool = False) -> str:
     if not verbose:
         return line
     line += "\n  " + _limit_text(job.get("deadline_s"))
+    if _log_removed(job):
+        return line + "\n  (log removed with its deleted session)"
     tail = _tail_lines(job["log_path"], _STATUS_TAIL_LINES)
     if tail:
         line += "\n  last output:\n" + "\n".join(f"    {t}" for t in tail)
@@ -787,6 +853,8 @@ def job_tail(job_id: str, offset: int = 0, _context: dict | None = None) -> str:
             data = fh.read(_LOG_READ_CAP)
             end = fh.seek(0, os.SEEK_END)
     except OSError:
+        if _log_removed(job):
+            return f"[{job_id}] state={job['state']} — its log was removed with its deleted session"
         return f"[{job_id}] state={job['state']} — no output yet"
     text = data.decode("utf-8", errors="replace")
     header = f"[{job_id}] state={job['state']} elapsed={_elapsed(job)} bytes {offset}-{offset + len(data)} of {end} [as of {_now_iso()[11:19]}Z]"
@@ -899,11 +967,15 @@ def kill_for_sessions(session_ids: list[str]) -> int:
     return stopped
 
 
-def stop_jobs_of_deleted(session_ids: list[str]) -> int:
+def stop_jobs_of_deleted(session_ids: list[str], keep_logs: set[str] | frozenset[str] = frozenset()) -> int:
     """The job step of every session delete: stop each session's jobs (rows
-    written `killed`). Logs one line per session that had jobs, without the
-    id for an incognito one. Returns how many jobs had processes signalled.
-    Never raises."""
+    written `killed`), then remove the log folder of every one of them. The
+    row stays as a short-lived record of how the job ended;
+    prune_job_tombstones removes it later. Sessions in `keep_logs` keep
+    their folders (the incognito purge removes those with everything else).
+    Logs one line per session that had jobs, without the id for an
+    incognito one. Returns how many jobs had processes signalled. Never
+    raises."""
     from db import models as db
 
     stopped = 0
@@ -912,12 +984,15 @@ def stop_jobs_of_deleted(session_ids: list[str]) -> int:
         stopped += signalled
         if not jobs:
             continue
+        removed = 0 if sid in keep_logs else sum(_remove_job_dir(j) for j in jobs)
         try:
             private = bool(db.incognito_root_of(sid))
         except Exception:
             private = True
         who = "an incognito session" if private else f"session {sid[:12]}"
-        logger.info("Deleted %s had %d job(s): %d stopped", who, len(jobs), signalled)
+        logger.info(
+            "Deleted %s had %d job(s): %d stopped, %d log folder(s) removed", who, len(jobs), signalled, removed
+        )
     return stopped
 
 

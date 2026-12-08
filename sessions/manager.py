@@ -1935,7 +1935,8 @@ class SessionManager:
             family: list[str] = list(ids)
             for sid in ids:
                 family.extend(db.descendant_ids(sid))
-            _stop_jobs(list(dict.fromkeys(family)))
+            # Log folders go now, rows later; incognito ones go in the purge.
+            _stop_jobs(list(dict.fromkeys(family)), keep_logs=private)
         except Exception as e:
             logger.warning("Job cleanup failed during delete: %s", type(e).__name__)
 

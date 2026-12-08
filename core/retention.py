@@ -23,7 +23,7 @@ from pathlib import Path
 
 from config import settings
 from core.pools import run_background
-from core.tools.builtin.jobs_tool import delete_session_and_jobs
+from core.tools.builtin.jobs_tool import delete_session_and_jobs, prune_job_tombstones
 from db import models as db
 
 logger = logging.getLogger("pernix.retention")
@@ -98,7 +98,9 @@ def prune_cron(
     age (so the last turn of every session stays inspectable) and drops
     anything older than the age cutoff beyond that floor.
 
-    Returns {"runs", "sessions", "state_log"} counts.
+    Job rows that deleted sessions left behind go after a day (see
+    jobs_tool.prune_job_tombstones). Returns {"runs", "sessions",
+    "state_log", "job_tombstones"} counts.
     """
     # Digest before delete: cron sessions die at 7 days with no summary
     # backfill — a failed overnight job's transcript was simply gone.
@@ -122,6 +124,8 @@ def prune_cron(
         "state_log": db.prune_state_log(
             max_age_days=state_log_max_age_days, keep_per_session=state_log_keep_per_session
         ),
+        # The job rows deleted sessions leave as a record, after a day.
+        "job_tombstones": prune_job_tombstones(),
     }
 
 
