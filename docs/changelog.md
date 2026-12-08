@@ -40,6 +40,28 @@ upgrade**. See [upgrade.md](upgrade.md#upgrading-to-352).
   RLM runs and workers are capped correctly; turn records are exact.
 - **Daily workspace hygiene** trims old kernel snapshots, scratch folders,
   stale venvs and caches, and the Storage tab shows the workspace size.
+- **Long work is no longer cut by fixed limits.** The per-session time
+  limit is gone. The tool-round limit is now a progress check every 500
+  rounds that healthy work passes, with a hard stop at 5,000 rounds a turn.
+  One shell command may run for up to 2 hours, background jobs have no
+  default time limit, terminals stay open while they print, a parent waits
+  up to 24 hours for its workers, and an RLM run gets one hour of model time
+  (two with queueing). Stop and a new message always work.
+- **Settings is shorter and stricter.** Limits sit in an "Advanced" fold,
+  a "Changed from default" filter shows what you changed, and the
+  OpenAI-compatible model list has an editor. 44 settings nobody tuned are
+  now fixed values, listed in [internals/limits.md](internals/limits.md).
+  An invalid value is refused with a message instead of being dropped, and
+  three security keys (`mcp_stdio_enabled`, `trust_local_requests`,
+  `cors_origins`) can only be changed in `data/settings.json`.
+- **Your saved settings are kept.** On first start, only a value still equal
+  to an old default moves to the new one (`max_tool_rounds`,
+  `shell_timeout`, `rlm_timeout_seconds`). The check-retry settings are
+  renamed `check_max_retries` and `check_max_retries_worker`; saved values
+  carry over. See [upgrade.md](upgrade.md#limits-and-timeouts).
+- **Changes that apply at once.** The command, MCP call and RLM run limits
+  take effect on the next call without a restart; deleting a session stops
+  its background jobs.
 
 ## v3.5.1 — 2026-12-05
 

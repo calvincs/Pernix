@@ -8,17 +8,22 @@ first-start cleanup that deletes `data/canaries/`, `data/eval/grader/`,
 `data/adaptive/`, `data/workspace/.canary-serve/` and
 `data/workspace/dreams/DREAM-*.md`. New settings: `auto_backup_failover`
 (false), `reasoning_effort_tool_rounds` (""), `view_prune_prior_turns`
-(true), `thinking_echo_keep_rows` (12), `thinking_echo_max_chars` (120000),
-`jobs_finish_notice` (true), `jobs_status_max_wait_s` (600),
-`workspace_scratch_dirs`, `workspace_scratch_retention_days` (14),
-`workspace_stale_venv_days` (7), `workspace_cache_max_mb` (4096),
-`workspace_alert_gb` (75), `kernel_snapshot_retention_days` (30),
-`legacy_backups_auto_rotate` (true). `view_prune_pressure` default 0.4.
-Removed settings: every `reflect_*` key except `reflect_max_retries` and
-`reflect_max_retries_worker`, `grader_holdout_*`, `gates_enabled`,
-`canary_*`, `canaries_dir`, `dream_validation_replays_per_day`,
-`dream_report_interval_days`, `dream_rlm_probe*`. Removed API: `/api/canary/*`,
-`/api/trust`, `/api/sessions/{id}/gates`. See docs/upgrade.md.
+(true), `jobs_finish_notice` (true), `workspace_scratch_dirs` (""),
+`workspace_scratch_retention_days` (14), `workspace_stale_venv_days` (7),
+`workspace_cache_max_mb` (4096), `workspace_alert_gb` (75),
+`legacy_backups_auto_rotate` (true), `settings_version` (1).
+`view_prune_pressure` default 0.4; `max_tool_rounds` 500, `shell_timeout`
+600, `rlm_timeout_seconds` 3600 (a saved value moves only if it equals the
+old default). Renamed: `reflect_max_retries` and
+`reflect_max_retries_worker` to `check_max_retries` and
+`check_max_retries_worker` (old names read until 3.5.3).
+Removed settings: every other `reflect_*` key, `grader_holdout_*`,
+`gates_enabled`, `canary_*`, `canaries_dir`,
+`dream_validation_replays_per_day`, `dream_report_interval_days`,
+`dream_rlm_probe*`, `llm_session_timeout`, and 43 limits that are now
+constants (table in docs/upgrade.md, values in docs/internals/limits.md).
+Removed API: `/api/canary/*`, `/api/trust`, `/api/sessions/{id}/gates`.
+See docs/upgrade.md.
 
 - Failover. Automatic failover to the Backup model needs
   `auto_backup_failover` (off by default); a slot-wait timeout never fails
@@ -57,6 +62,32 @@ Removed settings: every `reflect_*` key except `reflect_max_retries` and
   estimate learns each model's error; background jobs announce their
   finish and `job_status` can wait.
 - Daily workspace hygiene and `data/.backups` rotation.
+- Limits. The session clock (`llm_session_timeout`) is deleted; slot waits
+  have no limit. `max_tool_rounds` is a renewing checkpoint under
+  `MAX_ROUNDS_PER_TURN` = 5000; `round_cap_auto_continue` is gone. Bash:
+  `BASH_MAX_TIMEOUT` 7200. Jobs: no default limit, 7-day maximum, killed on
+  session delete. Terminals: no lifetime cap, idle counts output. Worker
+  wait: `WORKER_WAIT_CEILING_S` 86400, `WORKER_STALL_S` 3600. Queue:
+  `MAX_PENDING_MESSAGES` 50. RLM: one run clock, queue credit capped at
+  3600 s, `RLM_MAX_ITERATIONS` 500, sub-call concurrency from provider
+  capacity (max 4), clock endings recorded as `timeout`, child stubs follow
+  the run's hard deadline. Kernel: cap `max(3, max_concurrent_workers + 2)`,
+  eviction only for `idle_ready` sessions. Dispatch timeouts for bash,
+  `job_status`, MCP tools and `rlm_process` are read at call time.
+- Settings. `settings_version` and a one-time default migration;
+  `POST /api/settings` validates every key first and returns 400 on an
+  invalid or locked key; locked: `mcp_stdio_enabled`,
+  `trust_local_requests`, `cors_origins`; `vapid_private_key` redacted from
+  `GET /api/settings`; schema publishes `restart_kind` and `locked`; a
+  cleared `embedding_fallback_model` or `workspace_scratch_dirs` survives a
+  restart; higher ceilings for six limits. Settings page: Advanced folds,
+  "Changed from default" filter, OpenAI-compatible model editor.
+- Names. Retry reason `check-retry`; events `check.exhausted` and
+  `check.circuit_breaker`; `TurnState.retry_*`; `/turns` sends `retry_count`
+  (and `reflect_count` until 3.5.3). Old names are still accepted on read.
+- Sessions. One transition helper (`_go`) and one cancel-completion helper;
+  a rejected transition no longer runs the step after it; a message whose
+  turn could not start is requeued.
 
 ## v3.5.1 — 2026-12-05
 

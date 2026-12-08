@@ -54,8 +54,8 @@ startup, followed by a cleanup of files the removed features left behind (see
   `data/.backups`. New settings: `workspace_scratch_dirs`,
   `workspace_scratch_retention_days`, `workspace_stale_venv_days`,
   `workspace_cache_max_mb`, `workspace_alert_gb`,
-  `kernel_snapshot_retention_days`, `legacy_backups_auto_rotate`; `0` (or
-  `false`) turns a rule off.
+  `legacy_backups_auto_rotate`; `0` (or `false`) turns a rule off. The
+  30-day kernel snapshot window is fixed, not a setting.
 - **Harness fixes, no action needed.** A message you send to a parent that is
   waiting on workers runs at once, and a scheduled or worker message waits for
   the resume instead of interjecting. The worker-wait timeout measures the
@@ -70,9 +70,8 @@ startup, followed by a cleanup of files the removed features left behind (see
   fails gives its slot back. A turn record now covers exactly one turn: it
   ends at the next real user message, and a resumed task's metrics leave out
   the turns that interjected. New settings: `reasoning_effort_tool_rounds`
-  (effort for rounds after the first, empty = off), `view_prune_prior_turns`,
-  `thinking_echo_keep_rows`, `thinking_echo_max_chars`, `jobs_finish_notice`
-  and `jobs_status_max_wait_s`; `view_prune_pressure` default 0.5 to 0.4.
+  (effort for rounds after the first, empty = off), `view_prune_prior_turns`
+  and `jobs_finish_notice`; `view_prune_pressure` default 0.5 to 0.4.
 
 ### Reflect grade, gates and canaries removed
 
@@ -199,6 +198,64 @@ its first start on the new version.
   are gone.
 - **Not removed:** `data/telos/` and `data/candor/` (yours to delete), and
   the `workflow_runs` table.
+
+### Limits and timeouts
+
+Read this if you run long tasks, workers or background jobs. Stop and a new
+message always work, whatever a limit says. A goal can still carry its own
+time and token budget.
+
+- **The per-session time limit is gone.** `llm_session_timeout` and the
+  clock behind it are removed (it was off by default). A saved non-zero
+  value logs one warning at startup that points to goal time budgets, and
+  the key is dropped at the next save. Waiting for a free model slot has no
+  time limit.
+- **Tool rounds are a progress check, not a cap.** After every
+  `max_tool_rounds` rounds (default now 500, shown in Settings as "Progress
+  check every (steps)") a turn that is still doing tool work, has no error,
+  is not stuck and has no message waiting gets a fresh window. There is no
+  count of renewals; `round_cap_auto_continue` is gone. One turn ends at
+  5,000 rounds whatever happens.
+- **Shell commands.** The default limit is 600 seconds and the agent may ask
+  for up to 2 hours for one command (was 30 minutes). A change to
+  `shell_timeout`, to an MCP server's call timeout or to the RLM run limit
+  now takes effect on the next call, without a restart.
+- **Background jobs have no default time limit** (was 2 hours). A job runs
+  until it ends unless the agent asks for a limit, which may be up to 7
+  days. Deleting a session now stops its jobs and its workers' jobs;
+  archiving does not.
+- **Terminals have no lifetime limit** (was 4 hours). One is closed after 30
+  minutes with no tool call and no output; a program that keeps printing
+  stays open.
+- **A parent waits up to 24 hours for its workers** (was 4 hours). The
+  one-hour rule for a worker wave that shows no activity at all is
+  unchanged.
+- **RLM runs have one clock.** `rlm_timeout_seconds` (default now 3600)
+  applies to every run; the separate, lower limit for a run started by a
+  worker is gone. Time spent queued for a model slot is credited up to one
+  more hour, so a run at the default can last 2 hours at most. The run stops
+  at 500 root turns (a constant), sub-call concurrency follows the
+  provider's request slots (at most 4), and a run ended by its clock is
+  recorded as `timeout`, not `failed`.
+- **Kernels.** The number of live kernels follows the worker limit
+  (`max_concurrent_workers` + 2, at least 3). A kernel is only evicted at
+  that cap when its session is idle, so a worker that is scouting,
+  finishing or waiting keeps its variables.
+- **The message queue per session holds 50** (was 10).
+
+### Settings page
+
+- **Advanced.** Limits and tuning values sit in an "Advanced" fold in each
+  section. Searching opens a fold that holds a match.
+- **"Changed from default"** beside the search box shows only the fields you
+  have changed.
+- **OpenAI-compatible models** can be added and removed in Settings, like
+  the OpenRouter list.
+- **Restart badges and locked fields come from the server**, so the page and
+  the documentation name the same keys. Settings that need a restart: the
+  network and TLS keys, `cors_origins`, the two executor pool sizes, the
+  three "requests at once" fields, and the switches for goals, jobs,
+  terminals, RLM, the session kernel, the browser and web search.
 
 ### Settings: version, new defaults, locks and errors
 
