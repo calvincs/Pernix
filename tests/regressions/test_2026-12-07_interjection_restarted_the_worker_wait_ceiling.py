@@ -26,7 +26,8 @@ from sessions.manager import _WORKER_TIMEOUT_PREFIX, SessionManager
 from sessions.state_v2 import _set_state
 
 S = sv2.SessionStateV2
-MAX_IDLE = 100  # stall threshold 200 s, ceiling 800 s
+MAX_IDLE = 100
+STALL_S = 200  # the stall threshold; the ceiling is 4x it (800 s)
 
 
 @pytest.fixture
@@ -35,6 +36,7 @@ def mgr(monkeypatch):
     monkeypatch.setattr("sessions.manager._manager", fresh)
     monkeypatch.setattr("sessions.manager.get_manager", lambda: fresh)
     monkeypatch.setattr(settings, "goals_enabled", False)
+    monkeypatch.setattr("sessions.manager.WORKER_STALL_S", STALL_S)
     monkeypatch.setattr(hooks, "_schedule_distill", lambda *a, **k: None)
 
     async def runner(*args, **kwargs):

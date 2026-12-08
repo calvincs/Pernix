@@ -523,6 +523,12 @@ def _slot_wait_seconds(session_id: str) -> float:
         return 0.0
 
 
+# A parked parent gives up on its workers when no watched worker has made
+# progress for this long (see worker_stall_seconds). Independent of the
+# reaper's idle limit.
+WORKER_STALL_S = 3600
+
+
 def worker_stall_seconds(w) -> float:
     """How long a resident worker has gone without progress.
 
@@ -5163,12 +5169,12 @@ class SessionManager:
                 # parent: a parked parent never touches itself, so its own
                 # idle time fired the timeout a fixed time after parking
                 # whatever the workers were doing. The stall rule fires when
-                # no watched worker has progressed for 2x max_idle; the
+                # no watched worker has progressed for WORKER_STALL_S; the
                 # ceiling bounds the whole park.
                 now_mono = time.monotonic()
                 if getattr(session, "_awaiting_workers_since", None) is None:
                     session._awaiting_workers_since = now_mono
-                workers_timeout = max_idle * 2
+                workers_timeout = WORKER_STALL_S
                 ceiling = _worker_wait_ceiling(workers_timeout)
                 waited = now_mono - session._awaiting_workers_since
                 resident = [w for w in (self.get(wid) for wid in watched) if w is not None]
