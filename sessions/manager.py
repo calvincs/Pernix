@@ -2623,7 +2623,13 @@ class SessionManager:
             )
             session.turn = _next_turn_state(session, continues_parked=_continues)
             session.turn.interjection = interjection
-            session._awaiting_workers_since = None
+            # A turn that continues the task ends the park. An interjection
+            # does not: the task is still parked behind it, and its wait
+            # ceiling keeps counting from the original park.
+            if not interjection:
+                session._awaiting_workers_since = None
+            elif session._awaiting_workers_since is None:
+                session._awaiting_workers_since = time.monotonic()
 
             # This turn's own execution options go on HERE — at the boundary of
             # the turn that owns them, not when their message was admitted. A
@@ -2830,6 +2836,10 @@ class SessionManager:
                     else:
                         result = EXEC_COMPLETED
                     execution.settle(result, error=session.error, termination_reason=termination)
+            if sv2._current_state(session) is not sv2.SessionStateV2.AWAITING_WORKERS:
+                # Not parked on workers any more, however the turn ended: a
+                # park time left behind would shorten the next park's ceiling.
+                session._awaiting_workers_since = None
             if sv2._current_state(session) is sv2.SessionStateV2.AWAITING_WORKERS:
                 # Re-parked after an interjection: a message queued meanwhile
                 # (or a resume) is dispatched from the parked state.
@@ -3090,7 +3100,10 @@ class SessionManager:
                         sv2.SessionStateV2.AWAITING_WORKERS,
                         "workers-still-pending",
                     )
-                    session._awaiting_workers_since = None
+                    # The same park goes on: its start time is kept, so a
+                    # run of interjections cannot push the ceiling out.
+                    if session._awaiting_workers_since is None:
+                        session._awaiting_workers_since = time.monotonic()
                     _reparked = True
                 except Exception as _e:
                     logger.error("Workers-still-pending transition failed: %s", _e)
@@ -3111,6 +3124,9 @@ class SessionManager:
             sv2.SessionStateV2.AWAITING_WORKERS,
         ):
             _park_leg(session)
+            if sv2._current_state(session) is sv2.SessionStateV2.AWAITING_WORKERS:
+                # A new park (await_workers with suspend): its wait starts now.
+                session._awaiting_workers_since = time.monotonic()
 
         # Clear the turn-scoped user-msg id; the next turn will set its own.
         # Capture it first — the sweep uses it to exclude the just-completed

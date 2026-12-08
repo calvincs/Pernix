@@ -335,8 +335,10 @@ class AgentSession:
     # callback then finds the worker unwatched; this is how it knows the
     # purge already counted it, so it does not ask for a second resume.
     _purged_watch_at: dict = field(default_factory=dict)
-    # time.monotonic() when the reaper first saw this session parked in
-    # AWAITING_WORKERS. Measures the worker-wait ceiling; None when not parked.
+    # time.monotonic() when this session parked in AWAITING_WORKERS (set by
+    # the turn that parked; by the reaper after a restart). Measures the
+    # worker-wait ceiling. An interjection keeps it: the ceiling counts from
+    # the original park. None when not parked.
     _awaiting_workers_since: float | None = None
     # time.monotonic() when the last turn rooted in a user row started. A
     # queued worker-timeout note older than this was answered by that turn.
