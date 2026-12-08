@@ -429,12 +429,18 @@ class TestSemaphoreStatsAPI:
 
 
 @pytest.mark.asyncio
-async def test_delete_session_purges_scheduler_budget():
+async def test_delete_session_purges_scheduler_budget(monkeypatch):
     """remove() purged the scheduler; delete_session() did not, so the
     per-provider fairness map grew for the life of the process — and a
     recycled session id would inherit a stale last-served stamp."""
+    from core.llm import client as client_mod
     from core.llm.client import get_llm_client
     from sessions.manager import SessionManager
+
+    # A test that builds LLMClient under a stubbed ProviderRouter.__init__
+    # caches a hollow router in this process; start from real ones.
+    monkeypatch.setattr(client_mod, "_router", None)
+    monkeypatch.setattr(client_mod, "_client", None)
 
     mgr = SessionManager()
     sid = mgr.create_session(title="Budget Purge")
