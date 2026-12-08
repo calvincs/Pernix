@@ -262,8 +262,12 @@ def write_post_mortem(
                     # not end it; anchoring on them once gave a 13-round
                     # turn tokens 0 and llm_calls 0. No such row means the
                     # turn is the newest one: the row is written at turn
-                    # close, so "now" is its end.
-                    _t1 = db.turn_end_bound(session_id, int(_metrics_root)) or ""
+                    # close, so "now" is its end. The bound is looked up
+                    # from the LAST leg's own row: a resume row is stored as
+                    # a plain user row, so looking from the first leg's root
+                    # stopped at it and left the finishing leg out.
+                    _last_leg = max(int(_metrics_root), int(turn_user_msg_id or 0))
+                    _t1 = db.turn_end_bound(session_id, _last_leg) or ""
                     _usage = db.session_token_usage_since(session_id, _t0, until_iso=_t1, until_exclusive=True)
                     _started = datetime.fromisoformat(_t0)
                     if _started.tzinfo is None:
