@@ -17,6 +17,7 @@ let _closeOverlay = null;  // teardown from a11y.js openOverlay()
 let _statusTimer = null;  // pending auto-clear of the footer status line
 let _original = {};  // snapshot of settings when modal opened
 let _models = [];    // [{id, valid: null|true|false, info: {}}]
+let _openaiModels = [];  // [{id}] — openai_models; no validate endpoint, so no marks
 let _availableModels = [];  // [{id, provider, ...}] from GET /api/models
 let _ollamaModels = [];     // [{name, size, family, parameter_size, quantization}]
 let _ollamaError = '';
@@ -1383,6 +1384,9 @@ function _revertField(key) {
     if (key === 'openrouter_models') {
         _models = (_original.openrouter_models || []).map(id => ({ id, valid: null, info: null }));
         renderModelList();
+    } else if (key === 'openai_models') {
+        _openaiModels = (_original.openai_models || []).map(id => ({ id, valid: null, info: null }));
+        renderModelList(null, 'openai');
     } else if (key === 'cors_origins') {
         const editor = document.getElementById('origins-editor');
         if (editor) editor.replaceWith(_buildOriginsEditor(_original.cors_origins || []));
@@ -1450,6 +1454,12 @@ function collectChanges() {
     const originalIds = (_original.openrouter_models || []);
     if (JSON.stringify(currentIds) !== JSON.stringify(originalIds)) {
         changes.openrouter_models = currentIds;
+    }
+    if (Object.prototype.hasOwnProperty.call(_original, 'openai_models')) {
+        const oaIds = _openaiModels.map(m => m.id);
+        if (JSON.stringify(oaIds) !== JSON.stringify(_original.openai_models || [])) {
+            changes.openai_models = oaIds;
+        }
     }
 
     // shell_env_mode / shell_env_denylist / shell_env_allowlist are deliberately
@@ -1590,6 +1600,31 @@ function buildModelsTab() {
 
     renderModelList(listEl);
 
+    // OpenAI-compatible model names. Listing them routes bare names to that
+    // server. Shown only when this server has the setting.
+    let openaiSection = null;
+    if (Object.prototype.hasOwnProperty.call(_original, 'openai_models')) {
+        const oaList = el('div', { class: 'or-model-list', id: 'oa-model-list' });
+        const oaInput = el('input', {
+            type: 'text',
+            class: 'or-model-input',
+            placeholder: 'e.g. the model name your server serves',
+            'aria-label': 'OpenAI-compatible model name to add',
+        });
+        const oaBtn = el('button', { class: 'btn btn-primary btn-sm' }, [text('Add')]);
+        oaBtn.addEventListener('click', () => addModel(oaInput, oaList, 'openai'));
+        oaInput.addEventListener('keydown', (e) => {
+            if (e.key === 'Enter') addModel(oaInput, oaList, 'openai');
+        });
+        openaiSection = el('div', { class: 'settings-section' }, [
+            el('h3', {}, [text('OpenAI-compatible Models')]),
+            el('p', { class: 'or-hint' }, [text('Model names served by the OpenAI-compatible server. Listing them makes them available for any model role and routes their bare names to that server.')]),
+            oaList,
+            el('div', { class: 'or-model-add' }, [oaInput, oaBtn]),
+        ]);
+        renderModelList(oaList, 'openai');
+    }
+
     // Model role selects
     const selectFields = MODEL_SELECT_FIELDS.map(f => buildField(f, _original[f.key]));
     const selectSection = el('div', { class: 'settings-section' }, [
@@ -1598,26 +1633,41 @@ function buildModelsTab() {
         ...selectFields,
     ]);
 
-    return el('div', {}, [selectSection, buildOllamaSection(), container]);
+    return el('div', {}, [selectSection, buildOllamaSection(), container, ...(openaiSection ? [openaiSection] : [])]);
 }
 
-function renderModelList(listEl) {
-    if (!listEl) listEl = document.getElementById('or-model-list');
+// The two curated model lists share one editor. Only OpenRouter has a
+// validate endpoint, so only its rows carry a status mark and pricing.
+const MODEL_LISTS = {
+    openrouter: { listId: 'or-model-list', empty: 'No OpenRouter models configured', validate: true },
+    openai: { listId: 'oa-model-list', empty: 'No OpenAI-compatible models listed', validate: false },
+};
+
+function _modelListState(kind) {
+    return kind === 'openai' ? _openaiModels : _models;
+}
+
+function renderModelList(listEl, kind = 'openrouter') {
+    const spec = MODEL_LISTS[kind];
+    const models = _modelListState(kind);
+    if (!listEl) listEl = document.getElementById(spec.listId);
     if (!listEl) return;
     clear(listEl);
 
-    if (_models.length === 0) {
-        listEl.appendChild(el('div', { class: 'or-empty' }, [text('No OpenRouter models configured')]));
+    if (models.length === 0) {
+        listEl.appendChild(el('div', { class: 'or-empty' }, [text(spec.empty)]));
         return;
     }
 
-    for (let i = 0; i < _models.length; i++) {
-        const m = _models[i];
+    for (let i = 0; i < models.length; i++) {
+        const m = models[i];
         const idx = i;
 
         // Status indicator
-        let statusEl;
-        if (m.valid === null) {
+        let statusEl = null;
+        if (!spec.validate) {
+            // No validate endpoint for this list: no mark at all.
+        } else if (m.valid === null) {
             statusEl = el('span', { class: 'or-status checking' }, [text('\u2022')]);
         } else if (m.valid) {
             statusEl = el('span', { class: 'or-status valid' }, [text('\u2713')]);
@@ -1640,12 +1690,12 @@ function renderModelList(listEl) {
             class: 'or-remove', title: 'Remove', 'aria-label': `Remove the model ${m.id}`,
         }, [text('\u00d7')]);
         removeBtn.addEventListener('click', () => {
-            _models.splice(idx, 1);
-            renderModelList(listEl);
+            models.splice(idx, 1);
+            renderModelList(listEl, kind);
         });
 
         const item = el('div', { class: 'or-model-item' }, [
-            statusEl,
+            ...(statusEl ? [statusEl] : []),
             el('span', { class: 'or-model-id' }, [text(m.id)]),
             ...(infoText ? [el('span', { class: 'or-model-info' }, [text(infoText)])] : []),
             removeBtn,
@@ -1654,19 +1704,20 @@ function renderModelList(listEl) {
     }
 }
 
-function addModel(inputEl, listEl) {
+function addModel(inputEl, listEl, kind = 'openrouter') {
+    const models = _modelListState(kind);
     const id = inputEl.value.trim();
     if (!id) return;
-    if (_models.some(m => m.id === id)) {
+    if (models.some(m => m.id === id)) {
         inputEl.style.borderColor = 'var(--error)';
         setTimeout(() => { inputEl.style.borderColor = ''; }, 1500);
         return;
     }
 
-    _models.push({ id, valid: null, info: null });
+    models.push({ id, valid: null, info: null });
     inputEl.value = '';
-    renderModelList(listEl);
-    validateModel(_models.length - 1, listEl);
+    renderModelList(listEl, kind);
+    if (MODEL_LISTS[kind].validate) validateModel(models.length - 1, listEl);
 }
 
 async function validateModel(index, listEl) {
@@ -3970,6 +4021,8 @@ export async function openSettings(opts = {}) {
     // Initialize model list from settings
     const modelIds = settings.openrouter_models || [];
     _models = (Array.isArray(modelIds) ? modelIds : []).map(id => ({ id, valid: null, info: null }));
+    const oaIds = settings.openai_models;
+    _openaiModels = (Array.isArray(oaIds) ? oaIds : []).map(id => ({ id, valid: null, info: null }));
 
     const { tabBar, contents } = buildTabs(settings);
     const statusEl = el('span', { class: 'save-status', role: 'status' });
@@ -4073,8 +4126,8 @@ export async function openSettings(opts = {}) {
                         // config on this instead of holding stale state.
                         window.dispatchEvent(new CustomEvent('pernix:settings-saved', { detail: { saved } }));
 
-                        // If openrouter_models changed, refresh model dropdowns
-                        if (accepted.has('openrouter_models')) {
+                        // If a curated model list changed, refresh model dropdowns
+                        if (accepted.has('openrouter_models') || accepted.has('openai_models')) {
                             try {
                                 const m = await get('/api/models');
                                 _availableModels = (m.models || []).sort((a, b) => a.id.localeCompare(b.id));
@@ -4191,6 +4244,7 @@ export async function closeSettings() {
         _overlay = null;
     }
     _models = [];
+    _openaiModels = [];
     _availableModels = [];
     _envVarNames = [];
     _envDenylist = [];
