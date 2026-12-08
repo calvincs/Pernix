@@ -3627,6 +3627,31 @@ async function buildSecurityTab(settings) {
 // ---------------------------------------------------------------------------
 
 let _searchQuery = '';
+let _changedOnly = false;  // the "Changed from default" box beside the search
+
+// Never offered by the "Changed from default" filter: the push keys are
+// generated per install, and the curated model lists may be filled from the
+// environment, so "not the default" says nothing about a choice made here.
+// Write-only and API-key rows are skipped by type (the server redacts them).
+const CHANGED_FILTER_EXCLUDED = new Set([
+    'vapid_private_key',
+    'vapid_public_key',
+    'vapid_subject',
+    'openrouter_models',
+    'openai_models',
+]);
+
+/** Does this row hold a value other than the server's default? */
+function _rowChanged(row) {
+    const key = row.dataset.key;
+    if (!key || CHANGED_FILTER_EXCLUDED.has(key)) return false;
+    const field = allSettingFields().find(f => f.key === key);
+    if (!field || _UNPUBLISHED_TYPES.has(field.type)) return false;
+    const rec = _schemaFor(key);
+    const input = document.getElementById(`setting-${key}`);
+    if (!rec || !input) return false;
+    return !_isAtDefault(field, rec, input);
+}
 
 function _sectionTitle(section) {
     const h3 = section.querySelector('h3');
@@ -3665,16 +3690,17 @@ function _applySettingsFilter(query) {
     if (!card || !body) return;
 
     const q = query.trim().toLowerCase();
-    card.classList.toggle('settings-search-active', !!q);
+    const active = !!q || _changedOnly;
+    card.classList.toggle('settings-search-active', active);
     // The result set is a different document; keeping the old offset lands the
     // user in the middle of it (or past its end) with no visible matches.
     if (changed) body.scrollTop = 0;
 
     const countEl = document.getElementById('settings-search-count');
     const sections = body.querySelectorAll('.settings-section');
-    _filterStrayBlocks(body, !!q);
+    _filterStrayBlocks(body, active);
 
-    if (!q) {
+    if (!active) {
         for (const section of sections) {
             section.classList.remove('filtered-out');
             for (const row of section.querySelectorAll('.setting-row')) row.classList.remove('filtered-out');
@@ -3687,21 +3713,22 @@ function _applySettingsFilter(query) {
     let rowHits = 0;
     let sectionHits = 0;
     for (const section of sections) {
-        const titleHit = _sectionTitle(section).toLowerCase().includes(q);
+        const titleHit = !!q && _sectionTitle(section).toLowerCase().includes(q);
         let hitsHere = 0;
         const ownHits = new Set();
         for (const row of section.querySelectorAll('.setting-row')) {
             // Rows a conditional already hid (voice engine, SSL mode, network
             // off) stay hidden — the filter must not resurrect them.
             if (row.style.display === 'none') continue;
-            const own = `${row.dataset.key || ''} ${row.textContent}`.toLowerCase().includes(q);
-            const hit = titleHit || own;
+            const own = !q || `${row.dataset.key || ''} ${row.textContent}`.toLowerCase().includes(q);
+            const hit = (titleHit || own) && (!_changedOnly || _rowChanged(row));
             row.classList.toggle('filtered-out', !hit);
             if (hit) hitsHere++;
-            if (own) ownHits.add(row);
+            if (hit && own) ownHits.add(row);
         }
         _foldFilter(section, ownHits);
-        const show = titleHit || hitsHere > 0;
+        // With "Changed from default" on, a title hit alone shows nothing.
+        const show = (titleHit && !_changedOnly) || hitsHere > 0;
         section.classList.toggle('filtered-out', !show);
         if (show) sectionHits++;
         rowHits += hitsHere;
@@ -3762,7 +3789,18 @@ function buildSearchBar() {
         'aria-live': 'polite',
     });
     input.addEventListener('input', () => _applySettingsFilter(input.value));
-    return el('div', { class: 'settings-search' }, [input, count]);
+    const changed = el('input', { type: 'checkbox', id: 'settings-changed-only' });
+    changed.checked = _changedOnly;
+    changed.addEventListener('change', () => {
+        _changedOnly = changed.checked;
+        _applySettingsFilter(input.value);
+    });
+    const changedLabel = el('label', {
+        class: 'settings-changed-toggle',
+        for: 'settings-changed-only',
+        title: 'Show only the settings whose value differs from the default.',
+    }, [changed, text('Changed from default')]);
+    return el('div', { class: 'settings-search' }, [input, changedLabel, count]);
 }
 
 // One "General" tab held twenty-one sections; four specialist tabs held the
@@ -4252,6 +4290,7 @@ export async function closeSettings() {
     _corsOrigins = [];
     _restartRequired = false;
     _searchQuery = '';
+    _changedOnly = false;
     _schema = {};
     _invalidKeys.clear();
     clearTimeout(_statusTimer);

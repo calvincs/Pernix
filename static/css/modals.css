@@ -244,6 +244,17 @@
     white-space: nowrap;
     flex-shrink: 0;
 }
+.settings-changed-toggle {
+    display: inline-flex;
+    align-items: center;
+    gap: var(--sp-1);
+    font-size: var(--text-xs);
+    color: var(--text-dim);
+    white-space: nowrap;
+    flex-shrink: 0;
+    cursor: pointer;
+}
+.settings-changed-toggle input { margin: 0; }
 .modal-card.settings-search-active .tab-bar { display: none; }
 .modal-card.settings-search-active .tab-content { display: block; }
 .modal-card .filtered-out { display: none !important; }
