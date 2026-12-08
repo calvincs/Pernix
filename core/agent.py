@@ -3171,12 +3171,15 @@ async def _grant_round_renewal(
     rounds_spent: int,
 ) -> None:
     """Open a fresh round window and tell the model what it actually has left."""
+    # A window holds max_tool_rounds - 1 tool rounds: its last slot is the
+    # tools-off wrap-up, and the renewal fires just before it.
+    fresh = max(1, settings.max_tool_rounds - 1)
     logger.info(
-        "Session %s: round checkpoint after %d round(s) — renewal %d (%d fresh rounds)",
+        "Session %s: round checkpoint after %d completed round(s) — renewal %d (%d fresh rounds)",
         session_id,
         rounds_spent,
         granted,
-        settings.max_tool_rounds,
+        fresh,
     )
     # No renewal count any more: the window renews at every checkpoint while
     # tool work progresses, up to the per-turn ceiling.
@@ -3201,7 +3204,7 @@ async def _grant_round_renewal(
         db.add_message,
         session_id,
         "system",
-        f"[round budget renewed (checkpoint {granted}) — {settings.max_tool_rounds} "
+        f"[round budget renewed (checkpoint {granted}) — {fresh} "
         f"fresh tool rounds, granted because tool work is still progressing. Keep "
         f"working toward a finished task with verified state. {tail}{goal_hint}]",
     )
@@ -3210,7 +3213,7 @@ async def _grant_round_renewal(
             "type": "turn.round_renewal",
             "granted": granted,
             "authorized": granted,
-            "rounds": settings.max_tool_rounds,
+            "rounds": fresh,
             "rounds_spent": rounds_spent,
         }
     )

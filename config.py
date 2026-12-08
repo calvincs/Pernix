@@ -755,7 +755,7 @@ class Settings:
     # phone (low | normal | high | urgent). Agent questions always push.
     # The bell in the app still shows everything.
     push_urgency_floor: str = "normal"
-    vapid_private_key: str = ""  # EC P-256 PEM; auto-generated at first startup
+    vapid_private_key: str = ""  # EC P-256 raw scalar, base64url; auto-generated at first startup
     vapid_public_key: str = ""  # URL-safe base64; auto-generated at first startup
     vapid_subject: str = "mailto:admin@localhost"  # Identifies the push sender
     # Tiered notifications (core/notices.py). Every notification belongs to a

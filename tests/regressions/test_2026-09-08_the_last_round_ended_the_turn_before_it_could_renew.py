@@ -424,7 +424,7 @@ async def test_the_grant_copy_has_no_last_renewal(monkeypatch):
 
     await _agent._grant_round_renewal(session, "s1", granted=1, rounds_spent=39)
     text = written[-1]
-    assert "40 fresh tool rounds" in text
+    assert "39 fresh tool rounds" in text  # a window of 40 holds 39 tool rounds
     assert "LAST renewal" not in text
     assert "39 rounds spent this turn" in text
     assert events[-1]["type"] == "turn.round_renewal"
