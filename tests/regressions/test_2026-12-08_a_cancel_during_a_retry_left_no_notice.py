@@ -43,7 +43,7 @@ def _retrying(mgr, monkeypatch, **create):
     sv2.transition(session, S.PROCESSING, "scout-done")
     session.termination_reason = "complete"
     session.current_turn_user_msg_id = 123
-    session.turn.reflect_retry_requested = True
+    session.turn.retry_requested = True
 
     async def cancelled_retry(session, message, system_prompt):
         sv2.transition(session, S.SCOUTING, "reflect-retry")

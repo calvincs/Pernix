@@ -111,7 +111,7 @@ One record per turn, newest first, holding everything the agent produced inside 
     "turn_id": 17, "parent_turn_id": null, "retry_index": 0, "running": false,
     "started_at": "…", "ended_at": "…|null", "elapsed_ms": 115684,
     "termination_reason": "complete|null",
-    "reflect_count": 0, "compaction_count": 0,
+    "retry_count": 0, "reflect_count": 0, "compaction_count": 0,
     "phases":  [ {"state","started_at","ended_at|null","elapsed_ms","reason_in","reason_out|null"} ],
     "tool_calls": [ {"message_id","call_id","name","args_summary","latency_ms","was_error","started_at"} ],
     "scout":  {"approach","tools","tool_rationale","memory","model","scout_model",
@@ -136,7 +136,7 @@ One record per turn, newest first, holding everything the agent produced inside 
 
 **Messages are joined by time window**, not by `metadata.parent_user_msg_id`: that stamp names the turn root a row was written under, but `current_turn_user_msg_id` survives turns that never refresh it — on session `e058985e52df` one user message is stamped as the parent of four different turns — so keying on it collapses their work together. In the gap between two turns the discriminator is role: a `user` row there is the prompt that opened the next turn, everything else is the previous turn's post-hook tail.
 
-Malformed JSON in a message never fails the request. A scout, reflect or eval body that will not parse comes back as `{"raw": "<head of the content>"}`; a compaction summary that is prose rather than the usual fenced JSON block comes back as that text.
+Malformed JSON in a message never fails the request. A scout, reflect or eval body that will not parse comes back as `{"raw": "<head of the content>"}`; a compaction summary that is prose rather than the usual fenced JSON block comes back as that text. `reflect_count` is the old name of `retry_count`, sent as well until 3.5.3.
 
 `/state-log` and the message endpoints are unchanged — this is an additional view over the same rows.
 

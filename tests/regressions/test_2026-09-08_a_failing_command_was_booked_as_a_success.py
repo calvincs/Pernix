@@ -159,7 +159,7 @@ async def test_tool_health_records_a_working_tool(registry):
 
 
 def test_the_turn_summary_separates_a_failed_command_from_a_failed_tool():
-    turn = SimpleNamespace(tool_summary={}, tool_summary_attempts=[], reflect_count=0)
+    turn = SimpleNamespace(tool_summary={}, tool_summary_attempts=[], retry_count=0)
     failed_command = ToolExecutionResult(
         tool_name="bash",
         content="[cwd: .] [exit: 1]\n1 failed",
@@ -195,7 +195,7 @@ async def _record(result, *, stuck, tool_failures, registry):
     """Drive the real round-accounting pass over one tool result."""
     session = SimpleNamespace(
         emit_event=lambda payload: None,
-        turn=SimpleNamespace(tool_summary={}, tool_summary_attempts=[], reflect_count=0),
+        turn=SimpleNamespace(tool_summary={}, tool_summary_attempts=[], retry_count=0),
     )
     gate = _ToolCallGate(
         registry=registry,

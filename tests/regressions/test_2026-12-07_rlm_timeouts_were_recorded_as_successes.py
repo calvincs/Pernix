@@ -43,7 +43,7 @@ async def _run(registry):
 
 
 def _turn():
-    return SimpleNamespace(tool_summary={}, tool_summary_attempts=[], reflect_count=0)
+    return SimpleNamespace(tool_summary={}, tool_summary_attempts=[], retry_count=0)
 
 
 @pytest.mark.parametrize("status", ["timeout", "failed", "budget_exhausted"])

@@ -204,11 +204,11 @@ def _build_retry_directive(session) -> str:
     """Collect this turn's corrective signal — the text a retry must react to.
 
     One producer: a failing worker check writes its text to
-    session.turn.reflect_lessons.
+    session.turn.retry_lessons.
 
     Returns "" for a normal (non-retry) turn.
     """
-    return (session.turn.reflect_lessons or "").strip()
+    return (session.turn.retry_lessons or "").strip()
 
 
 # The states whose exit routes through _map_termination_to_v2_reason: the
@@ -2522,7 +2522,7 @@ class SessionManager:
             # _resume_from_workers (synthesis turn after AWAITING_WORKERS)
             # can race with the suspended turn's finally block that's
             # still settling post-hooks on a separate task. If reflect on
-            # the suspended truncated transcript sets reflect_retry_requested
+            # the suspended truncated transcript sets retry_requested
             # AFTER _resume_from_workers' lock-protected reset, the stale
             # True leaks into this fresh turn and causes a spurious retry
             # despite reflect=pass.
@@ -2850,7 +2850,7 @@ class SessionManager:
             )
 
         # Post-hooks + Reflect retry loop (same control flow as before)
-        reflect_retry_cap = (
+        retry_cap = (
             settings.check_max_retries_worker if session.session_type == "worker" else settings.check_max_retries
         )
         try:
@@ -2859,13 +2859,13 @@ class SessionManager:
 
                 # A user message queued mid-reflect pre-empts any retry (user
                 # work takes priority) and the next turn deliberately clears
-                # reflect_lessons. Don't let the failed-verification signal
+                # retry_lessons. Don't let the failed-verification signal
                 # vanish silently: drop the retry here with a transcript-
                 # visible notice ("notice" rows are filtered from LLM context
                 # by the compiler, so nothing leaks into the next turn).
                 _turn = session.turn
-                if _turn.reflect_retry_requested and session.pending_messages:
-                    _turn.reflect_retry_requested = False
+                if _turn.retry_requested and session.pending_messages:
+                    _turn.retry_requested = False
                     try:
                         db.add_message(
                             session.session_id,
@@ -2882,13 +2882,13 @@ class SessionManager:
 
                 in_finalizing = sv2._current_state(session) == sv2.SessionStateV2.FINALIZING
                 if (
-                    _turn.reflect_retry_requested
-                    and _turn.reflect_count < reflect_retry_cap
+                    _turn.retry_requested
+                    and _turn.retry_count < retry_cap
                     and not session.pending_messages
                     and in_finalizing
                 ):
-                    _turn.reflect_retry_requested = False
-                    logger.info("Reflect retry #%d for session %s", _turn.reflect_count, session.session_id)
+                    _turn.retry_requested = False
+                    logger.info("Check retry #%d for session %s", _turn.retry_count, session.session_id)
                     await self._run_agent_retry(session, message, system_prompt)
                     continue
                 break

@@ -219,10 +219,10 @@ async def test_a_failing_gate_requests_one_retry_without_a_model(mock_llm_client
     failing = CheckResult(name="tests", command="pytest -q", passed=False, exit_code=1, output_tail="2 failed")
     events = []
     await _apply_check_retry(sid, db.get_session(sid), obj, [failing], emit=events.append)
-    assert obj.turn.reflect_retry_requested is True and obj.turn.reflect_count == 1
-    assert "tests" in obj.turn.reflect_lessons
-    obj.turn.reflect_retry_requested = False
+    assert obj.turn.retry_requested is True and obj.turn.retry_count == 1
+    assert "tests" in obj.turn.retry_lessons
+    obj.turn.retry_requested = False
     await _apply_check_retry(sid, db.get_session(sid), obj, [failing], emit=events.append)
-    assert obj.turn.reflect_retry_requested is False
+    assert obj.turn.retry_requested is False
     assert [e["type"] for e in events] == ["reflect.retry", "reflect.exhausted"]
     assert mock_llm_client.call_count == 0

@@ -467,7 +467,7 @@ def transition(
             to_state=to.value,
             reason=reason if edge_ok else f"invariant-violation:{reason}",
             termination_reason=termination_reason.value if termination_reason else None,
-            reflect_count=int(_turn.reflect_count or 0),
+            retry_count=int(_turn.retry_count or 0),
             timestamp_ms=int(time.time() * 1000),
             elapsed_ms=elapsed,
             persist_state=True,

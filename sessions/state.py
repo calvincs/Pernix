@@ -78,8 +78,8 @@ class TurnState:
     Everything here used to live on AgentSession and be hand-reset in three
     separate places (prompt()'s fresh-turn path, _run_agent_safe's turn-start
     path, _resume_from_workers' direct-dispatch path). The three blocks had
-    drifted out of sync — reflect_count was cleared in all three, another
-    counter in only two — which is how a stale reflect_retry_requested once leaked across
+    drifted out of sync — retry_count was cleared in all three, another
+    counter in only two — which is how a stale retry_requested once leaked across
     a turn boundary and forced a spurious retry despite reflect=pass. Now a
     turn boundary is one assignment: `session.turn = TurnState()`.
 
@@ -88,9 +88,9 @@ class TurnState:
     from outside its class body, so the object's real shape was invisible from
     its definition. tests/test_state_machine_invariants.py pins that shut.
 
-    A retry (reflect-retry) is NOT a new turn: it re-enters the
+    A retry (check-retry) is NOT a new turn: it re-enters the
     agent via _run_agent_retry, which deliberately does not touch this object.
-    reflect_count and tool_summary accumulate across a turn's
+    retry_count and tool_summary accumulate across a turn's
     attempts on purpose — that accumulation is what bounds the retry ladder and
     what turn close records.
 
@@ -100,10 +100,10 @@ class TurnState:
     installed — see the comment in SessionManager._run_agent_safe.
     """
 
-    # --- Reflect (post-execution verification) ---
-    reflect_count: int = 0  # retries used this turn
-    reflect_lessons: str = ""  # lessons carried into the next attempt
-    reflect_retry_requested: bool = False
+    # --- Check retries (a failing gate or worker check re-runs the turn) ---
+    retry_count: int = 0  # retries used this turn
+    retry_lessons: str = ""  # lessons carried into the next attempt
+    retry_requested: bool = False
     # Tools mechanically disabled for the current retry attempt (reflect's
     # retry_without_tools effector). Enforced twice: removed from the schema in
     # core/agent.py, and refused in core/tools/executor.py.

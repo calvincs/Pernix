@@ -110,7 +110,7 @@ async def test_excluded_tool_removed_from_schema(monkeypatch):
 
 
 def test_breaker_ignores_previous_turn_post_mortems():
-    """Gate-fallback retries bump reflect_count without writing post-mortems,
+    """Gate-fallback retries bump retry_count without writing post-mortems,
     so the second row can be a PREVIOUS turn's — the turn anchor must keep
     the breaker from comparing across turns (polish review)."""
     sid = db.create_session(title="breaker-turn-scope")

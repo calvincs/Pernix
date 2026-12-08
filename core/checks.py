@@ -52,7 +52,7 @@ def failing(results: list[CheckResult]) -> list[CheckResult]:
 
 
 def format_retry_guidance(results: list[CheckResult]) -> str:
-    """Failure text carried to the retry attempt via turn.reflect_lessons — the
+    """Failure text carried to the retry attempt via turn.retry_lessons — the
     only channel the next attempt's scout message actually reads."""
     bad = failing(results)
     if not bad:

@@ -80,7 +80,7 @@ async def test_executor_does_not_count_unavailable_as_an_error():
 
 
 def test_record_tool_outcome_counts_unavailable_apart_from_failures():
-    turn = SimpleNamespace(tool_summary={}, tool_summary_attempts=[], reflect_count=0)
+    turn = SimpleNamespace(tool_summary={}, tool_summary_attempts=[], retry_count=0)
     unavailable = ToolExecutionResult(
         "ask_user", f"{UNAVAILABLE_PREFIX} no user present", False, 0, metadata={"unavailable": True}
     )

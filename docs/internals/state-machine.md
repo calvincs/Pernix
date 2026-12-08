@@ -116,7 +116,7 @@ they can emit are checked by test rather than discovered in production:
 
 Accepted transitions update `sessions.state_v2` and append the log in the same transaction. Memory and SSE advance only after commit; a persistence failure leaves the prior state intact.
 
-Table: `session_state_log` (append-only). Columns: `session_id, turn_id, parent_turn_id, retry_index, compaction_count, from_state, to_state, reason, termination_reason, reflect_count, timestamp_ms, elapsed_ms` (plus `eval_count`, a retired column nothing writes or reads).
+Table: `session_state_log` (append-only). Columns: `session_id, turn_id, parent_turn_id, retry_index, compaction_count, from_state, to_state, reason, termination_reason, reflect_count, timestamp_ms, elapsed_ms` (`reflect_count` holds the turn's check-retry count; Python reads it as `retry_count`, and the column keeps its old name. Plus `eval_count`, a retired column nothing writes or reads).
 
 - `turn_id` increments on `prompt-arrived`, `answer-received` and `workers-complete`. An answer turn gets `parent_turn_id = <previous turn_id>` so the UI can group multi-round dialogs.
 - `retry_index` increments on `reflect-retry`; all rows in a retry share the same `turn_id`.
@@ -147,7 +147,7 @@ Every one of these must also appear in `EVENT_TYPES` in `static/js/sse.js`: `Eve
 | `waiting_for_input` | Derived read-only property: `True` iff `state == AWAITING_USER` |
 | `cancel_requested` | Kept as cooperative bool signal (HTTP cancel endpoint sets it outside the lock) |
 | `pause_event` | Kept as asyncio primitive (also preserves a pending pause through COMPACTING) |
-| `reflect_retry_requested` | Kept as an internal post-hooks flag |
+| `retry_requested` | Kept as an internal post-hooks flag |
 | `has_background_tasks` | Kept (orthogonal — snooze/distill, not turn state) |
 | `termination_reason` | Kept, typed as `TerminationReason` enum, copied into state_log |
 
@@ -285,7 +285,7 @@ _run_agent_safe:                                  (manager.py:1260)
                               runs them in the shorter "superseded" form
                               → title, stale-question cleanup, distill,
                                 worker checks, turn close, check retry (sessions/hooks.py)
-        if reflect_retry_requested and count < cap and queue empty and still FINALIZING:
+        if retry_requested and count < cap and queue empty and still FINALIZING:
           _run_agent_retry()  → SCOUTING → PROCESSING → FINALIZING again  (manager.py:2008)
           continue
         break
@@ -304,7 +304,7 @@ _run_agent_safe:                                  (manager.py:1260)
 
 ### 1.4 Check retry: a retry-loop INSIDE the turn
 
-When a worker check fails, `_apply_check_retry()` (`sessions/hooks.py`) sets `reflect_retry_requested` and `_run_agent_retry()` re-enters `SCOUTING → PROCESSING → FINALIZING` **within the same user turn**, re-feeding the retry directive into the scout — the failing check's output (`_build_retry_directive()` in `sessions/manager.py`). Bounded by `check_max_retries` (or `check_max_retries_worker` for workers), plus a circuit breaker when the last two attempts failed identically. No model grades the turn; the LLM reflect grade was removed in 2026-12. Eval retries have their own independent budget (`_EVAL_MAX_RETRIES` in `manager.py`) with the same mechanic; since 3.2 removed the feature-eval loop nothing requests one. So a single user turn can cycle `FINALIZING → SCOUTING → PROCESSING → FINALIZING` up to `1 + check_max_retries` times before settling into `IDLE_READY`.
+When a worker check fails, `_apply_check_retry()` (`sessions/hooks.py`) sets `retry_requested` and `_run_agent_retry()` re-enters `SCOUTING → PROCESSING → FINALIZING` **within the same user turn**, re-feeding the retry directive into the scout — the failing check's output (`_build_retry_directive()` in `sessions/manager.py`). Bounded by `check_max_retries` (or `check_max_retries_worker` for workers), plus a circuit breaker when the last two attempts failed identically. No model grades the turn; the LLM reflect grade was removed in 2026-12. Eval retries have their own independent budget (`_EVAL_MAX_RETRIES` in `manager.py`) with the same mechanic; since 3.2 removed the feature-eval loop nothing requests one. So a single user turn can cycle `FINALIZING → SCOUTING → PROCESSING → FINALIZING` up to `1 + check_max_retries` times before settling into `IDLE_READY`.
 
 ### 1.5 Turn-close verdicts and how they manifest
 
@@ -441,7 +441,7 @@ Iterates in windows of `settings.max_tool_rounds` (default 500); when a window e
 - **Tools** — read-only discovery, 6 tools: `search_memory`, `search_sessions`, `search_skills`, `search_tools`, `read_skill_instructions`, `submit_report` (`core/scout/runner.py`)
 - **Budget** — `settings.scout_max_rounds` LLM rounds (default 1, clamped to `SCOUT_MAX_ROUNDS_CAP` = 6 by `_scout_max_rounds()`). The last round offers only `submit_report`, so at 1 round scout answers from the preloaded baseline with no search tools; above 1 the prompt states the budget and asks for `submit_report` by the second-to-last round
 - **Output** — `ScoutReport` with `recommended_tools`, `recommended_skills` (0-3), `approach_guidance`, `deliverables_plan`, optional `recommended_model`. SOUL.md/RULES.md/SESSIONS.md are NOT part of the report: the context compiler injects those files whole into the fixed prefix of every system prompt (`_build_agent_directives_block`) — scout reads them to shape its plan but never retypes them
-- **Caching** — report cached on `session.last_scout_report`; retries (a failing worker check) re-run scout with the retry directive (`reflect_lessons`) prepended
+- **Caching** — report cached on `session.last_scout_report`; retries (a failing worker check) re-run scout with the retry directive (`retry_lessons`) prepended
 
 ### 2.3 Tool routing (`core/tools/registry.py`, `core/extensions/`)
 
@@ -463,7 +463,7 @@ After the agent loop exits, `Manager._run_post_hooks()` runs — gated on `state
 3. **Distillation** scheduled, never awaited (it also writes `lesson` entries for evidenced tool failures)
 4. **Worker checks** for worker sessions (named deliverables, stated size budget)
 5. **Turn close** — one post-mortem, no model call, verdict `∈ {pass, retry, escalate, unchecked}` from worker checks and `termination_reason`; skipped for suspended (`AWAITING_USER`, `AWAITING_WORKERS`) and cancelled turns; the resuming turn records the task
-6. **Check retry** — a failing worker check sets `session.turn.reflect_retry_requested`; the caller runs another agent loop (capped by `check_max_retries`, or `check_max_retries_worker` for workers)
+6. **Check retry** — a failing worker check sets `session.turn.retry_requested`; the caller runs another agent loop (capped by `check_max_retries`, or `check_max_retries_worker` for workers)
    When a user message is already queued the hooks run with `superseded=True`: steps 1, 2 and 6 are skipped (a dropped retry leaves a notice), steps 3-5 still run, so the turn is recorded and the queued message starts without waiting on a model call.
 7. Back in `_finalize_turn`: restore model override if `switch_model` was called mid-turn (`manager.py:1655-1695`) — done AFTER all retries so retries run on the switched model, then transition FINALIZING→IDLE_READY and emit `turn.complete` (`manager.py:1722-1739`). `post_hooks_complete` is not set explicitly — it reads true the instant the state is IDLE_READY (§0.5).
 

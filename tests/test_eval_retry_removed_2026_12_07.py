@@ -23,7 +23,7 @@ REPO_ROOT = Path(__file__).resolve().parent.parent
 def test_the_turn_state_has_no_eval_fields():
     names = {f.name for f in dataclasses.fields(TurnState)}
     assert not {n for n in names if n.startswith("eval")}
-    assert {"reflect_count", "reflect_lessons", "reflect_retry_requested"} <= names
+    assert {"retry_count", "retry_lessons", "retry_requested"} <= names
 
 
 def test_the_state_machine_has_one_retry_edge():
@@ -51,7 +51,7 @@ def test_the_retry_directive_is_the_worker_check_lessons():
     mgr = SessionManager()
     session = mgr.get(mgr.create_session(title="t"))
     assert _build_retry_directive(session) == ""
-    session.turn.reflect_lessons = "  the named output file was never written \n"
+    session.turn.retry_lessons = "  the named output file was never written \n"
     assert _build_retry_directive(session) == "the named output file was never written"
 
 

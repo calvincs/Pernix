@@ -246,9 +246,9 @@ def test_turn_scoped_fields_do_not_live_on_the_session():
 
     fields = {f.name for f in dataclasses.fields(AgentSession)}
     moved = {
-        "reflect_count",
-        "reflect_lessons",
-        "reflect_retry_requested",
+        "retry_count",
+        "retry_lessons",
+        "retry_requested",
         "retry_excluded_tools",
         "last_tool_summary",
     }
@@ -267,7 +267,7 @@ def test_a_fresh_turnstate_is_the_only_turn_reset_in_the_manager():
     # just honoured, not clearing the turn.
     per_field = re.compile(
         r"\b(?:session|parent)\.(?:turn\.)?"
-        r"(?:reflect_count|reflect_lessons|reflect_retry_requested|"
+        r"(?:retry_count|retry_lessons|retry_requested|"
         r"retry_excluded_tools|tool_summary)\s*=\s*(?:0|\"\"|''|False|set\(\)|\{\})"
     )
     offenders = [f"{i}: {line.strip()}" for i, line in enumerate(src.splitlines(), 1) if per_field.search(line)]

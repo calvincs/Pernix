@@ -435,7 +435,7 @@ tl_log(
     t1 + 45 * SEC,
     elapsed_ms=5 * SEC,
     retry_index=1,
-    reflect_count=1,
+    retry_count=1,
 )
 tl_msg(
     tl_sid,
@@ -452,7 +452,7 @@ tl_log(
     t1 + 55 * SEC,
     elapsed_ms=10 * SEC,
     retry_index=1,
-    reflect_count=1,
+    retry_count=1,
 )
 tl_round(
     tl_sid,
@@ -470,7 +470,7 @@ tl_log(
     t1 + 95 * SEC,
     elapsed_ms=40 * SEC,
     retry_index=1,
-    reflect_count=1,
+    retry_count=1,
     termination_reason="complete",
 )
 tl_msg(
@@ -488,7 +488,7 @@ tl_log(
     t1 + 100 * SEC,
     elapsed_ms=5 * SEC,
     retry_index=1,
-    reflect_count=1,
+    retry_count=1,
 )
 
 # ---- turn 2: a compaction round trip. Phases 10/25/20/40/5 of 120s.
@@ -594,7 +594,7 @@ tl_log(
     "loop-complete",
     t3 + 64 * SEC,
     elapsed_ms=56 * SEC,
-    reflect_count=1,
+    retry_count=1,
     termination_reason="complete",
 )
 tl_msg(
@@ -618,7 +618,7 @@ tl_log(
     "turn-complete",
     t3 + 80 * SEC,
     elapsed_ms=16 * SEC,
-    reflect_count=1,
+    retry_count=1,
 )
 
 # --- notifications: one row per tier, a coalesced repeat, a dismissed row ------

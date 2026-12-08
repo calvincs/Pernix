@@ -151,14 +151,14 @@ def three_turns():
             }
         ),
     )
-    _log(sid, 1, "finalizing", "scouting", "reflect-retry", d, retry_index=1, reflect_count=1)
+    _log(sid, 1, "finalizing", "scouting", "reflect-retry", d, retry_index=1, retry_count=1)
     _msg(
         sid,
         "scout",
         d + SECOND,
         json.dumps({"type": "scout.done", "reused_prior": True, "tools": ["file_read"], "approach": "second attempt"}),
     )
-    _log(sid, 1, "scouting", "processing", "scout-done", e, retry_index=1, reflect_count=1)
+    _log(sid, 1, "scouting", "processing", "scout-done", e, retry_index=1, retry_count=1)
     _tool_round(
         sid,
         e + 2 * SECOND,
@@ -174,7 +174,7 @@ def three_turns():
         "loop-complete",
         f,
         retry_index=1,
-        reflect_count=1,
+        retry_count=1,
         termination_reason="complete",
     )
     _msg(
@@ -183,7 +183,7 @@ def three_turns():
         f + SECOND,
         json.dumps({"verdict": "pass", "reasoning": "delivered", "diagnostic": "", "what_worked": "the retry"}),
     )
-    _log(sid, 1, "finalizing", "idle_ready", "turn-complete", g, retry_index=1, reflect_count=1)
+    _log(sid, 1, "finalizing", "idle_ready", "turn-complete", g, retry_index=1, retry_count=1)
 
     # ---- turn 2 (compaction + eval gate) --------------------------------
     base2 = T1_START + 300 * SECOND
@@ -398,7 +398,7 @@ def test_reflect_is_the_retry_chain_in_order(three_turns):
     assert turn["reflect"][0]["diagnostic"] == "gave up early"
     assert turn["reflect"][1]["what_worked"] == "the retry"
     assert turn["retry_index"] == 1
-    assert turn["reflect_count"] == 1
+    assert turn["retry_count"] == 1
 
 
 def test_an_older_eval_row_is_counted_without_gate_detail(three_turns):
