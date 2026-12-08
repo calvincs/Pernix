@@ -25,6 +25,10 @@ let _ollamaLoading = false;
 // Settings the server refuses to change over the API (api/routers/health.py
 // _LOCKED_FIELDS). A POST carrying them is dropped without a word, so the
 // controls render read-only instead of pretending the edit took.
+//
+// The schema's `locked` flag is the authority (_isLocked); this set is only
+// the fallback for a server whose schema did not load or does not publish
+// the key (auth_token is redacted, so it never appears there).
 const LOCKED_KEYS = new Set([
     'shell_security_mode',
     'shell_allowlist',
@@ -36,7 +40,37 @@ const LOCKED_KEYS = new Set([
 ]);
 
 const LOCKED_NOTE = 'Edit-locked. The settings API rejects changes to this field so a prompt-injected '
-    + 'agent cannot widen its own sandbox through it. Change it in data/settings.json and restart.';
+    + 'agent cannot widen its own sandbox or access through it. Change it in data/settings.json and restart.';
+
+/** Is this key edit-locked? The server's schema says so when it publishes the
+ *  key; otherwise the hard-coded list above, which matches today's server. */
+function _isLocked(key) {
+    const rec = _schemaFor(key);
+    if (rec && typeof rec.locked === 'boolean') return rec.locked;
+    return LOCKED_KEYS.has(key);
+}
+
+// What the restart badge says, per kind of restart the schema reports
+// (`restart_kind`). The short clause leads; the second sentence says why.
+const RESTART_KIND_NOTES = {
+    server: 'Needs a server restart. Saving stores the value; the running server keeps the old one until then.',
+    router: 'Applies after a restart (provider slots). Saving stores the value; the running process keeps '
+        + 'its current slot count until the server restarts.',
+    tools: 'Applies after a restart (tool set). The runtime checks honour this immediately, but the '
+        + 'agent-facing tools only appear or disappear after a restart.',
+};
+
+/** The restart badge's text for a field, or '' for none. The schema's
+ *  `restart_kind` wins when published ('' = no restart); a server without it
+ *  falls back to the field's own `restart` prose. */
+function _restartNote(field) {
+    const rec = _schemaFor(field.key);
+    if (rec && typeof rec.restart_kind === 'string') {
+        if (!rec.restart_kind) return '';
+        return RESTART_KIND_NOTES[rec.restart_kind] || RESTART_KIND_NOTES.server;
+    }
+    return field.restart || '';
+}
 
 // The server only reports restart_required for the network group, but many
 // other values are read exactly once at startup — when the LLM router is
@@ -55,9 +89,14 @@ const RESTART_EXTRA_KEYS = new Set([
 ]);
 
 function restartKeys() {
-    const keys = new Set(RESTART_EXTRA_KEYS);
+    const keys = new Set();
+    for (const key of RESTART_EXTRA_KEYS) {
+        const rec = _schemaFor(key);
+        const kind = rec && typeof rec.restart_kind === 'string' ? rec.restart_kind : null;
+        if (kind !== '') keys.add(key);
+    }
     for (const field of allSettingFields()) {
-        if (field.restart) keys.add(field.key);
+        if (_restartNote(field)) keys.add(field.key);
     }
     return keys;
 }
@@ -962,7 +1001,8 @@ function _buildBadge(cls, label, tip) {
 // plain-language hint. Badges carry their explanation in `title` so the row
 // stays scannable and the detail is one hover/focus away.
 function _buildLabelCell(field) {
-    const { key, label, risk, restart, hint } = field;
+    const { key, label, risk, hint } = field;
+    const restart = _restartNote(field);
     const badges = [];
     if (risk === 'security') {
         badges.push(_buildBadge('badge-security', 'security',
@@ -971,7 +1011,7 @@ function _buildLabelCell(field) {
         badges.push(_buildBadge('badge-autonomy', 'autonomy',
             'Autonomy/spend: this lets the agent act or spend tokens without a human in the loop.'));
     }
-    if (LOCKED_KEYS.has(key)) badges.push(_buildBadge('badge-locked', 'locked', LOCKED_NOTE));
+    if (_isLocked(key)) badges.push(_buildBadge('badge-locked', 'locked', LOCKED_NOTE));
     if (restart) badges.push(_buildBadge('badge-restart', 'restart', restart));
 
     const children = [
@@ -1135,7 +1175,7 @@ function _validateNumber(field, input) {
 function _buildFieldMeta(field, input) {
     const rec = _schemaFor(field.key);
     if (!rec) return null;
-    const locked = LOCKED_KEYS.has(field.key);
+    const locked = _isLocked(field.key);
 
     const parts = [_defaultText(rec)];
     const range = _rangeText(field);
@@ -1187,7 +1227,7 @@ function _buildFieldMeta(field, input) {
 function buildField(field, value) {
     const { key, label, type, step, options, allowEmpty } = field;
     const { min, max } = _boundsFor(field);
-    const locked = LOCKED_KEYS.has(key);
+    const locked = _isLocked(key);
 
     let input;
     if (type === 'apikey') {
@@ -1350,7 +1390,7 @@ function collectChanges() {
         if (field.type === 'apikey') continue;  // handled separately
         // Locked fields render disabled; sending them would be a no-op the
         // server drops silently, which is exactly the lie we're removing.
-        if (LOCKED_KEYS.has(field.key)) continue;
+        if (_isLocked(field.key)) continue;
         if (field.type === 'certpath' || field.type === 'writeonly') {
             // Write-only: only a typed value is ever sent. There is no "clear"
             // path — update_settings rejects an empty string for any *_url
@@ -1383,6 +1423,7 @@ function collectChanges() {
     for (const field of MODEL_SELECT_FIELDS) {
         const input = document.getElementById(`setting-${field.key}`);
         if (!input) continue;
+        if (_isLocked(field.key)) continue;
         const value = field.type === 'bool' ? input.checked : input.value;
         if (value !== (field.type === 'bool' ? !!_original[field.key] : _original[field.key])) {
             changes[field.key] = value;
@@ -1400,8 +1441,8 @@ function collectChanges() {
     // absent: the settings API locks them, so posting them changed nothing and
     // reported success anyway. The Environment tab now renders them read-only.
 
-    // Include CORS origins if changed
-    if (JSON.stringify(_corsOrigins) !== JSON.stringify(_original.cors_origins || [])) {
+    // Include CORS origins if changed (never when the server locks them)
+    if (!_isLocked('cors_origins') && JSON.stringify(_corsOrigins) !== JSON.stringify(_original.cors_origins || [])) {
         changes.cors_origins = _corsOrigins;
     }
 
@@ -2085,7 +2126,8 @@ let _corsOrigins = [];
 
 function _buildOriginsEditor(origins) {
     _corsOrigins = [...origins];
-    const container = el('div', { id: 'origins-editor' });
+    const locked = _isLocked('cors_origins');
+    const container = el('div', { id: 'origins-editor', ...(locked ? { class: 'setting-locked' } : {}) });
 
     function render() {
         clear(container);
@@ -2110,7 +2152,8 @@ function _buildOriginsEditor(origins) {
                 _corsOrigins.splice(idx, 1);
                 render();
             });
-            row.append(label, removeBtn);
+            row.append(label);
+            if (!locked) row.append(removeBtn);
             list.append(row);
         }
 
@@ -2118,6 +2161,12 @@ function _buildOriginsEditor(origins) {
             list.append(el('span', {
                 style: 'font-family:var(--mono); font-size:var(--text-xs); color:var(--text-faint);',
             }, [text('No custom origins. Defaults to same-origin only.')]));
+        }
+
+        // Locked by the server: show the list, offer no edit, say why.
+        if (locked) {
+            container.append(list, el('span', { class: 'setting-locked-note' }, [text(LOCKED_NOTE)]));
+            return;
         }
 
         const addRow = el('div', { style: 'display:flex; gap:0.4rem;' });
