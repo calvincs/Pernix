@@ -1812,7 +1812,7 @@ def register(reg) -> None:
         },
         category="core",
         tags=["shell", "execute", "run", "command", "terminal", "bash", "git", "curl", "pip", "python", "node", "npm"],
-        timeout=settings.shell_timeout,
+        timeout=lambda: settings.shell_timeout,
         # bash's schema exposes a per-call `timeout` override; without a
         # matching max_timeout the executor's wait_for would cap every call at
         # shell_timeout and the override would be inert.

@@ -24,6 +24,7 @@ import pytest
 
 from config import settings
 from core.tools.builtin import jobs_tool
+from core.tools.registry import resolve_timeout
 from db import models as db
 
 
@@ -199,7 +200,7 @@ def test_registration_covers_the_longest_wait_and_keeps_order():
     calls = [c.kwargs for c in reg.register.call_args_list]
     assert [c["name"] for c in calls] == ["job_start", "job_status", "job_tail", "job_kill"]
     status = calls[1]
-    assert status["timeout"] > settings.jobs_status_max_wait_s
+    assert resolve_timeout(status["timeout"]) > settings.jobs_status_max_wait_s
     assert "wait_s" in status["parameters"]["properties"]
     start = calls[0]["description"]
     assert "over about a minute" in start and "start of your next round after it ends" in start

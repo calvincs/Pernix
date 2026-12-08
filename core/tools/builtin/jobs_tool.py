@@ -899,7 +899,7 @@ def register(reg) -> None:
         tags=["job", "background", "status", "poll", "check", "progress", "wait"],
         # Covers the longest wait plus the final poll; a wait is cut short by
         # job end, cancel or a user message, never by dispatch.
-        timeout=int(getattr(settings, "jobs_status_max_wait_s", 600) or 0) + 15,
+        timeout=lambda: int(getattr(settings, "jobs_status_max_wait_s", 600) or 0) + 15,
         parallel_safe=True,
         idempotent=False,  # time-varying answers must never dedup-cache
     )

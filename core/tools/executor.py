@@ -10,7 +10,7 @@ import time
 from dataclasses import dataclass, field
 
 from config import settings
-from core.tools.registry import ToolRegistry
+from core.tools.registry import ToolRegistry, resolve_timeout
 
 logger = logging.getLogger("pernix.tools.executor")
 
@@ -211,7 +211,7 @@ def _resolve_timeout(tool, arguments: dict | None) -> int:
     dispatcher wins the race and the model gets the executor's generic timeout
     instead of bash's own diagnostic, with the worker thread still blocked.
     """
-    base = tool.timeout
+    base = resolve_timeout(tool.timeout)
     ceiling = tool.max_timeout
     if ceiling <= 0:
         return base + _DISPATCH_TIMEOUT_GRACE_S
