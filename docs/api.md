@@ -111,7 +111,7 @@ One record per turn, newest first, holding everything the agent produced inside 
     "turn_id": 17, "parent_turn_id": null, "retry_index": 0, "running": false,
     "started_at": "…", "ended_at": "…|null", "elapsed_ms": 115684,
     "termination_reason": "complete|null",
-    "reflect_count": 0, "compaction_count": 0,
+    "retry_count": 0, "reflect_count": 0, "compaction_count": 0,
     "phases":  [ {"state","started_at","ended_at|null","elapsed_ms","reason_in","reason_out|null"} ],
     "tool_calls": [ {"message_id","call_id","name","args_summary","latency_ms","was_error","started_at"} ],
     "scout":  {"approach","tools","tool_rationale","memory","model","scout_model",
@@ -136,7 +136,7 @@ One record per turn, newest first, holding everything the agent produced inside 
 
 **Messages are joined by time window**, not by `metadata.parent_user_msg_id`: that stamp names the turn root a row was written under, but `current_turn_user_msg_id` survives turns that never refresh it — on session `e058985e52df` one user message is stamped as the parent of four different turns — so keying on it collapses their work together. In the gap between two turns the discriminator is role: a `user` row there is the prompt that opened the next turn, everything else is the previous turn's post-hook tail.
 
-Malformed JSON in a message never fails the request. A scout, reflect or eval body that will not parse comes back as `{"raw": "<head of the content>"}`; a compaction summary that is prose rather than the usual fenced JSON block comes back as that text.
+Malformed JSON in a message never fails the request. A scout, reflect or eval body that will not parse comes back as `{"raw": "<head of the content>"}`; a compaction summary that is prose rather than the usual fenced JSON block comes back as that text. `reflect_count` is the old name of `retry_count`, sent as well until 3.5.3.
 
 `/state-log` and the message endpoints are unchanged — this is an additional view over the same rows.
 
@@ -468,7 +468,7 @@ for (const type of ["stream.token", "tool.call", "session.state_changed", "turn.
 
 ### Event Catalog
 
-Every event includes `seq` (sequence number), `session_id`, and `timestamp`. The catalog below covers the primary events; the complete list the UI consumes — including `session.title`, `stream.retry`, `stream.length_continuation`, `stream.budget_exhausted`, `message.injected`, `model.override`, `partial.saved`, `browse.start`/`browse.done`, `job.started`/`job.completed`/`job.error`, and the `snooze.*` family — is enumerated in `static/js/sse.js` (`EVENT_TYPES`).
+Every event includes `seq` (sequence number), `session_id`, and `timestamp`. The catalog below covers the primary events; the complete list the UI consumes — including `session.title`, `stream.retry`, `stream.length_continuation`, `message.injected`, `model.override`, `partial.saved`, `browse.start`/`browse.done`, `job.started`/`job.completed`/`job.error`, and the `snooze.*` family — is enumerated in `static/js/sse.js` (`EVENT_TYPES`).
 
 #### Session Lifecycle
 | Event | Description |
@@ -518,10 +518,11 @@ Every event includes `seq` (sequence number), `session_id`, and `timestamp`. The
 | Event | Description |
 |---|---|
 | `reflect.retry` | A failing worker check started a retry. Fields: `attempt`, `max`, `reasoning`. |
-| `reflect.exhausted` | The retry cap (`reflect_max_retries`, or `reflect_max_retries_worker`) was reached. Fields: `attempts`, `max`. |
-| `reflect.circuit_breaker` | A further retry was refused because the last two attempts failed identically. Fields: `attempts`, `signature`. |
+| `check.exhausted` | The retry cap (`check_max_retries`, or `check_max_retries_worker`) was reached. Fields: `attempts`, `max`. |
+| `check.circuit_breaker` | A further retry was refused because the last two attempts failed identically. Fields: `attempts`, `signature`. |
+| `reflect.exhausted`, `reflect.circuit_breaker` | Names of the two events above before 3.5.2. The server no longer sends them; the client still accepts them (a replayed or older record) until 3.5.3. |
 
-The event names keep their `reflect.` prefix; no model grades the turn. `reflect.start`, `reflect.done`, `reflect.skipped`, `reflect.escalate`, `reflect.budget_exhausted` and the deferred-grade events are no longer emitted.
+`reflect.retry` keeps its old prefix; no model grades the turn. `reflect.start`, `reflect.done`, `reflect.skipped`, `reflect.escalate`, `reflect.budget_exhausted` and the deferred-grade events are no longer emitted.
 
 #### Goals
 | Event | Description |

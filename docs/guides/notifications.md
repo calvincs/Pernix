@@ -54,7 +54,6 @@ Generated from `core/notices.py`. *Session types* lists where a category's tier 
 | `agent.notify_user_urgent` | interrupt | |
 | `external.message` | bell | `POST /api/notify` with normal urgency |
 | `external.message_urgent` | interrupt | `POST /api/notify` with `high`/`urgent` |
-| `sessions.timeout` | interrupt | cron → bell, snooze → log, worker → drop |
 | `sessions.goal_budget` | interrupt | cron → bell |
 | `sessions.stream_error` | interrupt | snooze → log, worker → drop |
 | `sessions.long_active`, `sessions.long_active_stale` | bell | a session busy for more than 24 hours: still working (something moved in the last 2 hours), or stale (nothing did). One open row per session, announced once per level, closed when the session comes to rest |
@@ -72,6 +71,8 @@ Generated from `core/notices.py`. *Session types* lists where a category's tier 
 | `system.embeddings_down`, `system.mcp_down` | bell | coalesce; resolve when the service is back |
 | `system.embeddings_switched`, `system.embeddings_recovered` | log | |
 | `system.tavily_key`, `system.tavily_limit`, `system.memory_oversized`, `system.push_rejected` | bell | |
+
+A failing check that runs out of retries is not a notification: it arrives as the SSE event `check.exhausted` or `check.circuit_breaker` and shows in the conversation. Their names before 3.5.2, `reflect.exhausted` and `reflect.circuit_breaker`, are still accepted until 3.5.3; no tier override was ever keyed by them.
 
 ## For contributors
 

@@ -5031,20 +5031,22 @@ function handleEvent(event) {
         updateStatus(`Reflect: retry #${event.attempt}\u2026`);
         if (state.sid) updateSessionActivity(state.sid, `reflect: retry #${event.attempt}`);
     }
-    else if (type === 'reflect.exhausted') {
+    // check.* since 3.5.2; reflect.* is the old name a replayed or older
+    // record can still carry.
+    else if (type === 'check.exhausted' || type === 'reflect.exhausted') {
         _dropEmptyStreamingBubble();
-        appendMessage('system', `Reflect: max retries reached. ${event.reasoning || ''}`);
+        appendMessage('system', `Check retries: max retries reached. ${event.reasoning || ''}`);
         updateStatus('');
         state.streaming = false;
         _showSendButton();
     }
-    else if (type === 'reflect.circuit_breaker') {
+    else if (type === 'check.circuit_breaker' || type === 'reflect.circuit_breaker') {
         // Cross-retry breaker: reflect asked for another retry, but the last
         // two attempts failed identically. Retrying is refused rather than
         // burning the remaining budget on the same failure.
         _dropEmptyStreamingBubble();
         appendMessage('system',
-            `Reflect: retry stopped \u2014 the same failure repeated across `
+            `Check retries stopped \u2014 the same failure repeated across `
             + `${event.attempts || '?'} attempt(s). ${event.reasoning || ''}`);
         updateStatus('');
         state.streaming = false;

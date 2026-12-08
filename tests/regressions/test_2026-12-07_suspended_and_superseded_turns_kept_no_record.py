@@ -174,7 +174,7 @@ async def test_a_superseded_worker_turn_runs_its_checks_but_is_not_retried(mgr, 
     assert ran == [sid], "the worker checks ran"
     pms = db.list_post_mortems(session_id=sid)
     assert len(pms) == 1 and pms[0]["verdict"] == "retry", "the failing check is on the record"
-    assert session.turn.reflect_retry_requested is False and session.turn.reflect_count == 0
+    assert session.turn.retry_requested is False and session.turn.retry_count == 0
     notices = [m["content"] for m in db.get_messages(sid) if m["role"] == "notice"]
     assert any("pre-empted the retry" in n for n in notices)
 

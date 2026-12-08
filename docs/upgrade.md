@@ -83,8 +83,9 @@ startup, followed by a cleanup of files the removed features left behind (see
   message feedback and are no longer stamped onto post-mortems. Cancelled turns write none. A suspended turn is recorded by the turn that resumes it, and a turn with a message queued behind it is still recorded.
   Older post-mortem rows are kept as they are.
 - **Retries** come only from a failing worker check, capped by
-  `reflect_max_retries` and `reflect_max_retries_worker` (both kept, default
-  2). The Settings card "Reflect" is now "Retries".
+  `check_max_retries` and `check_max_retries_worker` (default 2; renamed,
+  see "Renamed: check retries" below). The Settings card "Reflect" is now
+  "Retries".
 - **Lessons** are written by memory distillation, one per tool failure whose
   evidence is verbatim in the transcript.
 - **Gone:** deferred and next-message grading, the debrief, user
@@ -227,9 +228,26 @@ its first start on the new version.
   `scout_timeout` 600.
 - `GET /api/settings` no longer returns `vapid_private_key`.
 
+### Renamed: check retries
+
+- **Settings.** `reflect_max_retries` is now `check_max_retries` and
+  `reflect_max_retries_worker` is now `check_max_retries_worker`. A saved
+  file with the old names keeps its values (a saved 0 still turns retries
+  off); the next save writes the new names. A settings POST that uses an old
+  name is saved under the new one. The old names are read until **3.5.3**,
+  which removes the alias.
+- **Retry reason and events.** The state-log reason for a check retry is
+  now `check-retry` (was `reflect-retry`), and the SSE events
+  `reflect.exhausted` and `reflect.circuit_breaker` are now
+  `check.exhausted` and `check.circuit_breaker`. The server writes and sends
+  only the new names; the state machine, the State timeline and the browser
+  still accept the old ones, so older rows and records render. `GET
+  /api/sessions/{id}/turns` sends `retry_count` and, until 3.5.3, the old
+  `reflect_count`. The old names go in **3.5.3**.
+
 ### Settings removed: limits that became constants
 
-43 settings are gone. Each was either a limit nobody tuned, now a
+44 settings are gone. Each was either a limit nobody tuned, now a
 constant in code with the same value unless noted, or a limit that no longer
 exists. The constants, their modules and what each one catches are listed in
 [internals/limits.md](internals/limits.md). A removed key still in
@@ -284,6 +302,7 @@ The one value that changed for everyone: the per-session queue limit is now
 | `snooze_consolidation_interval_hours` | `CONSOLIDATION_INTERVAL_HOURS` = 24 |
 | `snooze_consolidation_cluster_threshold` | `CLUSTER_THRESHOLD` = 0.55 |
 | `dream_max_pending` | `DREAM_MAX_PENDING` = 200 |
+| `llm_session_timeout` | none: the session clock is gone (its default was already `0`, off). A saved non-zero value is logged once at start-up; to bound a long turn, give its goal a time budget |
 
 ## Upgrading to 3.5.1
 

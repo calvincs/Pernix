@@ -25,7 +25,7 @@ def manager(monkeypatch):
     manager = SessionManager()
     monkeypatch.setattr("sessions.manager._manager", manager)
     monkeypatch.setattr(settings, "goals_enabled", False)
-    monkeypatch.setattr(settings, "reflect_max_retries", 3)
+    monkeypatch.setattr(settings, "check_max_retries", 3)
     monkeypatch.setattr(manager, "_run_post_hooks", AsyncMock())
     return manager
 
@@ -49,9 +49,9 @@ async def test_execution_records_outcome_after_retry(manager, monkeypatch, faili
         session.termination_reason = "complete"
 
     async def hooks(session):
-        if session.turn.reflect_count == 0:
-            session.turn.reflect_count = 1
-            session.turn.reflect_retry_requested = True
+        if session.turn.retry_count == 0:
+            session.turn.retry_count = 1
+            session.turn.retry_requested = True
 
     monkeypatch.setattr(manager, "_run_scout_and_process", pipeline)
     monkeypatch.setattr(manager, "_run_post_hooks", hooks)

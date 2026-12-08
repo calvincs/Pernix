@@ -60,7 +60,7 @@ async def test_executor_keeps_a_miss_an_error_for_the_agent_but_not_for_the_tool
 
 
 def test_record_tool_outcome_counts_misses_apart_from_failures():
-    turn = SimpleNamespace(tool_summary={}, tool_summary_attempts=[], reflect_count=0)
+    turn = SimpleNamespace(tool_summary={}, tool_summary_attempts=[], retry_count=0)
     record_tool_outcome(turn, _res(f"{MISS_PREFIX} Error: Resource 'a' not found in skill 's'."))
     record_tool_outcome(turn, _res("Error: disk on fire"))
     record_tool_outcome(turn, _res("ok", was_error=False))

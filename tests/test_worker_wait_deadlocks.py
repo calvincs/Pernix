@@ -537,7 +537,7 @@ async def test_post_hooks_skip_when_awaiting_workers(mgr, monkeypatch):
     """Reflect must not run on a turn that ended in AWAITING_WORKERS. The
     transcript at suspend time always looks 'incomplete' to reflect (last
     line is 'Session suspended...'), so reflect would set verdict=retry
-    every time, leaving reflect_retry_requested=True to race with the
+    every time, leaving retry_requested=True to race with the
     synthesis turn's reset."""
     sid = mgr.create_session(title="P")
     parent = mgr.get(sid)
@@ -568,13 +568,13 @@ async def test_run_agent_safe_resets_retry_flags_at_turn_start(mgr, monkeypatch)
     parent = mgr.get(sid)
     # Simulate the race: suspended-turn reflect set retry=True after the
     # resume's lock-protected reset cleared it.
-    parent.turn.reflect_retry_requested = True
+    parent.turn.retry_requested = True
 
     captured_flags: list[bool] = []
 
     # Stub the agent runner to capture flag state when the turn body runs.
     async def fake_runner(*, session_id, message, session, **kwargs):
-        captured_flags.append(session.turn.reflect_retry_requested)
+        captured_flags.append(session.turn.retry_requested)
 
     mgr.set_agent_runner(fake_runner)
 
@@ -617,7 +617,7 @@ async def test_run_agent_safe_resets_retry_flags_at_turn_start(mgr, monkeypatch)
 
     assert captured_flags, "agent runner should have been called"
     reflect_flag = captured_flags[0]
-    assert reflect_flag is False, f"reflect_retry_requested must be reset at start of turn; got {reflect_flag}"
+    assert reflect_flag is False, f"retry_requested must be reset at start of turn; got {reflect_flag}"
 
 
 # ---------------------------------------------------------------------------

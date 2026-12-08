@@ -142,7 +142,7 @@ async def _close_turn(session_id: str, session_obj, gate_results: list, checks: 
     await asyncio.to_thread(
         close_turn,
         session_id,
-        attempt=turn.reflect_count + 1,
+        attempt=turn.retry_count + 1,
         gate_results=gate_results,
         checks=checks or None,
         termination_reason=reason,
@@ -242,9 +242,9 @@ async def _run_worker_checks(session_id: str, session_obj, gate_results: list, o
     if out is not None:
         out.update(checks)
     gates = list(gate_results or [])
-    if checks["deliverables_missing"] and settings.worker_deliverable_retry and session_obj.turn.reflect_count == 0:
+    if checks["deliverables_missing"] and settings.worker_deliverable_retry and session_obj.turn.retry_count == 0:
         gates.append(wc.missing_deliverable_gate(checks["deliverables_missing"], checks.get("deliverables_stale")))
-    if checks.get("over_budget") and settings.worker_deliverable_retry and session_obj.turn.reflect_count == 0:
+    if checks.get("over_budget") and settings.worker_deliverable_retry and session_obj.turn.retry_count == 0:
         gates.append(wc.size_budget_gate(checks["over_budget"]))
     row = wc.checks_row(checks)
     try:
@@ -451,7 +451,7 @@ def _same_failure_repeating(session_id: str, turn_started_iso: str | None = None
     post-mortems for this session are both 'retry' verdicts with the same
     failure_cause and near-identical reasoning — i.e. the retry mechanism is
     reproducing the failure rather than correcting it. Callers only invoke
-    this once reflect_count >= 2, so both rows belong to the current turn.
+    this once retry_count >= 2, so both rows belong to the current turn.
     Field case 2072ab68cfd4: ten consecutive retries, byte-similar reasoning
     ("spawned workers against explicit scout instruction") every time.
     """
@@ -514,14 +514,14 @@ async def _apply_check_retry(session_id: str, session: dict, session_obj, check_
         return
     turn = session_obj.turn
     max_retries = (
-        settings.reflect_max_retries_worker if session.get("session_type") == "worker" else settings.reflect_max_retries
+        settings.check_max_retries_worker if session.get("session_type") == "worker" else settings.check_max_retries
     )
-    if turn.reflect_count >= max_retries:
-        logger.info("Checks failing for %s but retry cap reached (%d)", session_id, turn.reflect_count)
+    if turn.retry_count >= max_retries:
+        logger.info("Checks failing for %s but retry cap reached (%d)", session_id, turn.retry_count)
         if emit:
-            emit({"type": "reflect.exhausted", "attempts": turn.reflect_count, "max": max_retries, "last_result": ""})
+            emit({"type": "check.exhausted", "attempts": turn.retry_count, "max": max_retries, "last_result": ""})
         return
-    if turn.reflect_count >= 2:
+    if turn.retry_count >= 2:
         started = None
         try:
             msg_id = getattr(session_obj, "current_turn_user_msg_id", None)
@@ -531,31 +531,31 @@ async def _apply_check_retry(session_id: str, session: dict, session_obj, check_
             started = None
         repeat = await asyncio.to_thread(_same_failure_repeating, session_id, started)
         if repeat:
-            logger.warning("Retry circuit breaker for %s after %d attempts: %s", session_id, turn.reflect_count, repeat)
+            logger.warning("Retry circuit breaker for %s after %d attempts: %s", session_id, turn.retry_count, repeat)
             if emit:
-                emit({"type": "reflect.circuit_breaker", "attempts": turn.reflect_count, "signature": repeat})
+                emit({"type": "check.circuit_breaker", "attempts": turn.retry_count, "signature": repeat})
             try:
                 await asyncio.to_thread(
                     db.add_message,
                     session_id,
                     "notice",
                     f"[retry circuit breaker: the last two attempts failed identically ({repeat[:180]}) — "
-                    f"retries stopped after {turn.reflect_count} attempts]",
+                    f"retries stopped after {turn.retry_count} attempts]",
                 )
             except Exception as e:
                 logger.debug("Circuit-breaker notice insert skipped: %s", e)
             return
-    turn.reflect_count += 1
+    turn.retry_count += 1
     guidance = format_retry_guidance(check_results)
-    turn.reflect_lessons = ((turn.reflect_lessons or "") + "\n\n" + guidance).strip()
-    turn.reflect_retry_requested = True
+    turn.retry_lessons = ((turn.retry_lessons or "") + "\n\n" + guidance).strip()
+    turn.retry_requested = True
     names = ", ".join(g.name for g in bad)
-    logger.info("Check retry: requesting retry #%d for %s (%s failing)", turn.reflect_count, session_id, names)
+    logger.info("Check retry: requesting retry #%d for %s (%s failing)", turn.retry_count, session_id, names)
     if emit:
         emit(
             {
                 "type": "reflect.retry",
-                "attempt": turn.reflect_count,
+                "attempt": turn.retry_count,
                 "max": max_retries,
                 "reasoning": f"deterministic check failed ({names})",
                 "strategy": "",

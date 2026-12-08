@@ -205,7 +205,7 @@ _QUOTA_ERR_RE = re.compile(
 
 
 def _is_budget_exhaustion(err: str) -> bool:
-    """True for the per-session LLM time-limit error (semaphore.py)."""
+    """True for the time-limit error the removed session clock raised."""
     return "exceeded the" in err and "LLM time limit" in err
 
 
@@ -374,8 +374,8 @@ async def stream_with_failover(
         err: str | None = None
         finish_reason: str | None = None
         attempt_failure_reason = "provider_stream_error"
-        # Set when the attempt never got a local slot (queue timeout or spent
-        # session budget): not a model fault, so no other model is tried.
+        # Set when the attempt never got a local slot (the caller's own queue
+        # timeout): not a model fault, so no other model is tried.
         no_failover = False
         started_at = time.monotonic()
         # Set once this attempt's provider usage row is on its way, so a
@@ -465,7 +465,7 @@ async def stream_with_failover(
                 elif event.type == StreamEventType.DONE:
                     # The provider's finish_reason lets the caller detect
                     # max_tokens truncation and continue in-turn instead of
-                    # paying for a full reflect-retry.
+                    # paying for a full check-retry.
                     finish_reason = event.finish_reason
 
         except asyncio.CancelledError:
@@ -527,11 +527,10 @@ async def stream_with_failover(
         if _is_quota_error(err):
             _note_quota_block(current_model)
 
-        # Budget exhaustion is not a provider fault. Switching models cannot
-        # buy time on a spent per-session clock, and the fallback's own
-        # failure then MASKS the budget error so the agent loop's soft-land
-        # (_terminate_stream_error -> BUDGET_EXHAUSTED) never runs and the
-        # turn hard-errors. Propagate untouched.
+        # The old session clock's "LLM time limit" error is not a provider
+        # fault: switching models cannot help, so it is propagated untouched.
+        # The clock was removed in 3.5.2 and nothing raises it now; the check
+        # stays so an error of that shape never triggers a failover.
         if _is_budget_exhaustion(err):
             return outcome
 

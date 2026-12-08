@@ -2,7 +2,7 @@
 
 Shipped defect (architecture review 2026-08-07, §2.3 and §3.3):
 
-  * `_run_scout_and_process` appended `session.reflect_lessons` to the
+  * `_run_scout_and_process` appended `session.retry_lessons` to the
     SCOUT's message only; the agent was invoked with the original message.
     The lessons reached the agent only if the scout LLM echoed them into
     approach_guidance — so scout bypass (which fires on retries of short
@@ -52,7 +52,7 @@ def _bypass_scout(monkeypatch):
     monkeypatch.setattr("core.scout.runner.run_scout", _fake_run_scout)
 
 
-async def test_reflect_lessons_reach_the_agent_when_scout_is_bypassed(monkeypatch, mgr_and_session):
+async def test_retry_lessons_reach_the_agent_when_scout_is_bypassed(monkeypatch, mgr_and_session):
     mgr, session = mgr_and_session
     _bypass_scout(monkeypatch)
 
@@ -62,7 +62,7 @@ async def test_reflect_lessons_reach_the_agent_when_scout_is_bypassed(monkeypatc
         seen.append(session.last_scout_report.to_system_prompt_section())
 
     mgr.set_agent_runner(_runner)
-    session.turn.reflect_lessons = "[REFLECT — Retry #1 of 2] Previous attempt wrote no file."
+    session.turn.retry_lessons = "[REFLECT — Retry #1 of 2] Previous attempt wrote no file."
 
     await mgr._run_scout_and_process(session, "go", is_retry=True)
 

@@ -1665,9 +1665,9 @@ class _ToolCallGate:
         if preview not in previews:
             previews.append(preview)
         attempts = turn.tool_summary_attempts
-        while len(attempts) <= turn.reflect_count:
+        while len(attempts) <= turn.retry_count:
             attempts.append({})
-        a_entry = attempts[turn.reflect_count].setdefault(name, {"calls": 0, "failures": 0, "refusals": 0})
+        a_entry = attempts[turn.retry_count].setdefault(name, {"calls": 0, "failures": 0, "refusals": 0})
         a_entry["rejected"] = int(a_entry.get("rejected") or 0) + 1
 
     async def _reject(self, tc: dict, *, transcript_msg: str, event_msg: str, event_args: dict) -> None:
@@ -3550,10 +3550,10 @@ def record_tool_outcome(turn, result) -> None:
         if err_preview not in entry["errors"]:
             entry["errors"].append(err_preview)
 
-    # Per-attempt view (C2): reflect_count is the number of retries granted
+    # Per-attempt view (C2): retry_count is the number of retries granted
     # so far, so it doubles as this attempt's zero-based index — it is
     # incremented by the gate retry (sessions/hooks.py) BEFORE the retry attempt re-enters here.
-    attempt_idx = turn.reflect_count
+    attempt_idx = turn.retry_count
     attempts = turn.tool_summary_attempts
     while len(attempts) <= attempt_idx:
         attempts.append({})

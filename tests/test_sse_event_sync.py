@@ -61,6 +61,10 @@ _CLIENT_ONLY_EVENTS = {
     # for (an unused listener costs nothing) and cheap insurance against an
     # older server on the other end of a remote/LAN client.
     "user_question",
+    # Old names of check.exhausted / check.circuit_breaker (before 3.5.2):
+    # a replayed or older record can still carry them. Remove in 3.5.3.
+    "reflect.exhausted",
+    "reflect.circuit_breaker",
 }
 
 

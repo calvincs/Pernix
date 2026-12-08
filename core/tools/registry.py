@@ -15,9 +15,7 @@ logger = logging.getLogger("pernix.tools.registry")
 
 # A registered tool timeout may be a callable that returns seconds; every
 # reader resolves it at call time (resolve_timeout below), so a timeout
-# derived from a setting follows that setting without a restart. Other
-# modules check this flag before registering a callable.
-LIVE_TIMEOUTS = True
+# derived from a setting follows that setting without a restart.
 
 
 def resolve_timeout(value: int | Callable[[], int]) -> int:

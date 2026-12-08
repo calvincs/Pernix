@@ -30,10 +30,6 @@ def _fresh_registry(monkeypatch, tmp_path):
     return fresh
 
 
-def test_the_live_timeout_flag_exists():
-    assert regmod.LIVE_TIMEOUTS is True
-
-
 def test_bash_follows_shell_timeout_without_a_restart(monkeypatch, tmp_path):
     from core.tools.builtin import core_tools
 

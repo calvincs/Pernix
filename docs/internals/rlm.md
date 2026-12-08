@@ -108,10 +108,9 @@ ends. The credit is capped at min(budget x `_SLOT_CREDIT_FACTOR` (2.0),
 a 900 s run can last 2,700 s, a 3,600 s run two hours, the worst case.
 `hard_ceiling_seconds()` is the one place that figure is worked out; the
 engine's hard deadline, the session-budget pre-flight, the executor dispatch
-timeout and the tool description all use it. When the tool registry
-resolves timeouts at dispatch time (`LIVE_TIMEOUTS`), `rlm_process`
-registers a callable, so a live change of the clock reaches the dispatcher
-without a restart.
+timeout and the tool description all use it. `rlm_process` registers its
+timeout as a callable that the tool registry resolves at dispatch time, so a
+live change of the clock reaches the dispatcher without a restart.
 
 The child's sub-call stubs (`llm_query`, `rlm_query` and their batched
 forms) wait on the parent for the time left to the hard deadline plus 60 s:

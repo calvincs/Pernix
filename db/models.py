@@ -1277,7 +1277,7 @@ def add_state_log(
     retry_index: int = 0,
     compaction_count: int = 0,
     termination_reason: str | None = None,
-    reflect_count: int = 0,
+    retry_count: int = 0,
     elapsed_ms: int | None = None,
     persist_state: bool = False,
 ) -> int:
@@ -1298,7 +1298,7 @@ def add_state_log(
                 to_state,
                 reason,
                 termination_reason,
-                reflect_count,
+                retry_count,  # stored in the column reflect_count (name kept)
                 timestamp_ms,
                 elapsed_ms,
             ),
@@ -1330,7 +1330,7 @@ def get_state_log(
     with connect_sessions() as conn:
         if before_id > 0:
             rows = conn.execute(
-                """SELECT * FROM session_state_log
+                """SELECT *, reflect_count AS retry_count FROM session_state_log
                    WHERE session_id = ? AND id < ?
                    ORDER BY id DESC
                    LIMIT ?""",
@@ -1339,7 +1339,7 @@ def get_state_log(
             return [dict(r) for r in reversed(rows)]
         if tail:
             rows = conn.execute(
-                """SELECT * FROM session_state_log
+                """SELECT *, reflect_count AS retry_count FROM session_state_log
                    WHERE session_id = ? AND id > ?
                    ORDER BY id DESC
                    LIMIT ?""",
@@ -1347,7 +1347,7 @@ def get_state_log(
             ).fetchall()
             return [dict(r) for r in reversed(rows)]
         rows = conn.execute(
-            """SELECT * FROM session_state_log
+            """SELECT *, reflect_count AS retry_count FROM session_state_log
                WHERE session_id = ? AND id > ?
                ORDER BY id ASC
                LIMIT ?""",
@@ -1828,7 +1828,9 @@ def _turn_record(page_turn: dict, rows: list[dict], msgs: list[dict], usage: lis
         "ended_at": None if running else _turn_ms_to_iso(last["timestamp_ms"]),
         "elapsed_ms": max(0, end_ms - first["timestamp_ms"]),
         "termination_reason": termination,
-        "reflect_count": max(int(r["reflect_count"] or 0) for r in rows),
+        "retry_count": max(int(r["retry_count"] or 0) for r in rows),
+        # Old name of retry_count, kept for older clients until 3.5.3.
+        "reflect_count": max(int(r["retry_count"] or 0) for r in rows),
         "compaction_count": max(int(r["compaction_count"] or 0) for r in rows),
         "phases": _turn_phases(rows, closed, end_ms),
         "tool_calls": tool_calls,
@@ -1892,7 +1894,7 @@ def get_turns(session_id: str, before_turn: int = 0, limit: int = 20) -> dict:
         log_rows = [
             dict(r)
             for r in conn.execute(
-                """SELECT * FROM session_state_log
+                """SELECT *, reflect_count AS retry_count FROM session_state_log
                    WHERE session_id = ? AND turn_id >= ? AND turn_id <= ?
                    ORDER BY id""",
                 (session_id, page[0]["turn_id"], page[-1]["turn_id"]),

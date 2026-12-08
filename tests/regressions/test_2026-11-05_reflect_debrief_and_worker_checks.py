@@ -92,8 +92,8 @@ async def test_a_failing_gate_is_still_the_retry_trigger(mgr, mock_llm_client, m
     await _apply_check_retry(sid, db.get_session(sid), s, [gate])
     assert mock_llm_client.call_count == 0
 
-    assert s.turn.reflect_retry_requested is True
-    assert s.turn.reflect_count == 1
+    assert s.turn.retry_requested is True
+    assert s.turn.retry_count == 1
 
 
 # --- 2. bells off ------------------------------------------------------------
@@ -193,7 +193,7 @@ async def test_a_missing_deliverable_gets_one_retry_then_a_flag(mgr, monkeypatch
     gates = await _run_worker_checks(sid, s, [])
     assert [g.name for g in gates] == ["deliverable_exists"] and not gates[0].passed
 
-    s.turn.reflect_count = 1  # the retry attempt: no second synthetic gate
+    s.turn.retry_count = 1  # the retry attempt: no second synthetic gate
     assert await _run_worker_checks(sid, s, []) == []
     rows = [json.loads(m["content"]) for m in db.get_messages(sid) if m["role"] == "reflect"]
     assert rows[-1]["verdict"] == "flagged"
