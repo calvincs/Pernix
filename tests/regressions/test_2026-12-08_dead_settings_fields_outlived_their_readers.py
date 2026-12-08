@@ -83,7 +83,11 @@ def test_the_api_tables_name_none_of_them():
 
 def test_no_source_reads_a_deleted_field():
     pattern = re.compile(
-        r"settings\.(" + "|".join(DELETED) + r")\b|getattr\(\s*[\w.]*settings\w*,\s*[\"'](" + "|".join(DELETED) + r")[\"']"
+        r"settings\.("
+        + "|".join(DELETED)
+        + r")\b|getattr\(\s*[\w.]*settings\w*,\s*[\"']("
+        + "|".join(DELETED)
+        + r")[\"']"
     )
     hits = []
     sources = [
