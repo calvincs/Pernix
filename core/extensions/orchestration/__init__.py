@@ -86,16 +86,72 @@ def _close_batch(parent_id: str) -> None:
         _open_batches.pop(parent_id, None)
 
 
+# parent id -> worker ids created but not yet started. Mutated only under
+# _spawn_lock. A new worker sits in IDLE_READY ("idle") until its first
+# prompt runs, and reaches parent.worker_ids only through a call queued on
+# the event loop, so a burst of spawns in one round saw none of its own
+# workers and let one past max_concurrent_workers.
+_reserved: dict[str, set[str]] = {}
+
+
+def _release_reservation(parent_id: str, worker_id: str) -> None:
+    with _spawn_lock:
+        held = _reserved.get(parent_id)
+        if held is not None:
+            held.discard(worker_id)
+            if not held:
+                _reserved.pop(parent_id, None)
+
+
+def _prune_reservations_locked(keep: str) -> None:
+    """Drop reservations of parents that no longer exist. Caller holds _spawn_lock."""
+    for pid in [p for p in _reserved if p != keep]:
+        try:
+            gone = db.get_session(pid) is None
+        except Exception:
+            gone = False
+        if gone:
+            _reserved.pop(pid, None)
+
+
+def _worker_occupies_slot(manager, wid: str) -> bool:
+    """True when a resident worker holds a slot.
+
+    Any state but IDLE_READY holds one: a worker parked on a user answer or
+    on its own workers still has a run to finish. IDLE_READY holds one only
+    before the first turn starts. A non-resident ("unknown") worker was
+    reaped or never loaded and holds none; counting it would block a
+    long-lived parent forever.
+    """
+    w = manager.get(wid)
+    if w is None:
+        return False
+    try:
+        from sessions import state_v2 as sv2
+
+        state = sv2._current_state(w)
+        if state is not sv2.SessionStateV2.IDLE_READY:
+            return True
+    except Exception:
+        return manager.get_status(wid).get("status") not in _WORKER_INACTIVE_STATUSES
+    return (
+        int(getattr(w, "_turn_id", 0) or 0) == 0
+        and not getattr(w, "error", None)
+        and not getattr(w, "termination_reason", None)
+    )
+
+
 def _count_active_workers(manager, parent) -> int:
     """Workers of `parent` still occupying a slot.
 
     Single definition shared by both spawn gates below. They used to carry
     separate inline tuples that disagreed about "unknown", so the capacity
     warning and the max_concurrent_workers limit counted different things.
+    Reserved workers (created, not yet started) always count.
     """
-    return sum(
-        1 for wid in list(parent.worker_ids) if manager.get_status(wid).get("status") not in _WORKER_INACTIVE_STATUSES
-    )
+    reserved = set(_reserved.get(getattr(parent, "session_id", ""), set()))
+    ids = set(parent.worker_ids) | reserved
+    return sum(1 for wid in ids if wid in reserved or _worker_occupies_slot(manager, wid))
 
 
 def spawn_worker(
@@ -237,6 +293,8 @@ def spawn_worker(
             parent_session_id=parent_id,
             space_id=getattr(parent, "space_id", None) if parent else None,
         )
+        _prune_reservations_locked(keep=parent_id)
+        _reserved.setdefault(parent_id, set()).add(worker_id)
 
     # Open this worker's first run BEFORE the charter is written: the charter
     # has to name the exact path the record will later be read from, or the
@@ -348,6 +406,7 @@ def spawn_worker(
         try:
             loop = asyncio.get_running_loop()
         except RuntimeError:
+            _release_reservation(parent_id, worker_id)
             return "Error: Cannot spawn worker — no event loop available. Ensure the tool executor passes _loop in context."
 
     if parent:
@@ -416,8 +475,14 @@ def spawn_worker(
                         await manager._resume_from_workers(parent_obj)
             except Exception as _cleanup:
                 logger.error("Worker spawn-fail cleanup error for %s: %s", worker_id, _cleanup)
+        finally:
+            _release_reservation(parent_id, worker_id)
 
-    asyncio.run_coroutine_threadsafe(_start(), loop)
+    try:
+        asyncio.run_coroutine_threadsafe(_start(), loop)
+    except Exception:
+        _release_reservation(parent_id, worker_id)
+        raise
 
     # Emit event to parent — include effective model + kind so the UI can display them
     _effective_model = model or settings.llm_model
