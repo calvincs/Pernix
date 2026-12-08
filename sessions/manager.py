@@ -545,11 +545,14 @@ def worker_stall_seconds(w) -> float:
     return max(0.0, w.idle_seconds)
 
 
-def _worker_wait_ceiling(workers_timeout: float) -> float:
-    """Hard bound on one AWAITING_WORKERS park, whatever the workers do."""
-    from core.llm.client import MAX_SESSION_WALL_CLOCK_S
+# Hard bound on one AWAITING_WORKERS park. The only thing that frees a parent
+# whose worker keeps a live child process (an RLM run, a long command).
+WORKER_WAIT_CEILING_S = 24 * 3600
 
-    return min(MAX_SESSION_WALL_CLOCK_S, 4 * workers_timeout)
+
+def _worker_wait_ceiling() -> float:
+    """Hard bound on one AWAITING_WORKERS park, whatever the workers do."""
+    return WORKER_WAIT_CEILING_S
 
 
 def _is_worker_resume(entry) -> bool:
@@ -5175,7 +5178,7 @@ class SessionManager:
                 if getattr(session, "_awaiting_workers_since", None) is None:
                     session._awaiting_workers_since = now_mono
                 workers_timeout = WORKER_STALL_S
-                ceiling = _worker_wait_ceiling(workers_timeout)
+                ceiling = _worker_wait_ceiling()
                 waited = now_mono - session._awaiting_workers_since
                 resident = [w for w in (self.get(wid) for wid in watched) if w is not None]
                 stall = min((worker_stall_seconds(w) for w in resident), default=idle)

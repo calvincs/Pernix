@@ -23,7 +23,8 @@ from sessions.manager import _WORKER_TIMEOUT_PREFIX, SessionManager, _mark_finis
 
 S = sv2.SessionStateV2
 MAX_IDLE = 100
-STALL_S = 200  # the stall threshold; the ceiling is 4x it (800 s)
+STALL_S = 200  # the stall threshold
+CEILING_S = 800  # the park ceiling
 
 
 @pytest.fixture
@@ -33,6 +34,7 @@ def mgr(monkeypatch):
     monkeypatch.setattr("sessions.manager.get_manager", lambda: fresh)
     monkeypatch.setattr(settings, "goals_enabled", False)
     monkeypatch.setattr("sessions.manager.WORKER_STALL_S", STALL_S)
+    monkeypatch.setattr("sessions.manager.WORKER_WAIT_CEILING_S", CEILING_S)
     return fresh
 
 
