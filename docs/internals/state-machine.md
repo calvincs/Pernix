@@ -350,6 +350,7 @@ Snooze (`core/snooze.py`) is a singleton background runner doing memory consolid
 - agent returns with `termination_reason="cancelled"`
 - `_finalize_turn` **skips post-hooks entirely** on the `was_cancelled or session.cancel_requested` early-return branch (`manager.py:1456-1528`)
 - still drains any message that landed during the cancel race (`manager.py:1526-1527`) — but the retry/post-hooks loop itself never runs
+- one helper closes every cancel inside a turn, `_complete_cancel(session, notice=, notify_parent=)`: clears the cancel flag, takes the edge `_cancel_edge()` picks (`cancel-complete` from CANCELLING, `cancel-timeout` from any other busy state, none when already IDLE_READY), writes the `[turn cancelled — <edge>]` notice row, clears `current_turn_user_msg_id`, emits `turn.complete` and, for a worker, fires `worker.done` and the parent's watch-set callback. It serves both the cancelled branch and a cancel that lands during a verification retry. A cancel that interrupts `_finalize_turn` itself uses `_cancel_edge()` only and emits nothing
 
 ### 1.9 Reaper (background correction, `reap_idle_sessions` at `manager.py:2701`)
 

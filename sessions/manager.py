@@ -334,6 +334,18 @@ def finalize_failure_reason(current: sv2.SessionStateV2) -> str:
     return "finalize-error" if current is sv2.SessionStateV2.FINALIZING else "reaper-unstick"
 
 
+def _cancel_edge(session: AgentSession) -> str | None:
+    """The edge that takes a cancelled turn home: cancel-complete from
+    CANCELLING, cancel-timeout from any other busy state (the cancel raced
+    ahead of CANCELLING), None when the session is already IDLE_READY."""
+    current = sv2._current_state(session)
+    if current is sv2.SessionStateV2.CANCELLING:
+        return "cancel-complete"
+    if current is sv2.SessionStateV2.IDLE_READY:
+        return None
+    return "cancel-timeout"
+
+
 def _go(
     session: AgentSession,
     to: sv2.SessionStateV2,
@@ -2868,8 +2880,9 @@ class SessionManager:
                 session.termination_reason = "cancelled"
                 session.cancel_requested = False
                 session.pause_event.set()
-                if sv2._current_state(session) is not sv2.SessionStateV2.IDLE_READY:
-                    _go(session, sv2.SessionStateV2.IDLE_READY, "cancel-timeout", expect_reject=True)
+                edge = _cancel_edge(session)
+                if edge:
+                    _go(session, sv2.SessionStateV2.IDLE_READY, edge, expect_reject=True)
             except Exception as exc:
                 logger.exception("Turn finalization failed for %s", session.session_id)
                 session.error = str(exc)
@@ -2909,6 +2922,47 @@ class SessionManager:
             else:
                 await self._process_pending(session)
 
+    async def _complete_cancel(self, session: AgentSession, *, notice: bool, notify_parent: bool) -> None:
+        """Close a cancelled turn: flags, the edge home, the notice row,
+        turn.complete and, for a worker, the parent's callback.
+
+        The one place a cancel ends inside a turn. ``notice`` writes the
+        transcript-visible "[turn cancelled — <edge>]" row (the "notice"
+        role is filtered from LLM context by the compiler). ``notify_parent``
+        fires worker.done and the watch-set callback: without it a parent
+        waiting on a single cancelled worker deadlocks.
+        """
+        session.termination_reason = "cancelled"
+        session.pause_event.set()
+        # Clear the cancel flag before the IDLE_READY transition: the
+        # invariant check fires if cancel_requested is True on entry.
+        session.cancel_requested = False
+        edge = _cancel_edge(session)
+        if edge:
+            _go(session, sv2.SessionStateV2.IDLE_READY, edge, expect_reject=True)
+        if notice:
+            try:
+                db.add_message(session.session_id, "notice", f"[turn cancelled — {edge or 'cancel-complete'}]")
+            except Exception as _e:
+                logger.debug("Cancel notice insert skipped: %s", _e)
+        session.current_turn_user_msg_id = None
+        session.emit_event({"type": "turn.complete"})
+        if notify_parent and session.session_type == "worker" and session.parent_session_id:
+            self.emit(
+                session.parent_session_id,
+                {
+                    "type": "worker.done",
+                    "worker_id": session.session_id,
+                    "termination_reason": session.termination_reason,
+                    "error": session.error,
+                },
+            )
+            try:
+                await self._on_watched_worker_done(session)
+            except Exception as _e:
+                logger.error("Cancel-path watcher notify failed: %s", _e)
+            await self._stamp_cancelled_worker(session)
+
     async def _finalize_turn(
         self,
         session: AgentSession,
@@ -2926,72 +2980,12 @@ class SessionManager:
 
         # If cancelled, close out via CANCELLING → IDLE_READY, skip post-hooks.
         if was_cancelled or session.cancel_requested:
-            session.termination_reason = "cancelled"
-            session.pause_event.set()
-            current = sv2._current_state(session)
-            cancel_reason = "cancel-complete"
-            # Clear the cancel flag before every IDLE_READY transition —
-            # the invariant check fires if cancel_requested is True on entry.
-            session.cancel_requested = False
-            if current == sv2.SessionStateV2.CANCELLING:
-                _go(
-                    session,
-                    sv2.SessionStateV2.IDLE_READY,
-                    "cancel-complete",
-                )
-            elif current != sv2.SessionStateV2.IDLE_READY:
-                # Race: cancel flag set but we never reached CANCELLING.
-                # Use an explicit cancel-timeout edge to IDLE_READY.
-                cancel_reason = "cancel-timeout"
-                _go(
-                    session,
-                    sv2.SessionStateV2.IDLE_READY,
-                    "cancel-timeout",
-                )
-            # Record a transcript-visible marker so readers see the turn
-            # ended in cancellation (not silently dropped). The "notice"
-            # role is filtered from LLM context by core/context/compiler.py
-            # so it doesn't leak into the next turn's prompt.
-            try:
-                db.add_message(
-                    session.session_id,
-                    "notice",
-                    f"[turn cancelled — {cancel_reason}]",
-                )
-            except Exception as _e:
-                logger.debug("Cancel notice insert skipped: %s", _e)
             # The /cancel API endpoint already drains pending_messages and
-            # writes a "[N queued message(s) dropped]" notice when the
-            # queue had entries. We don't redo that here — by the time the
-            # agent task's CancelledError reaches this finally, the queue
-            # has already been cleared.
-            # Clear the turn-scoped user-msg id on cancel.
-            session.current_turn_user_msg_id = None
-            session.emit_event({"type": "turn.complete"})
-            # Even on cancel, if this is a worker, the parent may be
-            # watching us via _watched_worker_ids. Without firing the
-            # callback here, a parent waiting on a single cancelled
-            # worker deadlocks — _on_watched_worker_done is the only
-            # path that empties the watch-set and resumes the parent.
-            if session.session_type == "worker" and session.parent_session_id:
-                self.emit(
-                    session.parent_session_id,
-                    {
-                        "type": "worker.done",
-                        "worker_id": session.session_id,
-                        "termination_reason": session.termination_reason,
-                        "error": session.error,
-                    },
-                )
-                try:
-                    await self._on_watched_worker_done(session)
-                except Exception as _e:
-                    logger.error("Cancel-path watcher notify failed: %s", _e)
-                await self._stamp_cancelled_worker(session)
-            # A prompt that landed between the cancel endpoint clearing the
-            # queue and the task unwinding is a new request, not part of
-            # the cancelled turn; without this it sat in an IDLE_READY
-            # session's queue until the user's next send.
+            # writes a "[N queued message(s) dropped]" notice when the queue
+            # had entries; that is not redone here. A prompt that landed
+            # between the endpoint clearing the queue and the task unwinding
+            # is a new request, dispatched by the caller's _process_pending.
+            await self._complete_cancel(session, notice=True, notify_parent=True)
             return
 
         # Normal path: if the agent loop returned cleanly we're still in
@@ -3065,37 +3059,10 @@ class SessionManager:
                     continue
                 break
         except asyncio.CancelledError:
-            session.termination_reason = "cancelled"
-            session.pause_event.set()
-            # A cancel arrived during a retry (_run_agent_retry
-            # already transitioned the session to CANCELLING and re-raised).
-            # Complete the CANCELLING → IDLE_READY arc here so the session
-            # doesn't linger in CANCELLING waiting for the 30s reaper timeout.
-            _cur = sv2._current_state(session)
-            if _cur == sv2.SessionStateV2.CANCELLING:
-                session.cancel_requested = False  # satisfy IDLE_READY invariant
-                _go(session, sv2.SessionStateV2.IDLE_READY, "cancel-complete", expect_reject=True)
-            elif _cur != sv2.SessionStateV2.IDLE_READY:
-                session.cancel_requested = False  # satisfy IDLE_READY invariant
-                _go(session, sv2.SessionStateV2.IDLE_READY, "cancel-timeout", expect_reject=True)
-            session.emit_event({"type": "turn.complete"})
-            # Mirror the primary cancel branch: notify any watching parent
-            # so it doesn't deadlock waiting on this cancelled worker.
-            if session.session_type == "worker" and session.parent_session_id:
-                self.emit(
-                    session.parent_session_id,
-                    {
-                        "type": "worker.done",
-                        "worker_id": session.session_id,
-                        "termination_reason": session.termination_reason,
-                        "error": session.error,
-                    },
-                )
-                try:
-                    await self._on_watched_worker_done(session)
-                except Exception as _e:
-                    logger.error("Retry-cancel watcher notify failed: %s", _e)
-                await self._stamp_cancelled_worker(session)
+            # A cancel arrived during a retry (_run_agent_retry already
+            # moved the session to CANCELLING and re-raised). Complete the
+            # arc here so it does not wait for the reaper's 30 s timeout.
+            await self._complete_cancel(session, notice=True, notify_parent=True)
             return
 
         # Stamp the worker's terminal summary file AFTER all reflect retries.
