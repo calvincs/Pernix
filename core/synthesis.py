@@ -162,25 +162,28 @@ def run(batch_limit: int = 500) -> SynthesisStats:
     `batch_limit` rows, applies signals, then marks them as synthesized.
     Returns stats.
 
-    Dedupe: multiple post-mortems from the same session (retry attempts)
-    collapse to the latest one — only the final attempt is attributed,
-    preventing a session with N retries from writing N signal updates
-    per subject. The superseded rows still get marked synthesized so
-    they don't re-queue on the next cycle.
+    Dedupe: rows group by (session, turn), the turn being the payload's
+    turn_user_msg_id. One record per turn is the normal case, so several
+    turns of one session are all attributed. Only attempts of the same
+    turn (a check retry writes one row per attempt with the same anchor)
+    collapse to the latest one. Rows without an anchor: a "turn_close" row
+    is its own group; older modes keep the per-session grouping. The
+    superseded rows still get marked synthesized so they don't re-queue
+    on the next cycle.
     """
     rows = db.list_unsynthesized_post_mortems(limit=batch_limit)
     stats = SynthesisStats()
     if not rows:
         return stats
 
-    # Group by session_id, then pick the "latest" per group: highest attempt
-    # wins, created_at breaks ties.
-    groups: dict[str, list[dict]] = {}
+    # Group by (session_id, turn), then pick the "latest" per group: highest
+    # attempt wins, created_at breaks ties.
+    groups: dict[tuple[str, str], list[dict]] = {}
     for row in rows:
-        groups.setdefault(row.get("session_id") or "", []).append(row)
+        groups.setdefault(_group_key(row), []).append(row)
 
     processed_ids: list[str] = []
-    for sid, group in groups.items():
+    for (sid, turn_key), group in groups.items():
         group.sort(
             key=lambda r: (int(r.get("attempt") or 0), str(r.get("created_at") or "")),
         )
@@ -211,8 +214,9 @@ def run(batch_limit: int = 500) -> SynthesisStats:
 
         if superseded:
             logger.info(
-                "Synthesis dedupe: session %s had %d retry attempts; attributed only attempt %s.",
+                "Synthesis dedupe: session %s turn %s had %d attempts; attributed only attempt %s.",
                 sid,
+                turn_key or "-",
                 len(group),
                 latest.get("attempt"),
             )
@@ -226,6 +230,18 @@ def run(batch_limit: int = 500) -> SynthesisStats:
         stats.superseded,
     )
     return stats
+
+
+def _group_key(row: dict) -> tuple[str, str]:
+    """(session_id, turn key) for retry dedupe; see run_synthesis."""
+    sid = row.get("session_id") or ""
+    payload = _parse_payload(row.get("payload_json"))
+    anchor = payload.get("turn_user_msg_id")
+    if anchor is not None:
+        return sid, str(anchor)
+    if payload.get("reflect_mode") == "turn_close":
+        return sid, f"row:{row.get('id')}"
+    return sid, ""
 
 
 def _parse_payload(raw) -> dict:
