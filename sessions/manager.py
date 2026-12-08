@@ -358,27 +358,71 @@ _WORKER_RESUME_PREFIX = "[Watched workers have completed"
 _WORKER_TIMEOUT_PREFIX = "[Worker wait timed out"
 
 
-def _next_turn_state(session: AgentSession) -> TurnState:
+def _merge_tool_summary(into: dict, add: dict) -> dict:
+    """Merge one tool summary into another: counters add, preview lists
+    unite (order kept), nested dicts merge. Copes with summaries that lack
+    newer keys on either side."""
+    for name, entry in (add or {}).items():
+        if not isinstance(entry, dict):
+            continue
+        dst = into.setdefault(name, {})
+        for key, val in entry.items():
+            cur = dst.get(key)
+            if isinstance(val, bool):
+                dst[key] = bool(cur) or val
+            elif isinstance(val, (int, float)):
+                dst[key] = (cur if isinstance(cur, (int, float)) and not isinstance(cur, bool) else 0) + val
+            elif isinstance(val, list):
+                merged = list(cur) if isinstance(cur, list) else []
+                merged.extend(v for v in val if v not in merged)
+                dst[key] = merged
+            elif isinstance(val, dict):
+                dst[key] = {**(cur if isinstance(cur, dict) else {}), **copy.deepcopy(val)}
+            elif cur is None:
+                dst[key] = copy.deepcopy(val)
+    return into
+
+
+def _park_leg(session: AgentSession) -> None:
+    """Fold a leg that just parked into the session's parked record."""
+    turn = session.turn
+    session._parked_tools = _merge_tool_summary(session._parked_tools or {}, copy.deepcopy(turn.tool_summary))
+    session._parked_attempts = list(session._parked_attempts or []) + copy.deepcopy(turn.tool_summary_attempts)
+    if session._parked_root_msg_id is None:
+        session._parked_root_msg_id = getattr(turn, "root_msg_id", None) or session.current_turn_user_msg_id
+    session._parked_legs = int(session._parked_legs or 0) + int(getattr(turn, "legs", 1) or 1)
+
+
+def _clear_parked(session: AgentSession) -> None:
+    session._parked_tools = {}
+    session._parked_attempts = []
+    session._parked_root_msg_id = None
+    session._parked_legs = 0
+
+
+def _next_turn_state(session: AgentSession, *, continues_parked: bool = False) -> TurnState:
     """The TurnState for the turn about to start on this session.
 
-    Fresh, with one exception. A turn that parked on the user (ask_user) or
-    on its workers (await_workers with suspend) never reached the post-turn
-    hooks, so it wrote no outcome row, and the turn that resumes it is the
-    same task. Its tool record rides along, so the row written when the task
-    finishes covers every leg. Everything else (retry counters, lessons)
-    starts clean, as before. Must be called before the SCOUTING transition,
-    while the session still reads as suspended.
+    Fresh, unless `continues_parked`: the turn continues a task whose
+    earlier legs parked (ask_user, await_workers with suspend) and wrote no
+    outcome row. Then their tool record moves into this turn, so the row
+    written when the task finishes covers every leg, and the parked record
+    is cleared so no later turn inherits it again. Only _run_agent_safe
+    passes it, from the start state and message; it no longer reads the
+    state, so a parent moved to IDLE_READY by the worker timeout still
+    carries its legs, and an interjection does not take them.
     """
     fresh = TurnState()
-    try:
-        suspended = sv2._current_state(session) in (
-            sv2.SessionStateV2.AWAITING_USER,
-            sv2.SessionStateV2.AWAITING_WORKERS,
-        )
-    except Exception:
-        suspended = False
-    if suspended and session.turn.tool_summary:
-        fresh.tool_summary = copy.deepcopy(session.turn.tool_summary)
+    if not continues_parked:
+        return fresh
+    legs = int(getattr(session, "_parked_legs", 0) or 0)
+    if legs <= 0:
+        return fresh
+    fresh.tool_summary = copy.deepcopy(session._parked_tools or {})
+    fresh.tool_summary_attempts = copy.deepcopy(session._parked_attempts or [])
+    fresh.root_msg_id = session._parked_root_msg_id
+    fresh.legs = legs + 1
+    _clear_parked(session)
     return fresh
 
 
@@ -2525,7 +2569,16 @@ class SessionManager:
             # instead, where no prior turn can still be in flight: prompt(),
             # _process_pending (the queued-popped path) and
             # _resume_from_workers.
-            session.turn = _next_turn_state(session)
+            _entry_state = sv2._current_state(session)
+            _continues = (
+                _entry_state is sv2.SessionStateV2.AWAITING_USER
+                or (_entry_state is sv2.SessionStateV2.AWAITING_WORKERS and not interjection)
+                or (
+                    isinstance(message, str)
+                    and (message.startswith(_WORKER_RESUME_PREFIX) or message.startswith(_WORKER_TIMEOUT_PREFIX))
+                )
+            )
+            session.turn = _next_turn_state(session, continues_parked=_continues)
             session.turn.interjection = interjection
             session._awaiting_workers_since = None
 
@@ -2598,6 +2651,7 @@ class SessionManager:
         except asyncio.CancelledError:
             _was_cancelled = True
             session.termination_reason = "cancelled"
+            _clear_parked(session)
             current = sv2._current_state(session)
             if current != sv2.SessionStateV2.CANCELLING:
                 # Use "cancel-during-pause" for the two paused states — that's
@@ -2977,6 +3031,7 @@ class SessionManager:
 
         # FINALIZING → IDLE_READY — turn fully done. An interjection that
         # ends while watched workers still run parks the parent again.
+        _reparked = False
         if sv2._current_state(session) == sv2.SessionStateV2.FINALIZING:
             if self._should_repark(session):
                 try:
@@ -2986,6 +3041,7 @@ class SessionManager:
                         "workers-still-pending",
                     )
                     session._awaiting_workers_since = None
+                    _reparked = True
                 except Exception as _e:
                     logger.error("Workers-still-pending transition failed: %s", _e)
             if sv2._current_state(session) == sv2.SessionStateV2.FINALIZING:
@@ -2997,6 +3053,14 @@ class SessionManager:
                     )
                 except Exception as _e:
                     logger.error("Turn-complete transition failed: %s", _e)
+
+        # A leg that parked wrote no row: keep its tools for the leg that
+        # continues the task. A re-parked interjection wrote its own row.
+        if not _reparked and sv2._current_state(session) in (
+            sv2.SessionStateV2.AWAITING_USER,
+            sv2.SessionStateV2.AWAITING_WORKERS,
+        ):
+            _park_leg(session)
 
         # Clear the turn-scoped user-msg id; the next turn will set its own.
         # Capture it first — the sweep uses it to exclude the just-completed
@@ -3939,6 +4003,7 @@ class SessionManager:
         parent._watched_worker_ids.clear()
         _clear_finished_watch(parent)
         parent._awaiting_workers_since = None
+        _clear_parked(parent)
         self._persist_watched(parent)
         parent.emit_event({"type": "turn.complete"})
         try:
