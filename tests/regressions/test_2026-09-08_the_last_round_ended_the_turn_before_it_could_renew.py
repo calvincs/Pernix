@@ -148,18 +148,20 @@ async def _drive(
     # 2026-12-08: the window renews without a count; the per-turn constant
     # is what ends a turn that never stops calling tools.
     monkeypatch.setattr("core.agent.MAX_ROUNDS_PER_TURN", ceiling)
-    # The clock renewal only runs with a session clock set; pin one so the
-    # result does not depend on the installed settings file.
-    monkeypatch.setattr("config.settings.llm_session_timeout", 600)
-    extends: list[tuple[str, float, float]] = []
-    monkeypatch.setattr(
-        "core.llm.client.renew_phase_budget",
-        lambda sid, window, ceiling=0.0: extends.append((sid, window, ceiling)) or window,
-    )
-
+    # Each renewal is counted by its turn.round_renewal event (2026-12-08:
+    # the renewal no longer touches any clock).
+    extends: list[dict] = []
     sid = db.create_session(title="H01")
     session = AgentSession(session_id=sid, session_type=session_type)
     session.last_scout_report = ScoutReport(recommended_tools=["step_tool"])
+    _emit = session.emit_event
+
+    def _record(event):
+        if event.get("type") == "turn.round_renewal":
+            extends.append(event)
+        return _emit(event)
+
+    session.emit_event = _record
     fake = client_cls(extends, session, on_call=on_call)
     monkeypatch.setattr("core.agent.get_llm_client", lambda: fake)
     monkeypatch.setattr("core.llm.client._client", fake)

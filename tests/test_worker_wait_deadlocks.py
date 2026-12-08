@@ -620,40 +620,6 @@ async def test_run_agent_safe_resets_retry_flags_at_turn_start(mgr, monkeypatch)
     assert reflect_flag is False, f"reflect_retry_requested must be reset at start of turn; got {reflect_flag}"
 
 
-async def test_resume_from_workers_extends_session_budget(mgr, monkeypatch):
-    """Workers may run for a long time; on resume the parent's LLM budget
-    can already be drained, causing scout to raise LLMSessionTimeoutError
-    on the synthesis turn. _resume_from_workers now extends the budget
-    first — same root cause and fix shape as the cron orchestrator fix."""
-    parent_id = mgr.create_session(title="P")
-    parent = mgr.get(parent_id)
-    # Pretend the parent is already idle so _resume_from_workers takes
-    # the queue-as-pending branch and we don't need a real agent runner.
-    parent._state_v2 = sv2.SessionStateV2.IDLE_READY
-
-    extend_calls: list[tuple] = []
-
-    def fake_extend(sid, secs):
-        extend_calls.append((sid, secs))
-        return 1800.0 + secs
-
-    monkeypatch.setattr("core.llm.client.extend_session_budget", fake_extend)
-    monkeypatch.setattr("config.settings.llm_session_timeout", 1800)
-
-    # Stub _process_pending so we don't try to run the agent.
-    async def noop(_session):
-        return
-
-    monkeypatch.setattr(mgr, "_process_pending", noop)
-
-    await mgr._resume_from_workers(parent)
-
-    assert extend_calls, "Resume must extend the parent's LLM budget"
-    sid, secs = extend_calls[0]
-    assert sid == parent_id
-    assert secs == 2 * 1800.0
-
-
 # ---------------------------------------------------------------------------
 # Bug A — boot-time PROCESSING reconciliation
 # ---------------------------------------------------------------------------

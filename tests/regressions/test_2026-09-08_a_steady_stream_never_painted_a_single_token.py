@@ -16,7 +16,7 @@ separate 500 ms timer that was never reset per token — kept updating the
 SIDEBAR preview, so the sidebar showed text the transcript did not.
 
 S12 also caused silent text loss, which is the part the filing missed.
-`stream.error` and `stream.budget_exhausted` did no final render at all, and
+`stream.error` (and the since-removed `stream.budget_exhausted`) did no final render at all, and
 `_dropEmptyStreamingBubble()` declines to remove a bubble whose `_collected` is
 non-empty — so a turn that broke after 1,500 streamed characters left an empty
 assistant card above an error line, with `_rawContent` unset so copy-message
@@ -241,15 +241,6 @@ await runScenario(build, async h => {
   out.error_bubbleRemoved = bubble.removed;
 });
 
-await runScenario(build, async h => {
-  const chunk = 'y'.repeat(300);
-  for (let i = 0; i < 5; i++) h.fire({ type: 'stream.token', seq: 800 + i, session_id: 'A', content: chunk });
-  const bubble = h.peek('_streamingEl');
-  h.fire({ type: 'stream.budget_exhausted', seq: 900, session_id: 'A', message: 'no further retries' });
-  out.budget_bubbleText = bubble.querySelector('.content').textContent.length;
-  out.budget_rawContent = (bubble._rawContent || '').length;
-});
-
 // -- a turn that streamed nothing still drops its empty card ----------------
 await runScenario(build, async h => {
   run(h.ctx, `_streamingEl = appendMessage('assistant', ''); _collected = ''; state.streaming = true;`);
@@ -404,12 +395,6 @@ def test_a_stream_error_paints_what_already_arrived(s12):
     assert s12["error_bubbleText"] == 1500
     assert s12["error_rawContent"] == 1500
     assert s12["error_bubbleRemoved"] is False
-
-
-def test_an_exhausted_budget_paints_what_already_arrived(s12):
-    """Same shape, same fix — the other terminal handler with no final render."""
-    assert s12["budget_bubbleText"] == 1500
-    assert s12["budget_rawContent"] == 1500
 
 
 def test_a_turn_that_streamed_nothing_still_drops_its_empty_card(s12):

@@ -51,29 +51,3 @@ def test_stream_death_leaves_a_notification():
     assert "stream error" in notes[0]["title"]
     assert "not graded" in notes[0]["body"]
     assert session.termination_reason == "error"
-
-
-def test_budget_soft_land_does_not_notify():
-    """Budget exhaustion has its own transcript notice and reflect still runs
-    — the stream-death notification is only for genuine errors."""
-    from core.agent import _end_turn_on_stream_error
-    from sessions.state import AgentSession
-
-    sid = db.create_session(title="ARC run")
-    session = AgentSession(session_id=sid)
-    session.emit_event = lambda e: None
-
-    async def _save(role, content, partial=0):
-        return 1
-
-    asyncio.run(
-        _end_turn_on_stream_error(
-            session=session,
-            session_id=sid,
-            error="session exceeded the 1800s LLM time limit",
-            partial_content="",
-            save_turn_msg=_save,
-        )
-    )
-    assert [n for n in db.get_notifications() if n.get("session_id") == sid] == []
-    assert session.termination_reason == "budget_exhausted"

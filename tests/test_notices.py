@@ -38,11 +38,16 @@ def wires(monkeypatch):
 
 
 def test_default_tier_and_session_type_map():
-    assert notices.resolve_tier("sessions.timeout") == "interrupt"
-    assert notices.resolve_tier("sessions.timeout", "normal") == "interrupt"
-    assert notices.resolve_tier("sessions.timeout", "cron") == "bell"
-    assert notices.resolve_tier("sessions.timeout", "worker") == "drop"
-    assert notices.resolve_tier("sessions.timeout", "snooze") == "log"
+    assert notices.resolve_tier("sessions.stream_error") == "interrupt"
+    assert notices.resolve_tier("sessions.stream_error", "normal") == "interrupt"
+    assert notices.resolve_tier("sessions.goal_budget", "cron") == "bell"
+    assert notices.resolve_tier("sessions.stream_error", "worker") == "drop"
+    assert notices.resolve_tier("sessions.stream_error", "snooze") == "log"
+
+
+def test_the_session_clock_notice_category_is_gone():
+    # 2026-12-08: the session clock was removed, and its notice with it.
+    assert "sessions.timeout" not in notices.CATEGORIES
 
 
 def test_reflect_notice_categories_are_gone():
@@ -92,18 +97,18 @@ def test_interrupt_tier_reaches_sse_and_the_bus(wires):
     assert bus.events[0]["urgency"] == "high"
 
 
-def test_worker_session_timeout_is_recorded_nowhere(wires):
+def test_worker_session_stream_error_is_recorded_nowhere(wires):
     sse, bus = wires
-    assert notices.notify("sessions.timeout", "Worker: x: timed out", session_type="worker") == ""
+    assert notices.notify("sessions.stream_error", "Worker: x: stream error", session_type="worker") == ""
     assert sse.events == [] and bus.events == []
     assert db.list_notifications("log") == []
 
 
 def test_session_type_is_looked_up_from_the_session_row(wires, monkeypatch):
     monkeypatch.setattr(db, "get_session", lambda sid: {"session_type": "worker"})
-    assert notices.notify("sessions.timeout", "Session ran out of LLM time", session_id="abc") == ""
+    assert notices.notify("sessions.stream_error", "Turn ended on a stream error", session_id="abc") == ""
     monkeypatch.setattr(db, "get_session", lambda sid: {"session_type": "snooze"})
-    notices.notify("sessions.timeout", "Session ran out of LLM time", session_id="abc")
+    notices.notify("sessions.stream_error", "Turn ended on a stream error", session_id="abc")
     assert db.list_notifications("log")[0]["tier"] == "log"
 
 

@@ -5124,21 +5124,6 @@ function handleEvent(event) {
         updateStatus(`Continuing (length limit hit, ${event.attempt || '?'}${max})…`);
     }
 
-    else if (type === 'stream.budget_exhausted') {
-        _closeThinkingRound();
-        // Same silent-loss shape as stream.error: the turn ends, so whatever
-        // streamed before the budget ran out has to be painted first.
-        _finalizeStreamingBubble();
-        _dropEmptyStreamingBubble();
-        appendMessage('system', `LLM budget exhausted: ${event.message || 'no further retries'}`);
-        updateStatus('');
-        _collected = '';
-        _streamingEl = null;
-        state.streaming = false;
-        _showSendButton();
-        _clearToolStatus();
-    }
-
     else if (type === 'session.waiting_llm') {
         updateStatus('Waiting for model…');
     }

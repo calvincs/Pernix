@@ -211,76 +211,6 @@ def _build_retry_directive(session) -> str:
     return (session.turn.reflect_lessons or "").strip()
 
 
-def _check_session_budget_or_raise(session_id: str) -> None:
-    """Raise LLMSessionTimeoutError if the session's LLM time budget is gone.
-
-    Called at the top of scout phases (initial turn and retry)
-    to fail a turn cleanly via the existing scout-error path rather than
-    letting run_scout's primary + fallback + the agent's first acquire each
-    raise LLMSessionTimeoutError, producing three ERROR log lines and a
-    confusing 0-content agent-error finalize for the same turn.
-    """
-    try:
-        from core.llm.client import session_seconds_remaining
-
-        remaining = session_seconds_remaining(session_id)
-    except Exception:
-        return
-    if remaining <= 0.0:
-        from core.llm.semaphore import LLMSessionTimeoutError
-
-        raise LLMSessionTimeoutError(
-            f"Session {session_id[:12]} LLM time budget "
-            f"exhausted (>{settings.llm_session_timeout:.0f}s) — "
-            f"turn aborted before scout"
-        )
-
-
-def _broadcast_session_timeout_notification(session) -> None:
-    """Notify the user that a session ran out of LLM time budget.
-
-    Recovery is one user message away: SessionManager.prompt() resets the
-    wall-clock budget on every fresh turn (and on every answer to an
-    ask_user). The notification surfaces *which* session needs that nudge
-    so the user doesn't have to guess from a silent UI.
-
-    Best-effort. Never re-raises — failure to notify must not mask the
-    underlying error path. Tier and delivery come from the sessions.timeout
-    category (interrupt for a normal session, bell for cron, nothing for
-    a worker).
-    """
-    try:
-        session_id = session.session_id
-        # AgentSession is the in-memory shape; the human title lives on
-        # the DB row. Fall back to the short id if the lookup fails.
-        try:
-            row = db.get_session(session_id) or {}
-            session_title = (row.get("title") or "").strip() or session_id[:8]
-        except Exception:
-            session_title = session_id[:8]
-        title = "Session ran out of LLM time"
-        body = (
-            f'"{session_title}" hit its wall-clock LLM budget. '
-            "Send a new message to give it a fresh time window — your reply "
-            "resets the clock."
-        )
-        # core.notices records the row and does the SSE + push emission;
-        # broadcast() also reaches this session's own stream subscribers.
-        notices.notify(
-            "sessions.timeout",
-            title,
-            body,
-            session_id=session_id,
-            link={"kind": "session", "id": session_id},
-            session_type=getattr(session, "session_type", None),
-        )
-    except Exception as _outer:
-        logger.warning(
-            "Broadcasting session-timeout notification failed: %s",
-            _outer,
-        )
-
-
 # The states whose exit routes through _map_termination_to_v2_reason: the
 # loop-complete finally in _run_agent_safe and the reflect-retry finally both
 # use this tuple. It is a module constant so the regression test can multiply
@@ -1592,7 +1522,7 @@ class SessionManager:
 
         Triggers on termination_reason ∈ {complete, round_ceiling,
         budget_exhausted} — the latter two ARE the long-running case (the
-        turn ran out of rounds or LLM session budget mid-goal, not out of
+        turn ran out of rounds or goal budget mid-goal, not out of
         work). Never on cancelled/error/compaction_failed (a human is
         needed), and never on stuck_loop: the turn was force-broken out of a
         repetition loop, so handing it a fresh turn on the same approach is
@@ -1644,23 +1574,6 @@ class SessionManager:
             # gate above short-circuits on every later turn.
             await self._limit_goal(session, goal, f"continuation budget spent ({used_cont}/{budget})")
             return
-
-        # Every continuation inherits the running LLM session clock, whatever
-        # ended the turn before it: a synthetic message gets none of the reset
-        # a real user row gets (_process_pending only resets for entry.msg_id,
-        # and this entry has none by design). So the window has to be opened
-        # here, for round_ceiling and complete as much as for budget_exhausted
-        # — the old branch extended only the last of the three, and a
-        # round-ceiling continuation started on a clock that was already spent.
-        #
-        # Clock-relative, not base-relative. extend_session_budget grants
-        # headroom against the BASE timeout, so a fixed argument is idempotent:
-        # three cycles of "extend by one base timeout" granted [1799s, 0s, 0s],
-        # and a single prior spawn_worker had already installed a larger cap,
-        # which swallowed even the first grant. The ceiling is what keeps this
-        # from being an unlimited self-service bypass — one window per
-        # authorized continuation plus one per worker, capped at 24h.
-        self._renew_continuation_budget(session, budget)
 
         # Debit and enqueue in ONE transaction against the outbox. They used
         # to be a durable update_goal followed by an append to an in-memory
@@ -1742,41 +1655,6 @@ class SessionManager:
             )[:2000]
         except Exception:
             return ""
-
-    def _renew_continuation_budget(self, session: AgentSession, continuation_budget: int) -> float:
-        """Give the next goal continuation a real window. Returns its headroom.
-
-        The ceiling is the whole point: an active goal is authorization to run
-        `continuation_budget` more phases, not authorization to keep buying
-        wall-clock forever. Once the cumulative cap is reached this grants
-        nothing, the continuation dies on its own acquire, and that death is
-        typed as a time-budget exhaustion rather than a provider failure.
-        """
-        base = float(settings.llm_session_timeout) if settings.llm_session_timeout > 0 else 0.0
-        if base <= 0:
-            return float("inf")  # 0 = unlimited; there is no window to renew
-        try:
-            from core.llm.client import phase_budget_ceiling, renew_phase_budget
-
-            ceiling = phase_budget_ceiling(base, continuation_budget, len(getattr(session, "worker_ids", ()) or ()))
-            headroom = renew_phase_budget(session.session_id, base, ceiling)
-        except Exception as _e:
-            logger.warning("Session budget renewal failed for goal continuation: %s", _e)
-            return 0.0
-        if headroom <= 0:
-            logger.warning(
-                "Session %s: goal continuation gets no headroom — cumulative budget ceiling of %.0fs reached",
-                session.session_id[:12],
-                ceiling,
-            )
-        else:
-            logger.info(
-                "Session %s: goal continuation window renewed — %.0fs headroom (ceiling %.0fs)",
-                session.session_id[:12],
-                headroom,
-                ceiling,
-            )
-        return headroom
 
     async def _limit_goal(self, session: AgentSession, goal: dict, reason: str) -> None:
         await asyncio.to_thread(db.update_goal, goal["id"], status="budget_limited")
@@ -2454,19 +2332,6 @@ class SessionManager:
             # a clean turn as errored based on last-turn state.
             session.error = None
             session.termination_reason = None
-            # Reset the LLM wall-clock budget for this fresh user turn.
-            # Without this, the budget tracks wall-clock time from the
-            # session's FIRST EVER acquire and never resets, so a user
-            # who chats for >llm_session_timeout seconds (default 1800)
-            # gets "LLM time budget exhausted — turn aborted before scout"
-            # on every subsequent message even though most of that time
-            # was them typing. New user message = fresh budget window.
-            try:
-                from core.llm.client import reset_session_budget as _reset_budget
-
-                _reset_budget(session_id)
-            except Exception as _e:
-                logger.debug("Budget reset failed for %s: %s", session_id, _e)
             if self._agent_runner is None:
                 session.emit_event(
                     {
@@ -2820,55 +2685,24 @@ class SessionManager:
         except Exception as e:
             logger.error("Agent error in session %s: %s", session.session_id, e, exc_info=True)
             session.error = str(e)
-            # Budget-exhaustion is a special class of error: the user can
-            # recover by sending a new message (which resets the wall-clock
-            # budget). Classify it before the state transition, because what
-            # this turn is called decides whether the goal driving it may
-            # continue. A continuation that died on its FIRST acquire was
-            # filed as scout_error — not one of the reasons
-            # _maybe_enqueue_goal_continuation accepts — so the goal stalled
-            # at status=active with its allowance already debited and nothing
-            # left to spend it. The wall it hit was the clock, not the scout.
-            try:
-                from core.llm.semaphore import LLMSessionTimeoutError
-
-                is_budget_exhausted = isinstance(e, LLMSessionTimeoutError)
-            except Exception:
-                is_budget_exhausted = False
-
             current = sv2._current_state(session)
             if current == sv2.SessionStateV2.SCOUTING:
-                session.termination_reason = "budget_exhausted" if is_budget_exhausted else "scout_error"
+                session.termination_reason = "scout_error"
                 _go(
                     session,
                     sv2.SessionStateV2.FINALIZING,
-                    # The edge is still "the turn died during scout" —
-                    # only the classification of WHY changes.
                     "scout-error",
-                    termination_reason=(
-                        sv2.TerminationReason.BUDGET_EXHAUSTED
-                        if is_budget_exhausted
-                        else sv2.TerminationReason.SCOUT_ERROR
-                    ),
+                    termination_reason=sv2.TerminationReason.SCOUT_ERROR,
                 )
             else:
-                session.termination_reason = "budget_exhausted" if is_budget_exhausted else "error"
+                session.termination_reason = "error"
                 _go(
                     session,
                     sv2.SessionStateV2.FINALIZING,
                     "agent-error",
-                    termination_reason=(
-                        sv2.TerminationReason.BUDGET_EXHAUSTED if is_budget_exhausted else sv2.TerminationReason.ERROR
-                    ),
+                    termination_reason=sv2.TerminationReason.ERROR,
                 )
             session.emit_event({"type": "stream.error", "error": str(e)})
-
-            # Notify the user so they know which session needs a nudge, rather
-            # than leaving them to wonder why their conversation went quiet.
-            # Worker sessions record nothing: the sessions.timeout category
-            # drops them (the orchestrator owns those).
-            if is_budget_exhausted:
-                _broadcast_session_timeout_notification(session)
         finally:
             # This task owns the run until verification, retries and cleanup
             # have finished. Settle its handle before dispatching another run:
@@ -3442,7 +3276,6 @@ class SessionManager:
         the question was pending).
         """
         session.emit_event({"type": "scout.start"})
-        _check_session_budget_or_raise(session.session_id)
 
         from core.scout.runner import build_session_brief, run_scout
 
@@ -4116,19 +3949,6 @@ class SessionManager:
             await self._settle_cancelled_awaiting_workers(parent)
             return
 
-        # Workers may have run for a long time, draining the parent's LLM
-        # budget. Extend it before the synthesis turn so scout doesn't
-        # immediately raise LLMSessionTimeoutError. Mirrors the spawn-time
-        # extension in core/extensions/orchestration/spawn_worker.
-        try:
-            from core.llm.client import extend_session_budget as _extend
-
-            base = float(settings.llm_session_timeout) if settings.llm_session_timeout > 0 else 0.0
-            if base > 0:
-                _extend(parent.session_id, base * 2)
-        except Exception as _ext_err:
-            logger.debug("Resume-from-workers budget extend failed: %s", _ext_err)
-
         deferred_task: asyncio.Task | None = None
         try:
             async with parent.lock:
@@ -4363,22 +4183,6 @@ class SessionManager:
             # Synthetic entries (worker resume, worker timeout) have none.
             if entry.msg_id is not None:
                 session.current_turn_user_msg_id = entry.msg_id
-                # A queued user message is still a new user turn: give it the
-                # same fresh LLM budget window prompt() grants on immediate
-                # dispatch (manager.py "Reset the LLM wall-clock budget"
-                # block). Without this, a message queued behind a long turn —
-                # or one that pre-empted a reflect retry — runs on the prior
-                # turn's clock; session a45fa830cef9 lost three RLM runs to a
-                # cap whose window opened two turns earlier. Synthetic entries
-                # keep the running clock on purpose: they continue the same
-                # piece of work, and a self-triggered turn must not be able to
-                # refresh its own budget.
-                try:
-                    from core.llm.client import reset_session_budget as _reset_budget
-
-                    _reset_budget(session.session_id)
-                except Exception as _e:
-                    logger.debug("Budget reset failed for %s: %s", session.session_id, _e)
 
             # Retire the previous turn's outcome. session.error and
             # session.termination_reason are session-scoped, and prompt()
