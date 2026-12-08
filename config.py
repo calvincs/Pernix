@@ -30,6 +30,11 @@ _NO_PERSIST = {
 # always the safe value; the CLI is the only activation path.
 _RUNTIME_ONLY = {"auto_approve_dangerous"}
 
+# String fields whose empty value is a real choice, not a truncated write.
+# load() normally drops "" for a field with a non-empty default (base URLs,
+# enums), which made clearing one of these in Settings revert on restart.
+_CLEARABLE_STR_FIELDS = {"embedding_fallback_model", "workspace_scratch_dirs"}
+
 
 def _parse_env(path: Path = ENV_PATH) -> dict[str, str]:
     """Parse .env file into dict. Handles KEY=value and KEY="quoted value"."""
@@ -865,8 +870,9 @@ class Settings:
                 continue
             current = getattr(instance, key)
             try:
-                # Skip empty strings when the default is non-empty (e.g. base URLs)
-                if isinstance(current, str) and current and value == "":
+                # Skip empty strings when the default is non-empty (e.g. base
+                # URLs, enums), except for fields where "" means "none".
+                if isinstance(current, str) and current and value == "" and key not in _CLEARABLE_STR_FIELDS:
                     continue
                 if isinstance(current, bool):
                     if isinstance(value, bool):
