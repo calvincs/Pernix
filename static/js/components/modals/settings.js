@@ -17,6 +17,7 @@ let _closeOverlay = null;  // teardown from a11y.js openOverlay()
 let _statusTimer = null;  // pending auto-clear of the footer status line
 let _original = {};  // snapshot of settings when modal opened
 let _models = [];    // [{id, valid: null|true|false, info: {}}]
+let _openaiModels = [];  // [{id}] — openai_models; no validate endpoint, so no marks
 let _availableModels = [];  // [{id, provider, ...}] from GET /api/models
 let _ollamaModels = [];     // [{name, size, family, parameter_size, quantization}]
 let _ollamaError = '';
@@ -25,6 +26,10 @@ let _ollamaLoading = false;
 // Settings the server refuses to change over the API (api/routers/health.py
 // _LOCKED_FIELDS). A POST carrying them is dropped without a word, so the
 // controls render read-only instead of pretending the edit took.
+//
+// The schema's `locked` flag is the authority (_isLocked); this set is only
+// the fallback for a server whose schema did not load or does not publish
+// the key (auth_token is redacted, so it never appears there).
 const LOCKED_KEYS = new Set([
     'shell_security_mode',
     'shell_allowlist',
@@ -36,7 +41,37 @@ const LOCKED_KEYS = new Set([
 ]);
 
 const LOCKED_NOTE = 'Edit-locked. The settings API rejects changes to this field so a prompt-injected '
-    + 'agent cannot widen its own sandbox through it. Change it in data/settings.json and restart.';
+    + 'agent cannot widen its own sandbox or access through it. Change it in data/settings.json and restart.';
+
+/** Is this key edit-locked? The server's schema says so when it publishes the
+ *  key; otherwise the hard-coded list above, which matches today's server. */
+function _isLocked(key) {
+    const rec = _schemaFor(key);
+    if (rec && typeof rec.locked === 'boolean') return rec.locked;
+    return LOCKED_KEYS.has(key);
+}
+
+// What the restart badge says, per kind of restart the schema reports
+// (`restart_kind`). The short clause leads; the second sentence says why.
+const RESTART_KIND_NOTES = {
+    server: 'Needs a server restart. Saving stores the value; the running server keeps the old one until then.',
+    router: 'Applies after a restart (provider slots). Saving stores the value; the running process keeps '
+        + 'its current slot count until the server restarts.',
+    tools: 'Applies after a restart (tool set). The runtime checks honour this immediately, but the '
+        + 'agent-facing tools only appear or disappear after a restart.',
+};
+
+/** The restart badge's text for a field, or '' for none. The schema's
+ *  `restart_kind` wins when published ('' = no restart); a server without it
+ *  falls back to the field's own `restart` prose. */
+function _restartNote(field) {
+    const rec = _schemaFor(field.key);
+    if (rec && typeof rec.restart_kind === 'string') {
+        if (!rec.restart_kind) return '';
+        return RESTART_KIND_NOTES[rec.restart_kind] || RESTART_KIND_NOTES.server;
+    }
+    return field.restart || '';
+}
 
 // The server only reports restart_required for the network group, but many
 // other values are read exactly once at startup — when the LLM router is
@@ -55,9 +90,14 @@ const RESTART_EXTRA_KEYS = new Set([
 ]);
 
 function restartKeys() {
-    const keys = new Set(RESTART_EXTRA_KEYS);
+    const keys = new Set();
+    for (const key of RESTART_EXTRA_KEYS) {
+        const rec = _schemaFor(key);
+        const kind = rec && typeof rec.restart_kind === 'string' ? rec.restart_kind : null;
+        if (kind !== '') keys.add(key);
+    }
     for (const field of allSettingFields()) {
-        if (field.restart) keys.add(field.key);
+        if (_restartNote(field)) keys.add(field.key);
     }
     return keys;
 }
@@ -104,23 +144,25 @@ const SECTIONS = [
     {
         title: 'LLM Providers',
         tab: 'providers',
-        description: 'Configure endpoints and concurrency for LLM providers. Max Concurrent limits parallel requests per provider. Session LLM Timeout caps how long a single session may hold LLM slots — prevents a hung or runaway session from blocking others indefinitely (0 = unlimited). Reasoning applies to Ollama models that have a thinking mode (the qwen3 family, nemotron3, …) and is off for both roles by default: it buys quality on hard turns and costs latency and output tokens everywhere. If Primary and Background name the same model the two cannot be told apart — Primary\'s setting applies to both. Model selection is on the Models tab.',
+        description: 'Configure endpoints and concurrency for LLM providers. Requests at once limits parallel requests per provider. Reasoning applies to Ollama models that have a thinking mode (the qwen3 family, nemotron3, …) and is off for both roles by default: it buys quality on hard turns and costs latency and output tokens everywhere. If Primary and Background name the same model the two cannot be told apart — Primary\'s setting applies to both. Model selection is on the Models tab.',
         fields: [
             { key: 'llm_base_url', label: 'Ollama Base URL', type: 'text' },
-            { key: 'llm_max_concurrent', label: 'Ollama Max Concurrent', type: 'number', min: 1, max: 20, restart: RESTART_ROUTER },
+            { key: 'llm_max_concurrent', label: 'Ollama: requests at once', type: 'number', min: 1, max: 20, restart: RESTART_ROUTER,
+              hint: 'How many requests Pernix sends to this server at the same time. Match it to what the server can run.' },
             { key: 'ollama_chat_enabled', label: 'Ollama Serves Chat Models', type: 'bool', hint: 'Turn off when Ollama is for embeddings only. Its chat models are then not offered to the agent or listed here.' },
             { key: 'ollama_think', label: 'Ollama Reasoning — Primary', type: 'bool' },
             { key: 'ollama_think_background', label: 'Ollama Reasoning — Background', type: 'bool' },
             { key: 'openrouter_base_url', label: 'OpenRouter URL', type: 'text' },
-            { key: 'openrouter_max_concurrent', label: 'OpenRouter Max Concurrent', type: 'number', min: 1, max: 20, restart: RESTART_ROUTER },
+            { key: 'openrouter_max_concurrent', label: 'OpenRouter: requests at once', type: 'number', min: 1, max: 20, restart: RESTART_ROUTER,
+              hint: 'Same, for this provider.' },
             { key: 'openrouter_cache_control', label: 'Anthropic Cache Breakpoints (via OpenRouter)', type: 'bool' },
             { key: 'openrouter_cache_rolling', label: 'Rolling Cache Breakpoint (via OpenRouter)', type: 'bool', hint: 'Moves one cache breakpoint forward with the conversation so a long tool loop reads its history from cache. Anthropic models via OpenRouter only.' },
             { key: 'openai_base_url', label: 'OpenAI URL (or any OpenAI-compatible server)', type: 'text' },
-            { key: 'openai_max_concurrent', label: 'OpenAI Max Concurrent', type: 'number', min: 1, restart: RESTART_ROUTER },
+            { key: 'openai_max_concurrent', label: 'OpenAI-compatible: requests at once', type: 'number', min: 1, restart: RESTART_ROUTER,
+              hint: 'Same, for this provider.' },
             { key: 'reasoning_effort', label: 'Reasoning Effort — Primary (self-hosted OpenAI-compatible)', type: 'select', options: REASONING_EFFORT_OPTIONS, hint: REASONING_EFFORT_HINT },
             { key: 'reasoning_effort_background', label: 'Reasoning Effort — Background (self-hosted OpenAI-compatible)', type: 'select', options: REASONING_EFFORT_OPTIONS, hint: REASONING_EFFORT_HINT },
             { key: 'reasoning_effort_tool_rounds', label: 'Reasoning Effort — Later rounds of a turn (self-hosted OpenAI-compatible)', type: 'select', options: REASONING_EFFORT_OPTIONS, hint: 'Round 1 of each turn uses the primary effort; later rounds of the same turn use this one. Empty = same as primary.' },
-            { key: 'llm_session_timeout', label: 'Session LLM Timeout (seconds)', type: 'number', min: 0, restart: RESTART_ROUTER },
             {
                 key: 'fallback_burn_alert_share',
                 label: 'Fallback-burn Alert Share (0–1 fraction)',
@@ -130,14 +172,14 @@ const SECTIONS = [
             {
                 key: 'fallback_burn_min_tokens',
                 label: 'Fallback-burn Volume Floor (tokens)',
-                type: 'number', min: 0,
+                type: 'number', min: 0, advanced: true,
                 hint: 'The alert stays quiet unless the 24h window carried at least this many total tokens — a quiet day that happened to fail over is noise, not the incident.',
             },
             {
                 key: 'paid_spend_alert_usd',
-                label: 'Paid-model Spend Alert (USD per 24 h)',
+                label: 'Paid spend alert (USD per day)',
                 type: 'number', min: 0, step: 0.5,
-                hint: 'Notifies when explicitly chosen paid models (workers, call_model, a paid session model) cost more than this over the trailing 24 h. Automatic failover has its own alert above. Watch-only; 0 disables.',
+                hint: 'You get a notice when paid models you chose have cost more than this in 24 hours. Nothing is stopped. 0 turns it off.',
             },
             {
                 key: 'model_prices',
@@ -167,43 +209,50 @@ const SECTIONS = [
             { key: 'compaction_threshold', label: 'Compaction Threshold (0–1 fraction)', type: 'number', step: 0.05 },
             { key: 'compaction_keep_tokens', label: 'Compaction Keep Tokens (tokens)', type: 'number' },
             { key: 'context_critical_threshold', label: 'Critical Reset Threshold (0–1 fraction)', type: 'number', step: 0.05 },
-            { key: 'view_prune_pressure', label: 'View Prune Pressure (0–1 fraction of budget)', type: 'number', step: 0.05 },
-            { key: 'view_prune_keep_recent', label: 'View Prune Keep Recent (messages)', type: 'number' },
-            { key: 'view_prune_min_chars', label: 'View Prune Min Chars', type: 'number' },
+            { key: 'view_prune_pressure', label: 'View Prune Pressure (0–1 fraction of budget)', type: 'number', step: 0.05, advanced: true },
+            { key: 'view_prune_keep_recent', label: 'View Prune Keep Recent (messages)', type: 'number', advanced: true },
+            { key: 'view_prune_min_chars', label: 'View Prune Min Chars', type: 'number', advanced: true },
         ],
     },
     {
         title: 'Agent',
         tab: 'agent',
-        description: 'Limits on the agent loop. Max Tool Rounds is a backstop against a runaway loop, not a spend cap — goal token/time budgets and the stuck detector are the real guards, so a high value is fine. Scout sends a lightweight model (the Background role) ahead to discover relevant tools and context before the Primary model responds. Forced follow-up: when a reply ends by announcing more work ("Next, I\'ll…") without doing it, the harness injects one bounded in-turn nudge to keep the agent working instead of ending the turn.',
+        description: 'Limits on the agent loop. The progress check (under Advanced) looks at a long turn every so many steps: healthy work continues, a loop is stopped — goal token/time budgets are the real limits. Scout sends a lightweight model (the Background role) ahead to discover relevant tools and context before the Primary model responds. Forced follow-up: when a reply ends by announcing more work ("Next, I\'ll…") without doing it, the harness injects one bounded in-turn nudge to keep the agent working instead of ending the turn.',
         fields: [
-            { key: 'max_tool_rounds', label: 'Max Tool Rounds', type: 'number' },
+            { key: 'max_tool_rounds', label: 'Progress check every (steps)', type: 'number', advanced: true,
+              hint: 'After this many steps in one turn Pernix checks that the work is still moving. Healthy work continues; a loop is stopped.' },
             { key: 'scout_enabled', label: 'Scout Enabled', type: 'bool' },
-            { key: 'scout_timeout', label: 'Scout Timeout (seconds)', type: 'number' },
+            { key: 'scout_timeout', label: 'Scout time limit (seconds)', type: 'number', advanced: true,
+              hint: 'If the scout has not reported by then, the turn starts without its briefing.' },
             {
                 key: 'scout_max_rounds',
                 label: 'Scout Rounds',
                 type: 'number',
+                advanced: true,
                 hint: 'Rounds the planner may use before the turn starts. 1 is fastest.',
             },
             { key: 'forced_followup_enabled', label: 'Forced Follow-up Nudge', type: 'bool' },
-            { key: 'forced_followup_max_per_turn', label: 'Max Forced Follow-ups / Turn', type: 'number', min: 0, max: 5 },
+            { key: 'forced_followup_max_per_turn', label: 'Max Forced Follow-ups / Turn', type: 'number', min: 0, max: 5, advanced: true },
             { key: 'steer_interrupt_stream_after_s', label: 'Correction Stops a Generation After (seconds, 0 = off)', type: 'number', min: 0, hint: 'A message you send while the model has been writing for at least this long stops that reply, so your correction is read next.' },
         ],
     },
     {
         title: 'Shell & Tools',
         tab: 'tools',
-        description: 'Timeouts and security for tool execution. Strict shell security restricts commands to a built-in allowlist. Permissive mode allows any command. Size caps below: 0 = no cap. RLIMIT_FSIZE caps each bash subprocess\'s file writes; lift it for large model/video downloads.',
+        description: 'Limits and security for tool execution. Strict shell security restricts commands to a built-in allowlist. Permissive mode allows any command. The limits under Advanced: 0 = no limit. The command file size limit caps each command\'s file writes; lift it for large model/video downloads.',
         fields: [
-            { key: 'tool_timeout', label: 'Tool Timeout (seconds)', type: 'number' },
-            { key: 'shell_timeout', label: 'Shell Timeout (seconds)', type: 'number' },
+            { key: 'shell_timeout', label: 'Command time limit (seconds)', type: 'number', advanced: true,
+              hint: 'A shell command with no limit of its own is stopped after this long. The agent can ask for up to 2 hours per command and uses background jobs for longer work.' },
             { key: 'shell_security_mode', label: 'Shell Security', type: 'select', options: ['permissive', 'strict'], risk: 'security' },
-            { key: 'shell_address_space_limit_bytes', label: 'Bash RLIMIT_AS (bytes, 0 = no cap)', type: 'number', min: 0 },
-            { key: 'shell_fsize_limit_bytes', label: 'Bash RLIMIT_FSIZE (bytes, 0 = no cap)', type: 'number', min: 0 },
-            { key: 'max_file_write_size', label: 'Max file_write Size (bytes, 0 = no cap)', type: 'number', min: 0 },
-            { key: 'max_edit_read_size', label: 'Max file_edit Read Size (bytes, 0 = no cap)', type: 'number', min: 0 },
-            { key: 'max_fetch_size', label: 'Max fetch_url Size (bytes)', type: 'number', min: 1024, max: 10000000 },
+            { key: 'shell_address_space_limit_bytes', label: 'Command memory limit (bytes)', type: 'number', min: 0, advanced: true,
+              hint: 'Per command. 0 means no limit.' },
+            { key: 'shell_fsize_limit_bytes', label: 'Command file size limit (bytes)', type: 'number', min: 0, advanced: true,
+              hint: 'Per command. 0 means no limit.' },
+            { key: 'max_file_write_size', label: 'File write limit (bytes)', type: 'number', min: 0, advanced: true,
+              hint: 'Per call. 0 means no limit.' },
+            { key: 'max_edit_read_size', label: 'File edit limit (bytes)', type: 'number', min: 0, advanced: true,
+              hint: 'Per call. 0 means no limit.' },
+            { key: 'max_fetch_size', label: 'Max fetch_url Size (bytes)', type: 'number', min: 1024, max: 10000000, advanced: true },
         ],
     },
     {
@@ -215,7 +264,7 @@ const SECTIONS = [
             { key: 'tavily_api_key', label: 'Tavily API Key', type: 'apikey', envKey: 'TAVILY_API_KEY' },
             { key: 'browser_enabled', label: 'Enable Browser (Playwright)', type: 'bool', restart: RESTART_TOOLS },
             { key: 'browser_headless', label: 'Headless Mode', type: 'bool' },
-            { key: 'browser_timeout', label: 'Page Load Timeout (seconds)', type: 'number', min: 5, max: 120 },
+            { key: 'browser_timeout', label: 'Page load time limit (seconds)', type: 'number', min: 5, max: 120, advanced: true },
         ],
     },
     {
@@ -299,21 +348,22 @@ const SECTIONS = [
                 min: 1,
                 hint: 'One tick is 60s of maintenance loop, so 10 = a check roughly every 10 minutes.',
             },
-            { key: 'snooze_max_cycle_seconds', label: 'Cycle Time Limit (seconds)', type: 'number', min: 60 },
+            { key: 'snooze_max_cycle_seconds', label: 'Cycle Time Limit (seconds)', type: 'number', advanced: true },
         ],
     },
     {
         title: 'Large-input runs (RLM)',
         tab: 'tools',
         term: 'Internal name: RLM \u2014 Recursive Language Models. Settings keys are rlm_*.',
-        description: 'Recursive Language Models: the agent processes inputs far beyond the context window (huge files, corpora, transcripts) by writing code in a sandboxed REPL that holds the input as a variable and delegates chunks to sub-LLM calls. The caps guard against runaway runs: iterations bounds root turns, sub-calls bounds total LLM spend per run, depth 2+ allows recursive child RLMs. Caps apply immediately; the rlm_process tool registers at startup, so enabling/disabling takes a restart. RLM adds no model roles of its own: the root runs on your Primary model and sub-calls run on Background (both set under Models → Model Roles).',
+        description: 'Recursive Language Models: the agent processes inputs far beyond the context window (huge files, corpora, transcripts) by writing code in a sandboxed REPL that holds the input as a variable and delegates chunks to sub-LLM calls. The limits under Advanced guard against runaway runs: the run limit is a backstop (a run that stops making progress ends much sooner), sub-calls bounds the model calls of one run, depth 2+ allows recursive child runs. Limits apply immediately; the rlm_process tool registers at startup, so enabling/disabling takes a restart. RLM adds no model roles of its own: the root runs on your Primary model and sub-calls run on Background (both set under Models → Model Roles).',
         fields: [
             { key: 'rlm_enabled', label: 'RLM Enabled', type: 'bool', restart: RESTART_TOOLS },
-            { key: 'rlm_max_iterations', label: 'Max Iterations', type: 'number' },
-            { key: 'rlm_max_subcalls', label: 'Max Sub-calls / Run', type: 'number' },
-            { key: 'rlm_max_concurrent_subcalls', label: 'Sub-call Concurrency', type: 'number' },
-            { key: 'rlm_max_depth', label: 'Max Recursion Depth', type: 'number' },
-            { key: 'rlm_timeout_seconds', label: 'Run Timeout (seconds)', type: 'number' },
+            { key: 'rlm_timeout_seconds', label: 'Large-input run limit (seconds)', type: 'number', advanced: true,
+              hint: 'Backstop for one large-input run. A run that stops making progress is ended much sooner.' },
+            { key: 'rlm_max_subcalls', label: 'Large-input sub-calls per run', type: 'number', advanced: true,
+              hint: 'Model calls one run may make. Lower it if your background model is paid.' },
+            { key: 'rlm_max_depth', label: 'Large-input recursion depth', type: 'number', advanced: true,
+              hint: '1 means sub-calls cannot start runs of their own.' },
             { key: 'rlm_run_retention_days', label: 'Run Data Retention (days)', type: 'number' },
         ],
     },
@@ -327,12 +377,13 @@ const SECTIONS = [
               hint: 'A stdio server is arbitrary local code. Off = remote (url) servers only.' },
             { key: 'mcp_default_safety', label: 'Default Tool Safety', type: 'select', options: ['safe', 'caution', 'dangerous'],
               hint: 'Stamped on MCP tools unless the server config overrides it. Server-sent destructive hints always escalate to dangerous.' },
-            { key: 'mcp_call_timeout', label: 'Call Timeout (seconds)', type: 'number', min: 5 },
-            { key: 'mcp_connect_timeout', label: 'Connect Timeout (seconds)', type: 'number', min: 5 },
-            { key: 'mcp_idle_seconds', label: 'Suspend Idle stdio Servers After (seconds, 0 = never)', type: 'number', min: 0 },
-            { key: 'mcp_max_servers', label: 'Max Servers', type: 'number', min: 1 },
-            { key: 'mcp_max_tools_per_server', label: 'Max Tools per Server', type: 'number', min: 1 },
-            { key: 'mcp_refresh_interval_s', label: 'Tool Re-check Interval (seconds, 0 = manual only)', type: 'number', min: 0 },
+            { key: 'mcp_call_timeout', label: 'MCP call time limit (seconds)', type: 'number', min: 5, advanced: true,
+              hint: 'For servers with no limit of their own in the server list.' },
+            { key: 'mcp_connect_timeout', label: 'Connect Timeout (seconds)', type: 'number', min: 5, advanced: true },
+            { key: 'mcp_idle_seconds', label: 'Suspend Idle stdio Servers After (seconds, 0 = never)', type: 'number', min: 0, advanced: true },
+            { key: 'mcp_max_servers', label: 'Max Servers', type: 'number', min: 1, advanced: true },
+            { key: 'mcp_max_tools_per_server', label: 'Max Tools per Server', type: 'number', min: 1, advanced: true },
+            { key: 'mcp_refresh_interval_s', label: 'Tool Re-check Interval (seconds, 0 = manual only)', type: 'number', min: 0, advanced: true },
         ],
     },
     {
@@ -393,9 +444,10 @@ const SECTIONS = [
     {
         title: 'Orchestration',
         tab: 'agent',
-        description: 'Controls for multi-worker task decomposition. Max workers limits parallel sub-agents.',
+        description: 'Controls for multi-worker task decomposition. Workers at once limits parallel sub-agents.',
         fields: [
-            { key: 'max_concurrent_workers', label: 'Max Workers', type: 'number' },
+            { key: 'max_concurrent_workers', label: 'Workers at once', type: 'number',
+              hint: 'How many helper sessions one task may run in parallel. More workers queue for the same model slots.' },
         ],
     },
     {
@@ -497,7 +549,7 @@ const SECTIONS = [
                     + 'never shown here. Type a new URL to replace it. Removing one entirely means editing '
                     + 'notify_webhook_url in data/settings.json — the API refuses to blank a URL field.',
             },
-            { key: 'notify_webhook_timeout', label: 'Webhook Timeout (seconds)', type: 'number', min: 1, max: 60 },
+            { key: 'notify_webhook_timeout', label: 'Webhook Timeout (seconds)', type: 'number', min: 1, max: 60, advanced: true },
         ],
     },
     {
@@ -962,7 +1014,8 @@ function _buildBadge(cls, label, tip) {
 // plain-language hint. Badges carry their explanation in `title` so the row
 // stays scannable and the detail is one hover/focus away.
 function _buildLabelCell(field) {
-    const { key, label, risk, restart, hint } = field;
+    const { key, label, risk, hint } = field;
+    const restart = _restartNote(field);
     const badges = [];
     if (risk === 'security') {
         badges.push(_buildBadge('badge-security', 'security',
@@ -971,7 +1024,7 @@ function _buildLabelCell(field) {
         badges.push(_buildBadge('badge-autonomy', 'autonomy',
             'Autonomy/spend: this lets the agent act or spend tokens without a human in the loop.'));
     }
-    if (LOCKED_KEYS.has(key)) badges.push(_buildBadge('badge-locked', 'locked', LOCKED_NOTE));
+    if (_isLocked(key)) badges.push(_buildBadge('badge-locked', 'locked', LOCKED_NOTE));
     if (restart) badges.push(_buildBadge('badge-restart', 'restart', restart));
 
     const children = [
@@ -1104,6 +1157,7 @@ function _setInvalid(key, message) {
     else _invalidKeys.delete(key);
     const row = document.getElementById(`row-${key}`);
     if (row) row.classList.toggle('setting-invalid', !!message);
+    if (row && message) _openFoldOf(row);
     const errEl = document.getElementById(`err-${key}`);
     if (errEl) {
         errEl.textContent = message || '';
@@ -1135,7 +1189,7 @@ function _validateNumber(field, input) {
 function _buildFieldMeta(field, input) {
     const rec = _schemaFor(field.key);
     if (!rec) return null;
-    const locked = LOCKED_KEYS.has(field.key);
+    const locked = _isLocked(field.key);
 
     const parts = [_defaultText(rec)];
     const range = _rangeText(field);
@@ -1187,7 +1241,7 @@ function _buildFieldMeta(field, input) {
 function buildField(field, value) {
     const { key, label, type, step, options, allowEmpty } = field;
     const { min, max } = _boundsFor(field);
-    const locked = LOCKED_KEYS.has(key);
+    const locked = _isLocked(key);
 
     let input;
     if (type === 'apikey') {
@@ -1276,7 +1330,9 @@ function buildField(field, value) {
 // the first validation pass has nowhere to paint. Replay it once it does.
 function _refreshValidationUI() {
     for (const [key, message] of _invalidKeys) {
-        document.getElementById(`row-${key}`)?.classList.add('setting-invalid');
+        const row = document.getElementById(`row-${key}`);
+        row?.classList.add('setting-invalid');
+        _openFoldOf(row);
         const errEl = document.getElementById(`err-${key}`);
         if (errEl) { errEl.textContent = message; errEl.hidden = false; }
     }
@@ -1328,6 +1384,9 @@ function _revertField(key) {
     if (key === 'openrouter_models') {
         _models = (_original.openrouter_models || []).map(id => ({ id, valid: null, info: null }));
         renderModelList();
+    } else if (key === 'openai_models') {
+        _openaiModels = (_original.openai_models || []).map(id => ({ id, valid: null, info: null }));
+        renderModelList(null, 'openai');
     } else if (key === 'cors_origins') {
         const editor = document.getElementById('origins-editor');
         if (editor) editor.replaceWith(_buildOriginsEditor(_original.cors_origins || []));
@@ -1350,7 +1409,7 @@ function collectChanges() {
         if (field.type === 'apikey') continue;  // handled separately
         // Locked fields render disabled; sending them would be a no-op the
         // server drops silently, which is exactly the lie we're removing.
-        if (LOCKED_KEYS.has(field.key)) continue;
+        if (_isLocked(field.key)) continue;
         if (field.type === 'certpath' || field.type === 'writeonly') {
             // Write-only: only a typed value is ever sent. There is no "clear"
             // path — update_settings rejects an empty string for any *_url
@@ -1383,6 +1442,7 @@ function collectChanges() {
     for (const field of MODEL_SELECT_FIELDS) {
         const input = document.getElementById(`setting-${field.key}`);
         if (!input) continue;
+        if (_isLocked(field.key)) continue;
         const value = field.type === 'bool' ? input.checked : input.value;
         if (value !== (field.type === 'bool' ? !!_original[field.key] : _original[field.key])) {
             changes[field.key] = value;
@@ -1395,13 +1455,19 @@ function collectChanges() {
     if (JSON.stringify(currentIds) !== JSON.stringify(originalIds)) {
         changes.openrouter_models = currentIds;
     }
+    if (Object.prototype.hasOwnProperty.call(_original, 'openai_models')) {
+        const oaIds = _openaiModels.map(m => m.id);
+        if (JSON.stringify(oaIds) !== JSON.stringify(_original.openai_models || [])) {
+            changes.openai_models = oaIds;
+        }
+    }
 
     // shell_env_mode / shell_env_denylist / shell_env_allowlist are deliberately
     // absent: the settings API locks them, so posting them changed nothing and
     // reported success anyway. The Environment tab now renders them read-only.
 
-    // Include CORS origins if changed
-    if (JSON.stringify(_corsOrigins) !== JSON.stringify(_original.cors_origins || [])) {
+    // Include CORS origins if changed (never when the server locks them)
+    if (!_isLocked('cors_origins') && JSON.stringify(_corsOrigins) !== JSON.stringify(_original.cors_origins || [])) {
         changes.cors_origins = _corsOrigins;
     }
 
@@ -1534,6 +1600,31 @@ function buildModelsTab() {
 
     renderModelList(listEl);
 
+    // OpenAI-compatible model names. Listing them routes bare names to that
+    // server. Shown only when this server has the setting.
+    let openaiSection = null;
+    if (Object.prototype.hasOwnProperty.call(_original, 'openai_models')) {
+        const oaList = el('div', { class: 'or-model-list', id: 'oa-model-list' });
+        const oaInput = el('input', {
+            type: 'text',
+            class: 'or-model-input',
+            placeholder: 'e.g. the model name your server serves',
+            'aria-label': 'OpenAI-compatible model name to add',
+        });
+        const oaBtn = el('button', { class: 'btn btn-primary btn-sm' }, [text('Add')]);
+        oaBtn.addEventListener('click', () => addModel(oaInput, oaList, 'openai'));
+        oaInput.addEventListener('keydown', (e) => {
+            if (e.key === 'Enter') addModel(oaInput, oaList, 'openai');
+        });
+        openaiSection = el('div', { class: 'settings-section' }, [
+            el('h3', {}, [text('OpenAI-compatible Models')]),
+            el('p', { class: 'or-hint' }, [text('Model names served by the OpenAI-compatible server. Listing them makes them available for any model role and routes their bare names to that server.')]),
+            oaList,
+            el('div', { class: 'or-model-add' }, [oaInput, oaBtn]),
+        ]);
+        renderModelList(oaList, 'openai');
+    }
+
     // Model role selects
     const selectFields = MODEL_SELECT_FIELDS.map(f => buildField(f, _original[f.key]));
     const selectSection = el('div', { class: 'settings-section' }, [
@@ -1542,26 +1633,41 @@ function buildModelsTab() {
         ...selectFields,
     ]);
 
-    return el('div', {}, [selectSection, buildOllamaSection(), container]);
+    return el('div', {}, [selectSection, buildOllamaSection(), container, ...(openaiSection ? [openaiSection] : [])]);
 }
 
-function renderModelList(listEl) {
-    if (!listEl) listEl = document.getElementById('or-model-list');
+// The two curated model lists share one editor. Only OpenRouter has a
+// validate endpoint, so only its rows carry a status mark and pricing.
+const MODEL_LISTS = {
+    openrouter: { listId: 'or-model-list', empty: 'No OpenRouter models configured', validate: true },
+    openai: { listId: 'oa-model-list', empty: 'No OpenAI-compatible models listed', validate: false },
+};
+
+function _modelListState(kind) {
+    return kind === 'openai' ? _openaiModels : _models;
+}
+
+function renderModelList(listEl, kind = 'openrouter') {
+    const spec = MODEL_LISTS[kind];
+    const models = _modelListState(kind);
+    if (!listEl) listEl = document.getElementById(spec.listId);
     if (!listEl) return;
     clear(listEl);
 
-    if (_models.length === 0) {
-        listEl.appendChild(el('div', { class: 'or-empty' }, [text('No OpenRouter models configured')]));
+    if (models.length === 0) {
+        listEl.appendChild(el('div', { class: 'or-empty' }, [text(spec.empty)]));
         return;
     }
 
-    for (let i = 0; i < _models.length; i++) {
-        const m = _models[i];
+    for (let i = 0; i < models.length; i++) {
+        const m = models[i];
         const idx = i;
 
         // Status indicator
-        let statusEl;
-        if (m.valid === null) {
+        let statusEl = null;
+        if (!spec.validate) {
+            // No validate endpoint for this list: no mark at all.
+        } else if (m.valid === null) {
             statusEl = el('span', { class: 'or-status checking' }, [text('\u2022')]);
         } else if (m.valid) {
             statusEl = el('span', { class: 'or-status valid' }, [text('\u2713')]);
@@ -1584,12 +1690,12 @@ function renderModelList(listEl) {
             class: 'or-remove', title: 'Remove', 'aria-label': `Remove the model ${m.id}`,
         }, [text('\u00d7')]);
         removeBtn.addEventListener('click', () => {
-            _models.splice(idx, 1);
-            renderModelList(listEl);
+            models.splice(idx, 1);
+            renderModelList(listEl, kind);
         });
 
         const item = el('div', { class: 'or-model-item' }, [
-            statusEl,
+            ...(statusEl ? [statusEl] : []),
             el('span', { class: 'or-model-id' }, [text(m.id)]),
             ...(infoText ? [el('span', { class: 'or-model-info' }, [text(infoText)])] : []),
             removeBtn,
@@ -1598,19 +1704,20 @@ function renderModelList(listEl) {
     }
 }
 
-function addModel(inputEl, listEl) {
+function addModel(inputEl, listEl, kind = 'openrouter') {
+    const models = _modelListState(kind);
     const id = inputEl.value.trim();
     if (!id) return;
-    if (_models.some(m => m.id === id)) {
+    if (models.some(m => m.id === id)) {
         inputEl.style.borderColor = 'var(--error)';
         setTimeout(() => { inputEl.style.borderColor = ''; }, 1500);
         return;
     }
 
-    _models.push({ id, valid: null, info: null });
+    models.push({ id, valid: null, info: null });
     inputEl.value = '';
-    renderModelList(listEl);
-    validateModel(_models.length - 1, listEl);
+    renderModelList(listEl, kind);
+    if (MODEL_LISTS[kind].validate) validateModel(models.length - 1, listEl);
 }
 
 async function validateModel(index, listEl) {
@@ -2085,7 +2192,8 @@ let _corsOrigins = [];
 
 function _buildOriginsEditor(origins) {
     _corsOrigins = [...origins];
-    const container = el('div', { id: 'origins-editor' });
+    const locked = _isLocked('cors_origins');
+    const container = el('div', { id: 'origins-editor', ...(locked ? { class: 'setting-locked' } : {}) });
 
     function render() {
         clear(container);
@@ -2110,7 +2218,8 @@ function _buildOriginsEditor(origins) {
                 _corsOrigins.splice(idx, 1);
                 render();
             });
-            row.append(label, removeBtn);
+            row.append(label);
+            if (!locked) row.append(removeBtn);
             list.append(row);
         }
 
@@ -2118,6 +2227,12 @@ function _buildOriginsEditor(origins) {
             list.append(el('span', {
                 style: 'font-family:var(--mono); font-size:var(--text-xs); color:var(--text-faint);',
             }, [text('No custom origins. Defaults to same-origin only.')]));
+        }
+
+        // Locked by the server: show the list, offer no edit, say why.
+        if (locked) {
+            container.append(list, el('span', { class: 'setting-locked-note' }, [text(LOCKED_NOTE)]));
+            return;
         }
 
         const addRow = el('div', { style: 'display:flex; gap:0.4rem;' });
@@ -3512,6 +3627,31 @@ async function buildSecurityTab(settings) {
 // ---------------------------------------------------------------------------
 
 let _searchQuery = '';
+let _changedOnly = false;  // the "Changed from default" box beside the search
+
+// Never offered by the "Changed from default" filter: the push keys are
+// generated per install, and the curated model lists may be filled from the
+// environment, so "not the default" says nothing about a choice made here.
+// Write-only and API-key rows are skipped by type (the server redacts them).
+const CHANGED_FILTER_EXCLUDED = new Set([
+    'vapid_private_key',
+    'vapid_public_key',
+    'vapid_subject',
+    'openrouter_models',
+    'openai_models',
+]);
+
+/** Does this row hold a value other than the server's default? */
+function _rowChanged(row) {
+    const key = row.dataset.key;
+    if (!key || CHANGED_FILTER_EXCLUDED.has(key)) return false;
+    const field = allSettingFields().find(f => f.key === key);
+    if (!field || _UNPUBLISHED_TYPES.has(field.type)) return false;
+    const rec = _schemaFor(key);
+    const input = document.getElementById(`setting-${key}`);
+    if (!rec || !input) return false;
+    return !_isAtDefault(field, rec, input);
+}
 
 function _sectionTitle(section) {
     const h3 = section.querySelector('h3');
@@ -3550,20 +3690,22 @@ function _applySettingsFilter(query) {
     if (!card || !body) return;
 
     const q = query.trim().toLowerCase();
-    card.classList.toggle('settings-search-active', !!q);
+    const active = !!q || _changedOnly;
+    card.classList.toggle('settings-search-active', active);
     // The result set is a different document; keeping the old offset lands the
     // user in the middle of it (or past its end) with no visible matches.
     if (changed) body.scrollTop = 0;
 
     const countEl = document.getElementById('settings-search-count');
     const sections = body.querySelectorAll('.settings-section');
-    _filterStrayBlocks(body, !!q);
+    _filterStrayBlocks(body, active);
 
-    if (!q) {
+    if (!active) {
         for (const section of sections) {
             section.classList.remove('filtered-out');
             for (const row of section.querySelectorAll('.setting-row')) row.classList.remove('filtered-out');
         }
+        _restoreFolds(body);
         if (countEl) countEl.textContent = '';
         return;
     }
@@ -3571,17 +3713,22 @@ function _applySettingsFilter(query) {
     let rowHits = 0;
     let sectionHits = 0;
     for (const section of sections) {
-        const titleHit = _sectionTitle(section).toLowerCase().includes(q);
+        const titleHit = !!q && _sectionTitle(section).toLowerCase().includes(q);
         let hitsHere = 0;
+        const ownHits = new Set();
         for (const row of section.querySelectorAll('.setting-row')) {
             // Rows a conditional already hid (voice engine, SSL mode, network
             // off) stay hidden — the filter must not resurrect them.
             if (row.style.display === 'none') continue;
-            const hit = titleHit || `${row.dataset.key || ''} ${row.textContent}`.toLowerCase().includes(q);
+            const own = !q || `${row.dataset.key || ''} ${row.textContent}`.toLowerCase().includes(q);
+            const hit = (titleHit || own) && (!_changedOnly || _rowChanged(row));
             row.classList.toggle('filtered-out', !hit);
             if (hit) hitsHere++;
+            if (hit && own) ownHits.add(row);
         }
-        const show = titleHit || hitsHere > 0;
+        _foldFilter(section, ownHits);
+        // With "Changed from default" on, a title hit alone shows nothing.
+        const show = (titleHit && !_changedOnly) || hitsHere > 0;
         section.classList.toggle('filtered-out', !show);
         if (show) sectionHits++;
         rowHits += hitsHere;
@@ -3593,6 +3740,34 @@ function _applySettingsFilter(query) {
             : sectionHits
                 ? `${sectionHits} section${sectionHits === 1 ? '' : 's'}`
                 : 'No matches';
+    }
+}
+
+// A fold that holds a row matching the query in its own text opens (and is
+// marked as opened by the search); a fold with no visible row is hidden so a
+// bare "Advanced" line never sits in the results. A section-title hit shows
+// the fold's rows without forcing it open.
+function _foldFilter(section, ownHits) {
+    for (const fold of section.querySelectorAll('details.settings-advanced')) {
+        const rows = [...fold.querySelectorAll('.setting-row')];
+        const visible = rows.some(r => !r.classList.contains('filtered-out') && r.style.display !== 'none');
+        fold.classList.toggle('filtered-out', !visible);
+        if (rows.some(r => ownHits.has(r)) && !fold.open) {
+            fold.open = true;
+            fold.dataset.searchOpened = '1';
+        }
+    }
+}
+
+// Clearing the filter puts every fold back the way the user had it: a fold
+// the search opened closes again, one the user opened stays open.
+function _restoreFolds(body) {
+    for (const fold of body.querySelectorAll('details.settings-advanced')) {
+        fold.classList.remove('filtered-out');
+        if (fold.dataset.searchOpened) {
+            fold.open = false;
+            delete fold.dataset.searchOpened;
+        }
     }
 }
 
@@ -3614,7 +3789,18 @@ function buildSearchBar() {
         'aria-live': 'polite',
     });
     input.addEventListener('input', () => _applySettingsFilter(input.value));
-    return el('div', { class: 'settings-search' }, [input, count]);
+    const changed = el('input', { type: 'checkbox', id: 'settings-changed-only' });
+    changed.checked = _changedOnly;
+    changed.addEventListener('change', () => {
+        _changedOnly = changed.checked;
+        _applySettingsFilter(input.value);
+    });
+    const changedLabel = el('label', {
+        class: 'settings-changed-toggle',
+        for: 'settings-changed-only',
+        title: 'Show only the settings whose value differs from the default.',
+    }, [changed, text('Changed from default')]);
+    return el('div', { class: 'settings-search' }, [input, changedLabel, count]);
 }
 
 // One "General" tab held twenty-one sections; four specialist tabs held the
@@ -3664,12 +3850,33 @@ function _activateSettingsTab(key) {
     return true;
 }
 
+// The Advanced fold: a native <details>, so it opens from the keyboard and is
+// announced as expandable with no script. Closed by default. The search opens
+// it when a row inside matches, and an invalid row inside opens it so the
+// reason Save is disabled is never hidden.
+function _buildAdvancedFold(rows) {
+    return el('details', { class: 'settings-advanced' }, [
+        el('summary', { class: 'settings-advanced-summary' }, [text(`Advanced (${rows.length})`)]),
+        ...rows,
+    ]);
+}
+
+/** Open the Advanced fold that holds this row, if any. */
+function _openFoldOf(row) {
+    const fold = row?.closest?.('details.settings-advanced');
+    if (fold && !fold.open) fold.open = true;
+}
+
 function _buildSettingsSection(section, settings) {
     const known = section.fields.filter(_serverKnows);
     // A section whose every control belongs to a release this server does not
     // have yet is a heading over nothing. Drop it whole.
     if (!known.length) return null;
-    const fields = known.map(f => buildField(f, settings[f.key]));
+    // Rows flagged `advanced` go into one fold per section, after the
+    // section's main rows and before anything the section builds itself.
+    const fields = known.filter(f => !f.advanced).map(f => buildField(f, settings[f.key]));
+    const advanced = known.filter(f => f.advanced).map(f => buildField(f, settings[f.key]));
+    if (advanced.length) fields.push(_buildAdvancedFold(advanced));
     const heading = [text(section.title)];
     if (section.description) heading.push(buildHelpIcon(section.description));
     // `data-section` is a handle for a tab that has to place one of its
@@ -3852,6 +4059,8 @@ export async function openSettings(opts = {}) {
     // Initialize model list from settings
     const modelIds = settings.openrouter_models || [];
     _models = (Array.isArray(modelIds) ? modelIds : []).map(id => ({ id, valid: null, info: null }));
+    const oaIds = settings.openai_models;
+    _openaiModels = (Array.isArray(oaIds) ? oaIds : []).map(id => ({ id, valid: null, info: null }));
 
     const { tabBar, contents } = buildTabs(settings);
     const statusEl = el('span', { class: 'save-status', role: 'status' });
@@ -3955,8 +4164,8 @@ export async function openSettings(opts = {}) {
                         // config on this instead of holding stale state.
                         window.dispatchEvent(new CustomEvent('pernix:settings-saved', { detail: { saved } }));
 
-                        // If openrouter_models changed, refresh model dropdowns
-                        if (accepted.has('openrouter_models')) {
+                        // If a curated model list changed, refresh model dropdowns
+                        if (accepted.has('openrouter_models') || accepted.has('openai_models')) {
                             try {
                                 const m = await get('/api/models');
                                 _availableModels = (m.models || []).sort((a, b) => a.id.localeCompare(b.id));
@@ -4073,6 +4282,7 @@ export async function closeSettings() {
         _overlay = null;
     }
     _models = [];
+    _openaiModels = [];
     _availableModels = [];
     _envVarNames = [];
     _envDenylist = [];
@@ -4080,6 +4290,7 @@ export async function closeSettings() {
     _corsOrigins = [];
     _restartRequired = false;
     _searchQuery = '';
+    _changedOnly = false;
     _schema = {};
     _invalidKeys.clear();
     clearTimeout(_statusTimer);

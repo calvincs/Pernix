@@ -1214,6 +1214,20 @@ body[data-touch] .ce-fallback {
     font-size: var(--text-xs);
 }
 
+.settings-changed-toggle {
+    min-height: 44px;
+    font-size: var(--text-sm);
+}
+.settings-changed-toggle input[type="checkbox"] {
+    width: 28px;
+    height: 28px;
+}
+
+.settings-advanced-summary {
+    min-height: 44px;
+    font-size: var(--text-sm);
+}
+
 .settings-search-input {
     font-size: 16px;
     min-height: 44px;
