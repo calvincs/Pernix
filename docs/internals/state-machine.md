@@ -588,7 +588,7 @@ Mechanics:
 
 ### 3.8 Session deletion cascades
 
-`manager.delete_session()` (`manager.py:844`) splits into a loop-affine phase 1 (`_delete_session_phase1`, `manager.py:861-874`: cancel the turn, recurse into `worker_ids`, pop each session from the in-memory dict) and a blocking phase 2 (`_delete_session_phase2`, `manager.py:876-900`: delete the auto-summary file, purge the LLM scheduler budget, purge RLM artifacts, purge kernel state, delete the DB row) — `delete_session_async` runs phase 2 off the event loop. Deletion is not a state. (The pre-v2 enum carried a `DELETED` value that no code path ever set; it was deleted with the rest of that enum.)
+`manager.delete_session()` (`manager.py:844`) splits into a loop-affine phase 1 (`_delete_session_phase1`, `manager.py:861-874`: cancel the turn, recurse into `worker_ids`, pop each session from the in-memory dict) and a blocking phase 2 (`_delete_session_phase2`, `manager.py:876-900`: stop the background jobs of the session and every descendant (archive leaves jobs running), delete the auto-summary file, purge the LLM scheduler budget, purge RLM artifacts, purge kernel state, delete the DB row) — `delete_session_async` runs phase 2 off the event loop. Deletion is not a state. (The pre-v2 enum carried a `DELETED` value that no code path ever set; it was deleted with the rest of that enum.)
 
 ### 3.9 Same safety gate, no privilege escalation
 

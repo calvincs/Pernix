@@ -2004,6 +2004,20 @@ class SessionManager:
             private.update(db.incognito_family(root_id))
         ids = list(dict.fromkeys([*ids, *sorted(private)]))
 
+        # A detached job outlives its turn by design, but not its session:
+        # with nobody left to read it, it would run on for ever. Workers not
+        # loaded in memory are found through the parent tree, before their
+        # rows go. Archive keeps jobs running; only delete stops them.
+        try:
+            from core.tools.builtin.jobs_tool import kill_for_sessions as _kill_jobs
+
+            family: list[str] = list(ids)
+            for sid in ids:
+                family.extend(db.descendant_ids(sid))
+            _kill_jobs(list(dict.fromkeys(family)))
+        except Exception as e:
+            logger.warning("Job cleanup failed during delete: %s", type(e).__name__)
+
         for session_id in ids:
             worker_summary = _P(settings.workspace_dir) / f".worker_{session_id[:12]}_summary.md"
             worker_summary.unlink(missing_ok=True)
