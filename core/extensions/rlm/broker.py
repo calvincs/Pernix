@@ -10,6 +10,7 @@ Copyright (c) 2025 Alex Zhang), re-pointed at an injected chat callable so
 Pernix's LLMClient (or a test fake) does the actual completion.
 """
 
+import concurrent.futures
 import contextlib
 import logging
 import socketserver
@@ -113,6 +114,10 @@ class _Handler(socketserver.BaseRequestHandler):
             return
         try:
             reply = broker.dispatch(frame)
+        except concurrent.futures.CancelledError:
+            # stop() cancels queued pool work when the run ends: not a bug.
+            logger.debug("RLM broker request cancelled: run ended")
+            reply = {"ok": False, "error": "run cancelled"}
         except Exception as e:  # never let a bug kill the handler silently
             logger.exception("RLM broker dispatch failed")
             reply = {"ok": False, "error": f"{type(e).__name__}: {e}"}
@@ -215,9 +220,18 @@ class LLMBroker:
             futures = [self._pool.submit(self._call_one, fn, p, model, limited) for p in prompts]
             # Per-item failures come back as inline "Error: ..." strings, the
             # same contract the child's batched stub (and upstream) presents.
-            responses = [text if ok else f"Error: {text}" for ok, text in (f.result() for f in futures)]
+            responses = [text if ok else f"Error: {text}" for ok, text in map(self._collect, futures)]
             return {"ok": True, "responses": responses}
         return {"ok": False, "error": f"unknown request type: {ftype}"}
+
+    @staticmethod
+    def _collect(future) -> tuple[bool, str]:
+        """A batched item's (ok, text); an item the run's end cancelled
+        before it started is an inline error, not a broker failure."""
+        try:
+            return future.result()
+        except concurrent.futures.CancelledError:
+            return False, "run ended before this sub-call started"
 
     def _resolve_fn(self, kind: str) -> tuple[Callable, bool]:
         """Return (callable, consumes_a_concurrency_slot).
