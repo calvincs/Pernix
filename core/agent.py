@@ -767,6 +767,16 @@ _COURTESY_CLOSER_RE = re.compile(
     r"|just tell me|tell me (?:which|what)|if (?:anything|something) (?:needs|should)",
     re.IGNORECASE,
 )
+# An "I'll" that waits on the user is a hand-off, not abandoned work: "Run the
+# migration and I'll verify the counts", "Once you restart it, I'll re-check".
+# Read per sentence, on the same sentence that holds the intent.
+_USER_GATED_INTENT_RE = re.compile(
+    r"\b(?:if|once|when|after|as soon as)\s+you\b"
+    r"|^\s*(?:please\s+)?(?:run|send|paste|share|upload|confirm|check|try|restart|install|grant|approve"
+    r"|point|give|tell|let)\b[^.!?]*\b(?:and|then)\s*,?\s*i(?:'ll| will)\b"
+    r"|\byou\s+\w+\b[^.!?]*\b(?:and|then)\s*,?\s*i(?:'ll| will)\b",
+    re.IGNORECASE,
+)
 
 
 def _goal_completed(results) -> bool:
@@ -853,6 +863,9 @@ def _announces_future_work(text: str) -> bool:
     sentences = re.split(r"(?<=[.!\n])\s+", stripped)
     tail = " ".join(sentences[-2:])[-300:]
     if _COURTESY_CLOSER_RE.search(tail):
+        return False
+    intents = [s for s in sentences[-2:] if _FUTURE_INTENT_RE.search(s)]
+    if intents and all(_USER_GATED_INTENT_RE.search(s) for s in intents):
         return False
     return bool(_FUTURE_INTENT_RE.search(tail))
 
