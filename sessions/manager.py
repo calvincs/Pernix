@@ -3023,7 +3023,14 @@ class SessionManager:
         # Cron sessions may carry goals too (audit P5): the "overnight
         # unattended" story previously required a human to start a normal
         # session — a scheduled job could never auto-continue its goal.
-        if settings.goals_enabled and session.session_type in ("normal", "cron"):
+        # Not after an interjection that leaves watched workers behind: the
+        # task it interrupted is parked, not finished. The re-parked parent
+        # would pop the continuation as if it were the workers' resume; the
+        # turn that does resume the task reaches this check itself.
+        _interrupts_parked_task = bool(
+            getattr(session.turn, "interjection", False) and getattr(session, "_watched_worker_ids", None)
+        )
+        if settings.goals_enabled and session.session_type in ("normal", "cron") and not _interrupts_parked_task:
             try:
                 await self._maybe_enqueue_goal_continuation(session)
             except Exception as _e:
