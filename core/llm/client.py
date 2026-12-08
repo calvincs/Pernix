@@ -10,7 +10,7 @@ from typing import AsyncGenerator
 from config import settings
 from core.llm.budget import derive_max_output
 from core.llm.router import ProviderRouter
-from core.llm.semaphore import PRIORITY_BACKGROUND, PRIORITY_ORCHESTRATOR, PRIORITY_WORKER
+from core.llm.semaphore import PRIORITY_BACKGROUND, PRIORITY_ORCHESTRATOR, PRIORITY_WORKER, LLMConcurrencyError
 from core.llm.types import ChatResponse, HealthStatus, ModelInfo, StreamEvent
 
 logger = logging.getLogger("pernix.llm.client")
@@ -229,6 +229,11 @@ async def chat_with_backup(client: "LLMClient", *, model: str, **kwargs) -> "Cha
     try:
         return await client.chat(model=model, **kwargs)
     except Exception as first_err:
+        # A slot-wait timeout (or a spent session budget) means the model
+        # never ran: it is not a model failure, and retrying on Backup would
+        # be the harness switching models on its own.
+        if isinstance(first_err, LLMConcurrencyError):
+            raise
         backup = settings.fallback_model
         if not backup or backup == model:
             raise

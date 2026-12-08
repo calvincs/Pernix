@@ -45,6 +45,7 @@ from core.llm.router import (
     local_retry_backoff,
     local_retry_window_s,
 )
+from core.llm.semaphore import LLMConcurrencyError
 from core.llm.types import StreamEventType
 from db import models as db
 
@@ -370,6 +371,9 @@ async def stream_with_failover(
         err: str | None = None
         finish_reason: str | None = None
         attempt_failure_reason = "provider_stream_error"
+        # Set when the attempt never got a local slot (queue timeout or spent
+        # session budget): not a model fault, so no other model is tried.
+        no_failover = False
         started_at = time.monotonic()
         # Set once this attempt's provider usage row is on its way, so a
         # cancel that lands afterwards does not write a second one.
@@ -490,6 +494,11 @@ async def stream_with_failover(
             else:
                 err = fe.message
 
+        except LLMConcurrencyError as e:
+            err = str(e)
+            attempt_failure_reason = "slot_wait"
+            no_failover = True
+
         except Exception as e:
             err = str(e)
             attempt_failure_reason = stream_failure_category(type(e).__name__ + " " + err)
@@ -521,6 +530,11 @@ async def stream_with_failover(
         # (_terminate_stream_error -> BUDGET_EXHAUSTED) never runs and the
         # turn hard-errors. Propagate untouched.
         if _is_budget_exhaustion(err):
+            return outcome
+
+        # Timed out waiting for a local slot: the model never ran. Another
+        # model would only be a silent switch (the harness never makes one).
+        if no_failover:
             return outcome
 
         # Same-model retry: first the local outage window (self-hosted model

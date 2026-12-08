@@ -448,6 +448,8 @@ class ProviderRouter:
         sem = self.get_semaphore(provider)
         self._note_egress(sid, model, provider, source=source)
 
+        # A slot-wait timeout raises here, before the try: it never reaches
+        # the fallback handlers below (no other model on a queue timeout).
         await self._acquire_timed(sem, provider, sid, s_at, s_pri)
         released = False
         try:
