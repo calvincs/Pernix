@@ -11,7 +11,16 @@ sat unused because nothing pointed at them at the moment of need.
 import json
 import os
 
-from core.agent import StuckDetector
+from core.agent import StuckDetector, _resolve_in_roots
+
+
+def _detector(tmp_path):
+    # Signal 12 counts only existing files of >= 200 KB inside the workspace
+    # (2026-12-07); give it one.
+    big = tmp_path / "big"
+    big.mkdir()
+    (big / "game.py").write_bytes(b"x" * 300_000)
+    return StuckDetector(resolve_path=lambda p: _resolve_in_roots(p, [tmp_path]))
 
 
 def _read_call(path, offset=0):
@@ -23,9 +32,9 @@ class _Reg:
         return True
 
 
-def test_signal12_queues_one_rlm_hint_after_five_reads(monkeypatch):
+def test_signal12_queues_one_rlm_hint_after_five_reads(monkeypatch, tmp_path):
     monkeypatch.setattr("config.settings.rlm_enabled", True)
-    d = StuckDetector()
+    d = _detector(tmp_path)
     for i in range(5):
         d.evaluate("", [_read_call("big/game.py", offset=i * 100)], {}, _Reg())
     assert len(d.pending_hints) == 1
@@ -36,9 +45,9 @@ def test_signal12_queues_one_rlm_hint_after_five_reads(monkeypatch):
     assert d.pending_hints == []
 
 
-def test_signal12_silent_when_rlm_disabled(monkeypatch):
+def test_signal12_silent_when_rlm_disabled(monkeypatch, tmp_path):
     monkeypatch.setattr("config.settings.rlm_enabled", False)
-    d = StuckDetector()
+    d = _detector(tmp_path)
     for i in range(6):
         d.evaluate("", [_read_call("big/game.py", offset=i)], {}, _Reg())
     assert d.pending_hints == []

@@ -10,7 +10,7 @@ and pervasive round-budget anxiety ("I'm at 24 rounds...").
 
 import json
 
-from core.agent import StuckDetector
+from core.agent import StuckDetector, _resolve_in_roots
 from core.tools.builtin.core_tools import _collapse_repeated_lines
 
 
@@ -23,9 +23,12 @@ def _bash_call(cmd):
     return {"name": "bash", "arguments": json.dumps({"command": cmd})}
 
 
-def test_signal12_counts_bash_mediated_reads(monkeypatch):
+def test_signal12_counts_bash_mediated_reads(monkeypatch, tmp_path):
     monkeypatch.setattr("config.settings.rlm_enabled", True)
-    d = StuckDetector()
+    # Signal 12 counts only large files inside the workspace (2026-12-07).
+    (tmp_path / "arc3").mkdir()
+    (tmp_path / "arc3" / "game.py").write_bytes(b"x" * 300_000)
+    d = StuckDetector(resolve_path=lambda p: _resolve_in_roots(p, [tmp_path]))
     for i in range(5):
         d.evaluate("", [_bash_call(f"sed -n '{i*100},{i*100+99}p' arc3/game.py")], {}, _Reg())
     assert len(d.pending_hints) == 1

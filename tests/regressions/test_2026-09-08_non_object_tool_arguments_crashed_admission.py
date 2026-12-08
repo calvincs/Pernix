@@ -125,13 +125,17 @@ def test_signal_12_survives_a_non_object_root(raw, name):
     assert score >= 0.0 and repeats == 0
 
 
-def test_signal_12_still_counts_real_reads():
+def test_signal_12_still_counts_real_reads(tmp_path):
     """The guard skips bad calls, not the counting it exists to do."""
+    from core.agent import _resolve_in_roots
+
+    big = tmp_path / "big.py"
+    big.write_bytes(b"x" * 300_000)
     registry = SimpleNamespace(exists=lambda n: True)
-    detector = StuckDetector()
+    detector = StuckDetector(resolve_path=lambda p: _resolve_in_roots(p, [tmp_path]))
     for _ in range(3):
         detector.evaluate("", [{"name": "file_read", "arguments": json.dumps({"path": "big.py"})}], {}, registry)
-    assert detector.file_read_counts["big.py"] == 3
+    assert detector.file_read_counts[str(big.resolve())] == 3
 
 
 # ---------------------------------------------------------------------------

@@ -17,6 +17,8 @@ import time
 from collections import deque
 from dataclasses import dataclass, field
 from dataclasses import replace as dc_replace
+from pathlib import Path
+from typing import Callable
 
 from config import settings
 from core.context.compaction import NOTHING_TO_SUMMARIZE, CompactionOutcome, compact_with_llm
@@ -159,6 +161,49 @@ def _is_poll_call(tc: dict, registry) -> bool:
     return tool_def is not None and not getattr(tool_def, "idempotent", True)
 
 
+# Signal 12 counts a file only from this size up: the "~100K chars" rule the
+# scout gives for rlm_process. Smaller files are cheap to read whole.
+_GRIND_MIN_BYTES = 200_000
+
+
+def _workspace_roots(session) -> list[Path]:
+    """The session's space home, then the shared (or overridden) workspace."""
+
+    roots: list[Path] = []
+    home = getattr(session, "workspace_home", None)
+    if home and not getattr(session, "workspace_override", None):
+        roots.append(Path(home))
+    try:
+        override = getattr(session, "workspace_override", None)
+        roots.append(Path(override) if override else Path(settings.workspace_dir))
+    except (TypeError, ValueError):
+        pass
+    return roots
+
+
+def _resolve_in_roots(path: str, roots: list[Path]) -> Path | None:
+    """`path` as an existing regular file inside one of `roots`, else None.
+
+    Relative paths are joined to each root in order; an absolute path must
+    already sit inside a root. Never raises.
+    """
+    try:
+        if not path or not isinstance(path, str):
+            return None
+        raw = Path(path).expanduser()
+        for root in roots:
+            try:
+                base = root.resolve()
+                cand = (raw if raw.is_absolute() else base / raw).resolve()
+                if cand.is_relative_to(base) and cand.is_file():
+                    return cand
+            except (OSError, ValueError, RuntimeError):
+                continue
+    except (OSError, ValueError, RuntimeError, TypeError):
+        return None
+    return None
+
+
 @dataclass
 class StuckDetector:
     """Multi-signal stuck state detection (10 signals).
@@ -221,9 +266,89 @@ class StuckDetector:
     # The call this round that matched an earlier one (signal 2 or 3), for
     # the notice to name. Reset by every evaluate().
     matched_call: dict | None = None
+    # Signal 12 maps a model-supplied path to an existing regular file inside
+    # the session's workspace roots, or None. Unset means no path resolves, so
+    # the grind hint stays quiet rather than firing on directories or names.
+    resolve_path: Callable[[str], Path | None] | None = None
 
-    def evaluate(self, content: str, tool_calls: list[dict] | None, tool_failures: dict, registry) -> tuple[float, int]:
-        """Evaluate stuck signals. Returns (score 0-1, repeat_count)."""
+    def _grind_signal(self, tool_calls: list[dict]) -> None:
+        """Signal 12: the same LARGE file read in windows over and over.
+
+        Windowed reads evade every exact-args check because the offset changes
+        each call. Not a stuck score: the agent is making progress, just
+        expensively, so it queues a one-time rlm_process pointer. Only content
+        reads of one existing file of at least _GRIND_MIN_BYTES count:
+        directory greps, manifests and `grep -r` used to fire it (2026-12-07).
+        """
+        import shlex
+
+        resolve = self.resolve_path
+        if resolve is None:
+            return
+        for tc in tool_calls:
+            name = tc.get("name")
+            if name not in ("file_read", "grep", "bash"):
+                continue
+            try:
+                args = json.loads(tc.get("arguments") or "{}")
+            except (ValueError, TypeError):
+                continue
+            # JSON roots may be scalars, lists or null. This signal runs
+            # BEFORE admission, so leave a bad call to the gate.
+            if not isinstance(args, dict):
+                continue
+            if name == "bash":
+                # Agents read big files through bash too. Only whole-content
+                # readers count; a grep through bash is a search, not a read.
+                cmd = args.get("command") or ""
+                if not isinstance(cmd, str) or not re.search(r"\b(?:cat|sed|head|tail|less|awk)\b", cmd):
+                    continue
+                try:
+                    tokens = shlex.split(cmd)
+                except ValueError:
+                    tokens = cmd.split()
+                candidates = [t for t in tokens if t and not t.startswith("-") and ("." in t or "/" in t)]
+            else:
+                path = args.get("path") or args.get("file") or ""
+                candidates = [path] if isinstance(path, str) and path else []
+            for cand in candidates:
+                target = resolve(cand)
+                if target is None:
+                    continue
+                try:
+                    size = target.stat().st_size
+                except OSError:
+                    break
+                if size < _GRIND_MIN_BYTES:
+                    break
+                key = str(target)
+                self.file_read_counts[key] = self.file_read_counts.get(key, 0) + 1
+                if self.file_read_counts[key] >= 5 and getattr(settings, "rlm_enabled", False):
+                    self.behavioral_flags.add("rlm_hint")
+                    self.pending_hints.append(
+                        f"[harness hint] '{cand}' is {size // 1024} KB and you have read parts of it 5+ "
+                        "times this turn. For whole-file analysis (summarize, extract "
+                        "structure/mechanics, answer questions across all of it), "
+                        "one rlm_process call handles the entire file and returns "
+                        "the digest — usually cheaper than more windowed reads."
+                    )
+                    return
+                break
+
+    def evaluate(
+        self,
+        content: str,
+        tool_calls: list[dict] | None,
+        tool_failures: dict,
+        registry,
+        *,
+        allowed_tools: list[str] | None = None,
+    ) -> tuple[float, int]:
+        """Evaluate stuck signals. Returns (score 0-1, repeat_count).
+
+        `allowed_tools` is the turn's tool surface; Signal 12's rlm_process
+        hint is skipped when rlm_process is not on it.
+        """
         score = 0.0
         self.matched_call = None
 
@@ -327,54 +452,12 @@ class StuckDetector:
         # changes each call). Not a stuck score: the agent IS making
         # progress, just expensively. Queues a one-time rlm_process pointer
         # instead of a score bump.
-        if tool_calls:
-            import json as _json
-
-            for tc in tool_calls:
-                name = tc.get("name")
-                if name not in ("file_read", "grep", "bash"):
-                    continue
-                try:
-                    args = _json.loads(tc.get("arguments") or "{}")
-                except (ValueError, TypeError):
-                    continue
-                # JSON roots may be scalars, lists or null. This signal runs
-                # BEFORE admission, so it is the first code to touch whatever
-                # the model sent — and `.get()` on `null`/`42`/`[]` killed the
-                # turn with a raw AttributeError. Leave the bad call to the
-                # gate, which knows how to refuse it.
-                if not isinstance(args, dict):
-                    continue
-                if name == "bash":
-                    # Agents read big files through bash (cat/sed/grep/head),
-                    # which the tool-level counters never saw — the ARC sweep
-                    # found 21 sessions grinding sources this way with the
-                    # rlm hint unable to fire. Count the first path-looking
-                    # token in read-ish commands.
-                    import re as _re
-
-                    cmd = args.get("command") or ""
-                    if not _re.search(r"\b(?:cat|sed|grep|head|tail|less|awk)\b", cmd):
-                        continue
-                    m = _re.search(r"[\w./-]+\.(?:py|md|json|txt|log|csv)\b", cmd)
-                    path = m.group(0) if m else ""
-                else:
-                    path = args.get("path") or args.get("file") or ""
-                if not path:
-                    continue
-                self.file_read_counts[path] = self.file_read_counts.get(path, 0) + 1
-                if self.file_read_counts[path] == 5 and "rlm_hint" not in self.behavioral_flags:
-                    from config import settings as _settings
-
-                    if getattr(_settings, "rlm_enabled", False):
-                        self.behavioral_flags.add("rlm_hint")
-                        self.pending_hints.append(
-                            f"[harness hint] You have read/grepped '{path}' 5+ times "
-                            "this turn. For whole-file analysis (summarize, extract "
-                            "structure/mechanics, answer questions across all of it), "
-                            "one rlm_process call handles the entire file and returns "
-                            "the digest — usually cheaper than more windowed reads."
-                        )
+        if (
+            tool_calls
+            and "rlm_hint" not in self.behavioral_flags
+            and (allowed_tools is None or "rlm_process" in allowed_tools)
+        ):
+            self._grind_signal(tool_calls)
 
         # Signal 13: Hypothesis grind — a long unbroken streak of repl/bash
         # results that each falsify another candidate fit. ARC-2 field case
@@ -767,6 +850,16 @@ _COURTESY_CLOSER_RE = re.compile(
     r"|just tell me|tell me (?:which|what)|if (?:anything|something) (?:needs|should)",
     re.IGNORECASE,
 )
+# An "I'll" that waits on the user is a hand-off, not abandoned work: "Run the
+# migration and I'll verify the counts", "Once you restart it, I'll re-check".
+# Read per sentence, on the same sentence that holds the intent.
+_USER_GATED_INTENT_RE = re.compile(
+    r"\b(?:if|once|when|after|as soon as)\s+you\b"
+    r"|^\s*(?:please\s+)?(?:run|send|paste|share|upload|confirm|check|try|restart|install|grant|approve"
+    r"|point|give|tell|let)\b[^.!?]*\b(?:and|then)\s*,?\s*i(?:'ll| will)\b"
+    r"|\byou\s+\w+\b[^.!?]*\b(?:and|then)\s*,?\s*i(?:'ll| will)\b",
+    re.IGNORECASE,
+)
 
 
 def _goal_completed(results) -> bool:
@@ -853,6 +946,9 @@ def _announces_future_work(text: str) -> bool:
     sentences = re.split(r"(?<=[.!\n])\s+", stripped)
     tail = " ".join(sentences[-2:])[-300:]
     if _COURTESY_CLOSER_RE.search(tail):
+        return False
+    intents = [s for s in sentences[-2:] if _FUTURE_INTENT_RE.search(s)]
+    if intents and all(_USER_GATED_INTENT_RE.search(s) for s in intents):
         return False
     return bool(_FUTURE_INTENT_RE.search(tail))
 
@@ -1172,7 +1268,14 @@ class _ToolCallGate:
         self._rejected: list[dict] = []
         self._wrapped: dict[str, dict] = {}  # call id -> original use_tool call
 
-    async def admit(self, calls: list[dict], active_tools: list[str]) -> tuple[list[dict], dict[str, list[str]]]:
+    async def admit(
+        self,
+        calls: list[dict],
+        active_tools: list[str],
+        *,
+        finish_reason: str | None = None,
+        model: str = "",
+    ) -> tuple[list[dict], dict[str, list[str]]]:
         """Return (executable calls, correction notes keyed by tool_call id).
 
         Each executable entry is {"tc": <raw call>, "parsed_args": <dict>}.
@@ -1184,6 +1287,10 @@ class _ToolCallGate:
 
         Refusals are queued, not written: the caller persists the assistant row
         (`proposed_calls`) first, then calls `flush_rejections()`.
+
+        `finish_reason` is the stream's: "length" means the output cap cut the
+        reply, so an unparseable argument string is a truncated call, not bad
+        JSON, and the model is told to write smaller parts instead of retrying.
         """
         self._notes: dict[str, list[str]] = {}
         self._proposed = list(calls)
@@ -1193,7 +1300,7 @@ class _ToolCallGate:
         unique = await self._dedup(calls)
         unique = await self._semantic_dedup(unique)
         valid = await self._correct_names(unique, active_tools)
-        return await self._parse_and_validate(valid), self._notes
+        return await self._parse_and_validate(valid, finish_reason=finish_reason, model=model), self._notes
 
     @property
     def proposed_calls(self) -> list[dict]:
@@ -1417,7 +1524,9 @@ class _ToolCallGate:
             valid.append(tc)
         return valid
 
-    async def _parse_and_validate(self, calls: list[dict]) -> list[dict]:
+    async def _parse_and_validate(
+        self, calls: list[dict], *, finish_reason: str | None = None, model: str = ""
+    ) -> list[dict]:
         """C3 (JSON arguments parse) + H4 (required parameters present)."""
         parsed_calls: list[dict] = []
         for tc in calls:
@@ -1426,6 +1535,22 @@ class _ToolCallGate:
                 try:
                     parsed_args = json.loads(raw_args) if raw_args else {}
                 except (json.JSONDecodeError, ValueError) as e:
+                    if finish_reason == "length":
+                        logger.warning(
+                            "output_limit_tool_call: tool=%s model=%s arg_len=%d", tc["name"], model, len(raw_args)
+                        )
+                        await self._reject(
+                            tc,
+                            transcript_msg=(
+                                "Error: the model's output limit was reached while it was writing the "
+                                f"arguments for '{tc['name']}', so the call was cut off and did not run. "
+                                "Do not retry the same call. Write the content in smaller parts: several "
+                                "smaller file_write or file_edit calls, or a shorter argument."
+                            ),
+                            event_msg="Error: output limit reached mid tool call",
+                            event_args={},
+                        )
+                        continue
                     logger.warning("Malformed tool arguments for '%s': %s", tc["name"], e)
                     await self._reject(
                         tc,
@@ -1512,6 +1637,31 @@ class _ToolCallGate:
             parsed_calls.append({"tc": tc, "parsed_args": parsed_args})
         return parsed_calls
 
+    def _count_rejection(self, name: str, event_msg: str) -> None:
+        """Book a refused call in the turn record as `rejected`.
+
+        The call never ran, so `calls` and `failures` stay put (`failures`
+        means the tool is unreliable). Without this an unparseable or unknown
+        call left no trace in the turn record at all (2026-12-07). Readers
+        must accept an entry whose `calls` is 0.
+        """
+        turn = getattr(self._session, "turn", None)
+        if turn is None:
+            return
+        preview = (event_msg or "rejected")[:300]
+        entry = turn.tool_summary.setdefault(
+            name, {"calls": 0, "failures": 0, "refusals": 0, "errors": [], "total_latency_ms": 0}
+        )
+        entry["rejected"] = int(entry.get("rejected") or 0) + 1
+        previews = entry.setdefault("rejected_errors", [])
+        if preview not in previews:
+            previews.append(preview)
+        attempts = turn.tool_summary_attempts
+        while len(attempts) <= turn.reflect_count:
+            attempts.append({})
+        a_entry = attempts[turn.reflect_count].setdefault(name, {"calls": 0, "failures": 0, "refusals": 0})
+        a_entry["rejected"] = int(a_entry.get("rejected") or 0) + 1
+
     async def _reject(self, tc: dict, *, transcript_msg: str, event_msg: str, event_args: dict) -> None:
         """Refuse one call: tell the model, tell the UI, count it as a failure.
 
@@ -1520,6 +1670,7 @@ class _ToolCallGate:
         """
         self._tool_failures.setdefault(tc["name"], []).append(_hash_args(tc.get("arguments", "")))
         self._stuck.mark_failure()
+        self._count_rejection(tc["name"], event_msg)
         self._session.emit_event(
             {
                 "type": "tool.call",
@@ -1950,7 +2101,8 @@ async def run_agent(
     _max_output: int = derive_max_output(effective_model)
 
     # Tool loop state
-    stuck = StuckDetector()
+    _roots = _workspace_roots(session)
+    stuck = StuckDetector(resolve_path=lambda p: _resolve_in_roots(p, _roots))
     tool_failures: dict[str, list[str]] = {}
     nudges_fired: set[str] = set()  # one harness nudge per pattern per turn
     gate = _ToolCallGate(
@@ -2355,6 +2507,9 @@ async def run_agent(
             continue
         _routing_requested_model = outcome.requested_model
         _routing_failure_reason = outcome.failure_reason
+        # A round that failed over was compiled for another model than the
+        # one that answered; its usage says nothing about the compile model.
+        _failed_over_this_round = bool(outcome.tried_fallback and not _tried_fallback)
         _tried_fallback = outcome.tried_fallback
         _stream_current_model = outcome.model
         collected_content = outcome.content
@@ -2371,6 +2526,13 @@ async def run_agent(
         # a gap between them is tokens the provider added, not Pernix
         # (session 7fdaf04b6918: 17k compiled, 77k billed on a paid model).
         _round_prompt_tokens = outcome.usage.prompt_tokens if outcome.usage else 0
+        # Learn how far the cl100k estimate runs under this model's real count
+        # (core/context/tokens.observe_ratio); the compiler reads it back
+        # through model_factor, keyed by the same model it compiled for.
+        if outcome.usage and not _failed_over_this_round:
+            from core.context import tokens as _tokens_mod
+
+            _tokens_mod.observe_ratio(effective_model, _last_context_tokens or 0, _round_prompt_tokens)
         _round_cache_read = outcome.usage.cache_read_tokens if outcome.usage else 0
 
         if outcome.context_overflow is not None:
@@ -2728,7 +2890,9 @@ async def run_agent(
         # included, because each refusal's tool-role answer needs a parent.
 
         # Stuck detection
-        score, repeats = stuck.evaluate(collected_content, collected_tool_calls, tool_failures, registry)
+        score, repeats = stuck.evaluate(
+            collected_content, collected_tool_calls, tool_failures, registry, allowed_tools=active_tools
+        )
         # One-time capability pointers queued by the detector (Signal 12's
         # rlm_process hint). Informational, not stuck-flow: they must not
         # touch score/repeats or the nudge budget.
@@ -2761,7 +2925,9 @@ async def run_agent(
             break
 
         # Filter, correct and validate before anything executes.
-        parsed_calls, notes_by_id = await gate.admit(collected_tool_calls, active_tools)
+        parsed_calls, notes_by_id = await gate.admit(
+            collected_tool_calls, active_tools, finish_reason=_stream_finish_reason, model=_stream_current_model
+        )
 
         # Save the assistant message with EVERY proposed call — admitted and
         # refused. Listing only the admitted ones orphaned each rejection's
@@ -3564,9 +3730,14 @@ async def _record_round_results(
         # a memory recall gets one line saying it describes the past. Same
         # append-only channel as the lesson hint.
         if not result.was_error:
+            from core.source_stamp import resolve_mtime as _resolve_mtime
+            from core.source_stamp import source_path as _source_path
             from core.source_stamp import stamp as _source_stamp
 
-            _note = _source_stamp(result.tool_name, _args, result.content)
+            _mtime = None
+            if result.tool_name in ("file_read", "bash"):
+                _mtime = _resolve_mtime(_source_path(result.tool_name, _args), _workspace_roots(session))
+            _note = _source_stamp(result.tool_name, _args, result.content, mtime=_mtime)
             if _note:
                 stored_content = stored_content + "\n\n" + _note
 
