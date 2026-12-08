@@ -809,7 +809,7 @@ def job_kill(job_id: str, _context: dict | None = None) -> str:
         # The recorded pid belongs to somebody else now. There is nothing of
         # ours left to signal, and signalling anyway would hit a stranger.
         if job["state"] == "running":
-            db.update_job(job_id, state="lost", finished_at=_now_iso())
+            db.update_job(job_id, expected_state="running", state="lost", finished_at=_now_iso())
         return f"Job {job_id} could not be terminated: its process identity was reused, so nothing was signalled."
 
     signalled, leftovers = _terminate_containment(rec)
@@ -826,12 +826,23 @@ def job_kill(job_id: str, _context: dict | None = None) -> str:
         )
         return note + (_unresolved_note(leftovers) if leftovers else "")
 
+    # Every write below is guarded on `running`: a reconcile that finalised
+    # the row in the meantime keeps its state, and the reply reads the row.
     if not signalled:
-        db.update_job(job_id, state="lost", finished_at=_now_iso())
+        db.update_job(job_id, expected_state="running", state="lost", finished_at=_now_iso())
+        row = db.get_job(job_id) or job
+        if row["state"] not in ("running", "lost"):
+            return f"Job {job_id} had already ended (state={row['state']})."
         return f"Job {job_id} was already gone."
 
-    code = _exit_sidecar(job)
-    db.update_job(job_id, state="killed", exit_code=code, finished_at=_now_iso())
+    db.update_job(
+        job_id, expected_state="running", state="killed", exit_code=_exit_sidecar(job), finished_at=_now_iso()
+    )
+    row = db.get_job(job_id) or job
+    if row["state"] != "killed":
+        note = f"Job {job_id} ended as {row['state']} before the kill landed ({signalled} process(es) terminated)."
+        return note + (_unresolved_note(leftovers) if leftovers else "")
+    code = row.get("exit_code")
     logger.info("job %s killed (%d process(es), %d leftover)", job_id, signalled, len(leftovers))
     msg = f"Job {job_id} killed ({signalled} process(es) terminated"
     msg += f", exit {code})." if code is not None else ", exit code unrecorded)."

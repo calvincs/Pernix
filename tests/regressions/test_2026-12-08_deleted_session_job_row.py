@@ -152,3 +152,27 @@ def test_a_running_row_with_a_dead_pid_and_no_session_becomes_final(tmp_path):
     db.set_snooze_state("detached_job_cursor", "")
     jobs_tool.reconcile_running_jobs()
     assert db.get_job("deadbeef0001")["state"] != "running"
+
+
+def test_job_kill_does_not_overwrite_a_state_written_meanwhile(monkeypatch):
+    """job_kill's writes are guarded on `running`: a reconcile that finalised
+    the row while the kill ran keeps its state, and the reply says so."""
+    sid = SessionManager().create_session(title="K")
+    job_id = _start(sid)
+    real = jobs_tool._terminate_containment
+
+    def _racing(rec):
+        out = real(rec)
+        db.update_job(
+            job_id, expected_state="running", state="done", exit_code=0, finished_at="2026-01-01T00:00:00+00:00"
+        )
+        return out
+
+    monkeypatch.setattr(jobs_tool, "_terminate_containment", _racing)
+    try:
+        out = jobs_tool.job_kill(job_id, _context={"session_id": sid})
+        row = db.get_job(job_id)
+        assert row["state"] == "done" and row["exit_code"] == 0, row
+        assert "ended as done" in out, out
+    finally:
+        _cleanup(job_id)
