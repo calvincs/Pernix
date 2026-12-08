@@ -193,6 +193,9 @@ def score_pair(a: FileSignature, b: FileSignature, threshold: float | None = Non
 # Clustering
 # ---------------------------------------------------------------------------
 
+# Minimum pair-similarity score for two memory files to cluster.
+CLUSTER_THRESHOLD = 0.55
+
 
 def find_clusters(
     signatures: list[FileSignature],
@@ -206,7 +209,7 @@ def find_clusters(
     ``cancel_check`` is an optional zero-arg callable; when it returns True,
     clustering exits early. Used by snooze to bail out when work arrives.
     """
-    threshold = threshold or settings.snooze_consolidation_cluster_threshold
+    threshold = threshold or CLUSTER_THRESHOLD
 
     sig_map = {s.name: s for s in signatures}
     names = list(sig_map.keys())
@@ -283,10 +286,10 @@ def scan_cluster_batch(signatures, cursor, cancel_check, *, pair_limit=2000, sec
             if j >= len(sampled):
                 i, j = i + 1, i + 2
                 continue
-            score = score_pair(sampled[i], sampled[j], settings.snooze_consolidation_cluster_threshold, stopped)
+            score = score_pair(sampled[i], sampled[j], CLUSTER_THRESHOLD, stopped)
             if stopped():
                 break
-            if score >= settings.snooze_consolidation_cluster_threshold:
+            if score >= CLUSTER_THRESHOLD:
                 clusters.append([sampled[i].name, sampled[j].name])
             j += 1
             checked += 1

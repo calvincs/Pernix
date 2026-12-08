@@ -50,8 +50,13 @@ logger = logging.getLogger("pernix.snooze")
 
 # Activity 13c bound: max pending memory_stale hypotheses the skill-change
 # sweep may hold open at once (its own origin only — deliberately NOT the
-# global dream_max_pending, see _sweep_skill_content_changes).
+# global DREAM_MAX_PENDING in core/dream, see _sweep_skill_content_changes).
 SKILL_SWEEP_MAX_PENDING = 30
+
+# Days between memory-dedup (and stale-prune) sweeps per file, and hours
+# between consolidation and reroute scans.
+DEDUP_INTERVAL_DAYS = 7
+CONSOLIDATION_INTERVAL_HOURS = 24
 
 # Captured by child tasks and worker contexts; a new cycle cannot revive old work.
 _CANCEL_SCOPES = contextvars.ContextVar("snooze_cancel_scopes", default=())
@@ -1347,9 +1352,7 @@ Output valid JSON only. No markdown fences. /no_think"""
         from core.memory import sweeps
         from db import models as db
 
-        deduped = await sweeps.dedup_sweep(
-            self._store(), db, self._is_cancelled, interval_days=settings.snooze_dedup_interval_days
-        )
+        deduped = await sweeps.dedup_sweep(self._store(), db, self._is_cancelled, interval_days=DEDUP_INTERVAL_DAYS)
         self._stats["entries_deduped"] += deduped
 
     async def _consolidate_files(self, did_llm_already: bool) -> bool:
@@ -1365,7 +1368,7 @@ Output valid JSON only. No markdown fences. /no_think"""
             self._is_cancelled,
             did_llm_already=did_llm_already,
             llm_ready=self._llm_ready,
-            interval_hours=settings.snooze_consolidation_interval_hours,
+            interval_hours=CONSOLIDATION_INTERVAL_HOURS,
         )
         self._bump("files_consolidated", merged)
         return used_llm
@@ -1383,7 +1386,7 @@ Output valid JSON only. No markdown fences. /no_think"""
             self._is_cancelled,
             did_llm_already=did_llm_already,
             llm_ready=self._llm_ready,
-            interval_hours=settings.snooze_consolidation_interval_hours,
+            interval_hours=CONSOLIDATION_INTERVAL_HOURS,
         )
         self._bump("entries_rerouted", rerouted)
         return used_llm
@@ -1439,7 +1442,7 @@ Output valid JSON only. No markdown fences. /no_think"""
         from db import models as db
 
         pruned = await sweeps.prune_stale_entries(
-            self._store(), db, self._is_cancelled, interval_days=settings.snooze_dedup_interval_days
+            self._store(), db, self._is_cancelled, interval_days=DEDUP_INTERVAL_DAYS
         )
         self._bump("entries_pruned", pruned)
 

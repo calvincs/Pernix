@@ -28,6 +28,8 @@ logger = logging.getLogger("pernix.dream")
 _NON_VALIDATED_KINDS = ("open_question",)
 _RETIRED_TTL_DAYS = 14
 _METRICS_KEY = "dream_metrics:"
+# Validation backlog cap: above it, hypothesis generation pauses.
+DREAM_MAX_PENDING = 200
 
 
 def _today() -> str:
@@ -101,7 +103,7 @@ async def run_step(is_cancelled) -> dict:
     # `len(pending) > cap` unreachable, backpressure never engaged, and the
     # queue grew unbounded (observed at 310 pending). The 200 floor keeps
     # the batch big enough to do real work when the cap is small.
-    _cap = max(1, settings.dream_max_pending)
+    _cap = max(1, int(DREAM_MAX_PENDING))
     pending = db.list_dream_hypotheses(
         status="pending", limit=max(200, _cap + 1), oldest_first=True, exclude_kinds=_NON_VALIDATED_KINDS
     )
