@@ -8,7 +8,7 @@ def test_settings_defaults():
     assert s.llm_base_url == "http://localhost:11434/v1"
     assert s.scout_enabled is True
     assert s.context_budget == 192_000
-    assert s.max_tool_rounds == 50
+    assert s.max_tool_rounds == 500
     assert len(s.shell_allowlist) > 30
 
 
@@ -26,6 +26,9 @@ def test_settings_save_load(tmp_path, monkeypatch):
     s2 = Settings.load()
     assert s2.llm_model == "test-model"
     assert s2.scout_enabled is False
+    # A file written by this release carries its version, so it is not migrated.
+    assert s2.settings_version == config.SETTINGS_VERSION
+    assert s2._migrated_from is None
 
 
 def test_settings_no_persist_fields(tmp_path, monkeypatch):

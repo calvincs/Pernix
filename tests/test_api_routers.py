@@ -75,7 +75,7 @@ async def test_update_settings():
 
 async def test_kernel_settings_are_bounded():
     """The four kernel knobs are bounds-checked like the RLM caps: an
-    out-of-range value reverts instead of, say, reaping every kernel between
+    out-of-range value is refused with a 400 instead of, say, reaping every kernel between
     tool rounds or letting one snapshot eat the disk."""
     from api.routers import health
     from config import settings
@@ -100,9 +100,10 @@ async def test_kernel_settings_are_bounded():
                 "large_result_bind_threshold": 50_000_000,  # above the ceiling
             },
         )
-    assert resp.status_code == 200
+    assert resp.status_code == 400
     for key, original in before.items():
-        assert getattr(settings, key) == original  # every one reverted
+        assert key in resp.json()["detail"]  # every bad key is named
+        assert getattr(settings, key) == original  # and none was applied
 
     async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
         resp = await client.post("/api/settings", json={"kernel_max_concurrent": 8})

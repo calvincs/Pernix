@@ -30,6 +30,28 @@ _NO_PERSIST = {
 # always the safe value; the CLI is the only activation path.
 _RUNTIME_ONLY = {"auto_approve_dangerous"}
 
+# String fields whose empty value is a real choice, not a truncated write.
+# load() normally drops "" for a field with a non-empty default (base URLs,
+# enums), which made clearing one of these in Settings revert on restart.
+_CLEARABLE_STR_FIELDS = {"embedding_fallback_model", "workspace_scratch_dirs"}
+
+# Version of the settings.json layout. A file without "settings_version" is
+# version 0. Raise this and add a _DEFAULT_MIGRATIONS entry when a release
+# changes a default that an existing file may have saved.
+SETTINGS_VERSION = 1
+
+# {to_version: {key: (old_default, new_default)}}. Applied once by load() to
+# a file older than to_version. The only rule: a saved value equal to the old
+# default takes the new default; any other saved value (higher or lower) was
+# set by hand and is kept. A key absent from the file takes the new default.
+_DEFAULT_MIGRATIONS: dict[int, dict[str, tuple]] = {
+    1: {
+        "max_tool_rounds": (50, 500),
+        "shell_timeout": (30, 600),
+        "rlm_timeout_seconds": (900, 3600),
+    },
+}
+
 
 def _parse_env(path: Path = ENV_PATH) -> dict[str, str]:
     """Parse .env file into dict. Handles KEY=value and KEY="quoted value"."""
@@ -55,6 +77,16 @@ def _parse_env(path: Path = ENV_PATH) -> dict[str, str]:
 @dataclass
 class Settings:
     """Application settings. Persisted to data/settings.json."""
+
+    # Set by load() when it migrated an older file: the version it came from,
+    # and [(key, before, after)] for each value that changed. Not dataclass
+    # fields, so never persisted. run.py logs the changes and saves once.
+    _migrated_from = None
+    _migration_changes = ()
+
+    # Layout version of the saved file (see SETTINGS_VERSION). Locked in the
+    # settings API; only load() moves it.
+    settings_version: int = SETTINGS_VERSION
 
     # --- LLM Providers ---
     llm_base_url: str = "http://localhost:11434/v1"
@@ -311,7 +343,8 @@ class Settings:
     # that manufactured its own failure (round_ceiling -> reflect escalate) and
     # forced the goal-continuation machinery to paper over it. Goal token/time
     # budgets and the stuck detector are the real spend guards.
-    max_tool_rounds: int = 50
+    # Raised 50 -> 500 (2026-12-08); settings_version 1 migrates a saved 50.
+    max_tool_rounds: int = 500
     # Extra full round-budgets a healthy turn may receive when it exhausts
     # max_tool_rounds mid-task (tools ran, no error, no stuck spiral). 0
     # disables. ARC-3 sweep: the cap was the binding constraint on deep work.
@@ -351,7 +384,8 @@ class Settings:
 
     # --- Tools / Shell ---
     tool_timeout: int = 300
-    shell_timeout: int = 30
+    # Raised 30 -> 600 (2026-12-08); settings_version 1 migrates a saved 30.
+    shell_timeout: int = 600
     # A user message sent mid-turn stops a bash command that has already run
     # this long, so the agent reads it now instead of after the command ends.
     # 2026-11-07 (937fd96364ba): a request to pause waited 8 minutes behind a
@@ -534,7 +568,8 @@ class Settings:
     rlm_max_depth: int = 1  # 1 = llm_query only; 2+ enables rlm_query recursion
     rlm_max_subcalls: int = 50  # sub-LLM call ledger, shared across depths
     rlm_max_concurrent_subcalls: int = 3
-    rlm_timeout_seconds: int = 900  # wall clock per run
+    # Raised 900 -> 3600 (2026-12-08); settings_version 1 migrates a saved 900.
+    rlm_timeout_seconds: int = 3600  # wall clock per run
     # Lower cap for a run started by a worker: the parent waits on the worker
     # meanwhile. The run's timeout is min(rlm_timeout_seconds, this).
     rlm_worker_timeout_seconds: int = 900
@@ -684,8 +719,10 @@ class Settings:
     # Only reproducible things are swept; work products never are. 0 turns
     # each rule off.
     # Other top-level scratch folders tools leave behind (comma-separated
-    # names), aged out like tmp/ but on their own, longer window.
-    workspace_scratch_dirs: str = "obscura-tmp"
+    # names), aged out like tmp/ but on their own, longer window. Empty for a
+    # fresh install; deliberately not in _DEFAULT_MIGRATIONS, so an existing
+    # install keeps the list it saved.
+    workspace_scratch_dirs: str = ""
     workspace_scratch_retention_days: int = 14
     # Virtualenvs nested inside workspace projects (e.g. summaries/<id>/.venv-diar),
     # never the workspace's own top-level .venv.
@@ -865,8 +902,9 @@ class Settings:
                 continue
             current = getattr(instance, key)
             try:
-                # Skip empty strings when the default is non-empty (e.g. base URLs)
-                if isinstance(current, str) and current and value == "":
+                # Skip empty strings when the default is non-empty (e.g. base
+                # URLs, enums), except for fields where "" means "none".
+                if isinstance(current, str) and current and value == "" and key not in _CLEARABLE_STR_FIELDS:
                     continue
                 if isinstance(current, bool):
                     if isinstance(value, bool):
@@ -878,8 +916,40 @@ class Settings:
             except (ValueError, TypeError) as e:
                 logger.warning("Failed to coerce setting %s=%r: %s", key, value, e)
 
+        try:
+            from_version = int(data.get("settings_version", 0))
+        except (TypeError, ValueError):
+            from_version = 0
+        if from_version < SETTINGS_VERSION:
+            instance._migrate(data, from_version)
+
+        # After the migration, so a migrated value is clamped like any other.
         instance._clamp_unsafe_values()
         return instance
+
+    def _migrate(self, data: dict, from_version: int) -> None:
+        """Move defaults saved by an older release to this release's defaults.
+
+        Called by load() only, on the loaded instance; it does not save. The
+        caller (run.py at startup) persists the result once.
+        """
+        changes = []
+        for version in sorted(_DEFAULT_MIGRATIONS):
+            if version <= from_version or version > SETTINGS_VERSION:
+                continue
+            for key, (old_default, new_default) in _DEFAULT_MIGRATIONS[version].items():
+                if key in data:
+                    before = getattr(self, key)
+                    if before != old_default:
+                        continue  # set by hand: keep it
+                else:
+                    before = old_default
+                setattr(self, key, new_default)
+                if before != new_default:
+                    changes.append((key, before, new_default))
+        self.settings_version = SETTINGS_VERSION
+        self._migrated_from = from_version
+        self._migration_changes = tuple(changes)
 
     # Settings whose value is used as a divisor, a semaphore size or a
     # timeout budget: a zero or negative one does not degrade, it breaks a

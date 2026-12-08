@@ -48,20 +48,20 @@ async def test_every_bounded_key_publishes_the_servers_own_range():
 async def test_defaults_match_the_settings_dataclass():
     from dataclasses import fields as dc_fields
 
-    from api.routers.health import _REDACTED_FIELDS
+    from api.routers.health import _REDACTED_FIELDS, _SCHEMA_HIDDEN_FIELDS
     from config import Settings
 
     published = (await _schema())["fields"]
     defaults = Settings()
     for f in dc_fields(defaults):
-        if f.name in _REDACTED_FIELDS:
+        if f.name in _REDACTED_FIELDS or f.name in _SCHEMA_HIDDEN_FIELDS:
             continue
         assert f.name in published, f"{f.name} missing from the schema"
         assert published[f.name]["default"] == getattr(defaults, f.name), f.name
 
 
 async def test_record_shape_is_uniform():
-    keys = {"key", "type", "default", "min", "max", "step", "unit", "restart", "locked", "risk", "hint"}
+    keys = {"key", "type", "default", "min", "max", "step", "unit", "restart", "restart_kind", "locked", "risk", "hint"}
     fields = (await _schema())["fields"]
     assert fields, "schema published nothing"
     for key, rec in fields.items():
@@ -78,10 +78,10 @@ async def test_redacted_fields_are_not_published():
 
 
 async def test_locked_and_restart_flags_track_the_server_sets():
-    from api.routers.health import _LOCKED_FIELDS, _REDACTED_FIELDS, _RESTART_FIELDS
+    from api.routers.health import _LOCKED_FIELDS, _REDACTED_FIELDS, _RESTART_FIELDS, _SCHEMA_HIDDEN_FIELDS
 
     fields = (await _schema())["fields"]
-    for key in _LOCKED_FIELDS - _REDACTED_FIELDS:
+    for key in _LOCKED_FIELDS - _REDACTED_FIELDS - _SCHEMA_HIDDEN_FIELDS:
         assert fields[key]["locked"] is True, key
     for key in _RESTART_FIELDS - _REDACTED_FIELDS:
         assert fields[key]["restart"] is True, key

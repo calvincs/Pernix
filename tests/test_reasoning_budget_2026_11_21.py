@@ -114,7 +114,7 @@ async def test_settings_endpoint_accepts_only_known_efforts(monkeypatch):
     app.include_router(health.router)
     async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
         bad = await client.post("/api/settings", json={"reasoning_effort": "turbo"})
-        assert "reasoning_effort" not in bad.json()["updated"]
+        assert bad.status_code == 400 and "reasoning_effort" in bad.json()["detail"]
         assert settings.reasoning_effort == ""
         good = await client.post(
             "/api/settings", json={"reasoning_effort": "XHigh", "reasoning_effort_background": "low"}
