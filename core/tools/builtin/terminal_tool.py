@@ -30,9 +30,10 @@ too (see `_screen_input`); a refused line means nothing from that call is
 typed.
 
 Lifetime: a terminal survives the end of the turn and a cancelled turn, like a
-job. It ends when the program exits, on `close`, after `terminal_idle_timeout_s`
-without a tool call, after `terminal_max_lifetime_s`, when its session is
-deleted, or when the server stops. Terminals live in server memory, so a
+job. It ends when the program exits, on `close`, after TERMINAL_IDLE_TIMEOUT_S
+with neither a tool call nor any output, when its session is deleted, or when
+the server stops. There is no lifetime cap: a terminal that is still working
+stays open. Terminals live in server memory, so a
 server restart ends them; the raw output log on disk stays.
 """
 
@@ -65,6 +66,10 @@ _DEFAULT_WAIT_S = 5.0
 _MAX_WAIT_S = 60.0
 _LOG_CAP_BYTES = 50 * 1024 * 1024
 _DONE_KEEP_S = 1800  # how long an exited terminal's last screen stays readable
+# A terminal with no tool call AND no output for this long is closed. Output
+# counts as use, so a long build or download in a terminal is not cut off.
+TERMINAL_IDLE_TIMEOUT_S = 1800
+TERMINAL_MAX_PER_SESSION = 4
 _DECCKM = 1 << 5  # pyte stores private mode ?1 (application cursor keys) shifted by 5
 
 _terminals: dict[str, "_Terminal"] = {}
@@ -263,8 +268,6 @@ class _Terminal:
 
     def _read_loop(self) -> None:
         fd = self.master_fd
-        idle_cap = float(settings.terminal_idle_timeout_s or 0)
-        life_cap = float(settings.terminal_max_lifetime_s or 0)
         while True:
             try:
                 ready, _, _ = select.select([fd], [], [], 1.0)
@@ -286,6 +289,9 @@ class _Terminal:
                             logger.warning("terminal %s: emulator skipped a chunk: %s", self.id, e)
                     self.bytes_total += len(data)
                     self.last_output = time.monotonic()
+                    # Output is use: a terminal that is still printing is
+                    # working, not idle.
+                    self.last_used = self.last_output
                     self.cond.notify_all()
                 if self._log_fh is not None:
                     try:
@@ -298,12 +304,9 @@ class _Terminal:
             # Quiet second: bookkeeping.
             if self.proc.poll() is not None:
                 break  # leader gone and nothing left to read
-            now = time.monotonic()
-            if idle_cap > 0 and now - self.last_used > idle_cap:
-                self.end_reason = f"closed after {int(idle_cap)}s without a tool call"
-                break
-            if life_cap > 0 and now - self.opened_at > life_cap:
-                self.end_reason = f"closed at the {int(life_cap)}s lifetime cap"
+            idle_cap = float(TERMINAL_IDLE_TIMEOUT_S or 0)
+            if idle_cap > 0 and time.monotonic() - self.last_used > idle_cap:
+                self.end_reason = f"closed after {int(idle_cap)}s with no tool call and no output"
                 break
         self._finish()
 
@@ -624,7 +627,7 @@ def _open(command, name, cols, rows, wait_for, wait_s, ctx) -> str:
         return err
 
     session_id = ctx.get("session_id", "") or "unknown"
-    cap = int(settings.terminal_max_per_session)
+    cap = int(TERMINAL_MAX_PER_SESSION)
     visible_live = [t for t in _visible(session_id) if not t.done]
     # Opening a name that is already running hands back that terminal. Models
     # re-issue an `open` they already made (after a long pause, a retry, a

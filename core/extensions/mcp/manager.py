@@ -997,7 +997,7 @@ class MCPManager:
                 tags=[cfg.name, "mcp"],
                 # Registered ceiling sits above the bridge's own timeout so
                 # the executor's wait_for is the last resort, not a race.
-                timeout=conn.call_timeout + 15,
+                timeout=lambda conn=conn: conn.call_timeout + 15,
                 parallel_safe=True,
                 source="mcp",
                 safety_level=self._resolve_safety(cfg, annotations),

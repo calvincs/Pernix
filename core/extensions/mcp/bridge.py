@@ -32,6 +32,10 @@ logger = logging.getLogger("pernix.ext.mcp")
 # Inline cap for embedded text resources riding along in a tool result — the
 # main text content is uncapped (truncation + kernel binding handle size).
 _EMBEDDED_TEXT_CAP = 4000
+# Longest tool description (prefix included) an MCP server may put in the
+# system prompt. Server text is untrusted; the floor of 200 keeps a patched
+# value from erasing the description entirely.
+MCP_MAX_DESCRIPTION_CHARS = 1024
 
 _MIME_EXT = {
     "image/png": "png",
@@ -150,7 +154,7 @@ def build_description(server: str, tool) -> str:
         desc = f"Tool '{tool.name}' from MCP server '{server}' (no description provided)."
     desc = re.sub(r"[\x00-\x08\x0b\x0c\x0e-\x1f]", "", desc)
     prefix = f"[MCP:{server}] "
-    cap = max(200, settings.mcp_max_description_chars)
+    cap = max(200, int(MCP_MAX_DESCRIPTION_CHARS))
     if len(prefix) + len(desc) > cap:
         desc = desc[: cap - len(prefix) - 1].rstrip() + "…"
     return prefix + desc

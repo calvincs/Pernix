@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from fastapi import APIRouter
 
-from core.tools.registry import get_registry
+from core.tools.registry import get_registry, resolve_timeout
 
 router = APIRouter(tags=["tools"])
 
@@ -32,7 +32,7 @@ async def list_tools():
                 "tags": t.tags,
                 "enabled": not registry.is_disabled(t.name),
                 "source": t.source,
-                "timeout": t.timeout,
+                "timeout": resolve_timeout(t.timeout),
                 "parallel_safe": t.parallel_safe,
                 "safety_level": t.safety_level,
                 "performance": perf_map.get(t.name),  # None if no observations yet

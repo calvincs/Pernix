@@ -304,9 +304,9 @@ def test_bash_timeout_default_kills_long_command(tmp_path, monkeypatch):
     assert "1s" in result, result
 
 
-def test_bash_timeout_override_capped_at_30_minutes(tmp_path, monkeypatch):
+def test_bash_timeout_override_capped_at_the_ceiling(tmp_path, monkeypatch):
     """Cap protects against runaway agents that pass timeout=99999. The
-    advertised cap (1800s) must be enforced inside the tool, not just
+    advertised cap (BASH_MAX_TIMEOUT) must be enforced inside the tool, not just
     documented in the schema."""
     monkeypatch.setattr("config.settings.workspace_dir", str(tmp_path))
     monkeypatch.setattr("config.settings.shell_security_mode", "permissive")
@@ -332,8 +332,9 @@ def test_bash_timeout_override_capped_at_30_minutes(tmp_path, monkeypatch):
     monkeypatch.setattr(core_tools.subprocess, "Popen", _ProbePopen)
 
     bash("echo done", timeout=99999)
-    # 99999 should be clamped to 1800.
-    assert captured.get("timeout") == 1800, f"expected 1800s cap, got {captured.get('timeout')}"
+    # 99999 should be clamped to the ceiling.
+    cap = core_tools.BASH_MAX_TIMEOUT
+    assert captured.get("timeout") == cap, f"expected {cap}s cap, got {captured.get('timeout')}"
 
 
 def test_bash_backgrounded_compound_does_not_block(tmp_path, monkeypatch):

@@ -10,7 +10,7 @@ import time
 from dataclasses import dataclass, field
 
 from config import settings
-from core.tools.registry import ToolRegistry
+from core.tools.registry import ToolRegistry, resolve_timeout
 
 logger = logging.getLogger("pernix.tools.executor")
 
@@ -25,7 +25,7 @@ _call_id_counter = itertools.count()
 # route also hops that pool for its DB reads (`await asyncio.to_thread(db...)`
 # in api/routers/*, ~150 call sites). Running tools there put the web UI in
 # direct competition with agent work for the same 20 slots: one `bash` call can
-# hold a slot for BASH_MAX_TIMEOUT (30 minutes) and http_get for ~150s (15s ×
+# hold a slot for BASH_MAX_TIMEOUT (2 hours) and http_get for ~150s (15s ×
 # 10 redirect hops), so a handful of concurrent tool calls starved every API
 # request. The symptom is a UI that looks hung while the event loop is idle and
 # CPU sits near zero, recovering in batches as tool calls release slots.
@@ -188,6 +188,10 @@ _DISPATCH_TIMEOUT_GRACE_S = 5
 # a diagnostic backstop, and the actionable knob is the pool size itself.
 _QUEUE_WAIT_CEILING_S = 300
 
+# A tool result longer than this (chars) is bound into the session kernel as a
+# variable and replaced in context by a head/tail stub. 0 turns binding off.
+LARGE_RESULT_BIND_THRESHOLD = 20000
+
 
 def _resolve_timeout(tool, arguments: dict | None) -> int:
     """Resolve the dispatch timeout for one call.
@@ -211,7 +215,7 @@ def _resolve_timeout(tool, arguments: dict | None) -> int:
     dispatcher wins the race and the model gets the executor's generic timeout
     instead of bash's own diagnostic, with the worker thread still blocked.
     """
-    base = tool.timeout
+    base = resolve_timeout(tool.timeout)
     ceiling = tool.max_timeout
     if ceiling <= 0:
         return base + _DISPATCH_TIMEOUT_GRACE_S
@@ -430,7 +434,8 @@ def _batch_timeout(indices: list[int], tool_calls: list[dict], registry: ToolReg
     clock only starts once a pool thread picks it up) plus the slowest
     tool's timeout, so the backstop covers both; sizing it to the tool
     timeout alone meant a batch that queued ~280s behind a saturated pool
-    and then ran normally tripped the backstop at 305s.
+    and then ran normally tripped the backstop at 305s. There is no floor
+    beyond that: each call's own timeout already bounds it.
     """
     slowest = 0
     for i in indices:
@@ -438,7 +443,7 @@ def _batch_timeout(indices: list[int], tool_calls: list[dict], registry: ToolReg
         if tool is None:
             continue
         slowest = max(slowest, _resolve_timeout(tool, tool_calls[i].get("arguments", {})))
-    return _QUEUE_WAIT_CEILING_S + max(settings.tool_timeout, slowest) + _DISPATCH_TIMEOUT_GRACE_S
+    return _QUEUE_WAIT_CEILING_S + slowest + _DISPATCH_TIMEOUT_GRACE_S
 
 
 def _is_unattended_session(sid: str) -> bool:
@@ -1023,7 +1028,7 @@ async def _bind_large_results(tool_calls: list[dict], results: list[ToolExecutio
 
     if not settings.session_kernel_enabled:
         return
-    threshold = int(settings.large_result_bind_threshold)
+    threshold = int(LARGE_RESULT_BIND_THRESHOLD)
     session_id = (context or {}).get("session_id", "")
     if not session_id or threshold <= 0:
         return

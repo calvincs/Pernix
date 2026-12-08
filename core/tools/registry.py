@@ -13,6 +13,20 @@ from typing import Callable
 
 logger = logging.getLogger("pernix.tools.registry")
 
+# A registered tool timeout may be a callable that returns seconds; every
+# reader resolves it at call time (resolve_timeout below), so a timeout
+# derived from a setting follows that setting without a restart. Other
+# modules check this flag before registering a callable.
+LIVE_TIMEOUTS = True
+
+
+def resolve_timeout(value: int | Callable[[], int]) -> int:
+    """Seconds for a registered timeout: call it when it is a callable."""
+    if callable(value):
+        value = value()
+    return int(value)
+
+
 TOOLS_CONFIG_PATH = Path("data/tools.json")
 
 # ---------------------------------------------------------------------------
@@ -124,7 +138,9 @@ class ToolDef:
     function: Callable
     category: str = "core"
     tags: list[str] = field(default_factory=list)
-    timeout: int = 300
+    # Seconds, or a callable returning seconds that is resolved at call
+    # time (see resolve_timeout and ToolDef.current_timeout).
+    timeout: int | Callable[[], int] = 300
     # Ceiling for a caller-supplied `timeout` argument. 0 = no override
     # allowed (the dispatch timeout is always `timeout`). Set this when a
     # tool's own schema exposes a `timeout` parameter, otherwise the
@@ -149,6 +165,10 @@ class ToolDef:
     # Checked by the cross-round dedup in core/agent.py; True keeps today's
     # stub-the-duplicate behavior. Adaptation plan 2c.
     idempotent: bool = True
+
+    def current_timeout(self) -> int:
+        """The dispatch timeout in seconds right now."""
+        return resolve_timeout(self.timeout)
 
     def to_openai_schema(self) -> dict:
         """Convert to OpenAI function-calling tool format."""
@@ -366,7 +386,7 @@ class ToolRegistry:
         parameters: dict,
         category: str = "core",
         tags: list[str] | None = None,
-        timeout: int = 300,
+        timeout: int | Callable[[], int] = 300,
         max_timeout: int = 0,
         parallel_safe: bool = False,
         denied_session_types: set[str] | None = None,
@@ -381,6 +401,9 @@ class ToolRegistry:
                       "dangerous" (arbitrary execution). Defaults to "safe".
         long_poll:    True for tools that block their thread waiting on other
                       sessions' work — they run on a dedicated executor.
+        timeout:      Dispatch timeout in seconds, or a callable returning
+                      seconds. A callable is resolved at each call, so a
+                      timeout derived from a setting follows it live.
         max_timeout:  Ceiling for a caller-supplied `timeout` argument. Required
                       for any tool whose schema exposes `timeout`, otherwise the
                       executor caps the call at `timeout` regardless.

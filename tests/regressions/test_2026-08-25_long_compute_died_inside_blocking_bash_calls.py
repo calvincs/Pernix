@@ -58,7 +58,9 @@ def test_job_kill_terminates_the_group():
     test_2026-09-08_a_detached_job_skipped_shell_policy_and_survived_its_kill.
     """
     ctx = _ctx()
-    job_id = _extract_id(jobs_tool.job_start("sleep 60", _context=ctx))
+    # A requested limit, so the `timeout` wrapper (which re-groups itself) is
+    # in the tree: that is the case the kill has to reach.
+    job_id = _extract_id(jobs_tool.job_start("sleep 60", wall_seconds=600, _context=ctx))
     leader = db.get_job(job_id)["pid"]
     time.sleep(0.5)
     workload = [pid for pid, _ in jobs_tool._live_members(jobs_tool._read_containment(db.get_job(job_id)))]

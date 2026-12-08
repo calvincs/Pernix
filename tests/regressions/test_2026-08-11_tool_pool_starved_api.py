@@ -6,7 +6,7 @@ dispatch in `core/tools/executor.py` sent every non-`long_poll` tool through
 — sized `min(32, cpu_count + 4)`, i.e. 20 threads on the box. Every API route
 hops that same pool for its DB reads (`await asyncio.to_thread(db...)` in
 `api/routers/*`, ~150 call sites), so the web UI competed with agent work for
-20 slots. One `bash` call can hold a slot for BASH_MAX_TIMEOUT (30 minutes) and
+20 slots. One `bash` call can hold a slot for BASH_MAX_TIMEOUT (then 30 minutes) and
 `http_get` for ~150s (15s × 10 redirect hops), so a few concurrent tool calls
 wedged the whole app. py-spy caught it live: `bash` on `ThreadPoolExecutor-0_19`
 and `http_get` on `ThreadPoolExecutor-0_18` while API requests queued behind
