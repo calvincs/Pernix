@@ -1,5 +1,63 @@
 # Changelog
 
+## v3.5.2 — 2026-12-08
+
+Patch release on `main` as `v3.5.2`; application and API version: `3.5.2`.
+Migrations v49 to v54 (forward-only; v54 drops the adaptive tables) and a
+first-start cleanup that deletes `data/canaries/`, `data/eval/grader/`,
+`data/adaptive/`, `data/workspace/.canary-serve/` and
+`data/workspace/dreams/DREAM-*.md`. New settings: `auto_backup_failover`
+(false), `reasoning_effort_tool_rounds` (""), `view_prune_prior_turns`
+(true), `thinking_echo_keep_rows` (12), `thinking_echo_max_chars` (120000),
+`jobs_finish_notice` (true), `jobs_status_max_wait_s` (600),
+`workspace_scratch_dirs`, `workspace_scratch_retention_days` (14),
+`workspace_stale_venv_days` (7), `workspace_cache_max_mb` (4096),
+`workspace_alert_gb` (75), `kernel_snapshot_retention_days` (30),
+`legacy_backups_auto_rotate` (true). `view_prune_pressure` default 0.4.
+Removed settings: every `reflect_*` key except `reflect_max_retries` and
+`reflect_max_retries_worker`, `grader_holdout_*`, `gates_enabled`,
+`canary_*`, `canaries_dir`, `dream_validation_replays_per_day`,
+`dream_report_interval_days`, `dream_rlm_probe*`. Removed API: `/api/canary/*`,
+`/api/trust`, `/api/sessions/{id}/gates`. See docs/upgrade.md.
+
+- Failover. Automatic failover to the Backup model needs
+  `auto_backup_failover` (off by default); a slot-wait timeout never fails
+  over and the scout never calls the Backup model.
+- Dream overhaul. Contradiction and stale-memory hypotheses only, each
+  citing memory refs; an evidence-key ledger (v49) stops re-judging; a
+  structured judge with mechanical quote checks; the loser is archived; the
+  report, deep probe, replays and `open_question`/`lesson_ineffective`/
+  `tool_pattern` kinds are removed; paraphrased re-derivations of settled
+  hypotheses are dropped.
+- Turn close. A deterministic post-mortem is written at every turn close;
+  the LLM grader, deferred grading, the debrief, user observations, the
+  hold-out and reflect notices are removed; `unchecked` verdict; lessons come
+  from evidenced tool failures; worker checks treat inputs as non-deliverables
+  and check stated size budgets.
+- Removals. Gates (v51 deletes their transcript rows), canaries and the
+  Self-checks/Trust tabs (v50), skill use/failure counters (v52), dream
+  report table and dead state keys (v53), adaptive tables (v54), eval-retry.
+- Secrets. `core/memory/secrets.py` masks credential-shaped text on every
+  memory write and in a daily dream sweep; workspace files and the sessions
+  database are scanned and reported in `dream.secrets_found`.
+- Own pages. `http_get`, `browse_web` and `browser` read own `/workspace`
+  and `/wsview` URLs from disk; shell reads of documents get the source
+  stamp.
+- Long sessions and workers. New `sessions.long_active*` notices; a busy
+  parent holds its workers' transcripts for at most 7 days past the
+  retention setting; workers are reserved under the spawn lock and count
+  against `max_concurrent_workers` while unstarted or parked.
+- Harness. A user message to a parent parked on workers runs at once;
+  scheduled and worker messages wait for the resume; the worker-wait
+  ceiling measures the workers and is not restarted by an interjection;
+  slot waiters are served by priority then least recently served, with
+  aging; scout, RLM and wait timers count model time only (slot-wait meter);
+  RLM runs are capped per session and credited queue time; turn metrics end
+  at the next real user row; superseded turns are recorded; the token
+  estimate learns each model's error; background jobs announce their
+  finish and `job_status` can wait.
+- Daily workspace hygiene and `data/.backups` rotation.
+
 ## v3.5.1 — 2026-12-05
 
 Patch release on `main` as `v3.5.1`; application and API version: `3.5.1`.

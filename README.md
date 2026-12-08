@@ -24,9 +24,9 @@ It is **not** a polished commercial product. It is a working personal tool with 
 
 ## Version 3.5
 
-Version **3.5.1** is available on `main`, tagged as `v3.5.1`.
-Read the [change summary](docs/changelog.md#v351--2026-12-05),
-[upgrade notes](docs/upgrade.md#upgrading-to-351), and
+Version **3.5.2** is available on `main`, tagged as `v3.5.2`.
+Read the [change summary](docs/changelog.md#v352--2026-12-08),
+[upgrade notes](docs/upgrade.md#upgrading-to-352), and
 [operations guide](docs/operations.md) before upgrading an existing installation.
 
 ## Features

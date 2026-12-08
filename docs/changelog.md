@@ -6,6 +6,41 @@ This is **not** a complete commit log — only changes you'd actually care about
 
 ---
 
+## v3.5.2 — 2026-12-08
+
+Version 3.5.2 is a patch release on `main`, tagged as `v3.5.2`. Migrations
+v49 to v54 and a first-start cleanup of files the removed features left
+behind; **copy any `DREAM-*.md` reports and adaptive data out before you
+upgrade**. See [upgrade.md](upgrade.md#upgrading-to-352).
+
+- **Automatic Backup-model failover is now a setting, off by default.**
+  If you relied on it, turn on Settings, Providers & models, Model Roles,
+  "Switch to the Backup Model Automatically When a Call Fails"
+  (`auto_backup_failover`). The scout never uses the Backup model.
+- **Dream is smaller and stricter.** It finds contradictions and stale
+  memory only, judges each finding once, requires a quote from both
+  entries, and archives the losing entry instead of writing a note. The
+  periodic report, the deep probe and scout replays are gone.
+- **No model grades your turns.** Every turn ends with a plain record built
+  from worker checks and how the turn finished; a turn nothing checked is
+  `unchecked`. Retries come only from a failing worker check.
+- **Removed:** per-session gates, the canary suite, the Self-checks and
+  Trust tabs, the eval-retry loop and the adaptive tables.
+  Leftover folders and `DREAM-*.md` reports are deleted on first start.
+- **Secrets are masked in memory.** API keys, bearer tokens, key blocks and
+  similar text are masked on write and in a daily sweep; workspace files are
+  only reported, never rewritten.
+- **Agents can open their own workspace pages** with `http_get` and the
+  browser tools.
+- **Long-running work is easier to see.** One alert for a session busy for
+  more than a day, and a busy parent holds its workers' transcripts for at
+  most 7 extra days.
+- **Fewer stuck waits.** Your message to a parent waiting on workers runs at
+  once; model slots are shared fairly; timers start when a slot is granted;
+  RLM runs and workers are capped correctly; turn records are exact.
+- **Daily workspace hygiene** trims old kernel snapshots, scratch folders,
+  stale venvs and caches, and the Storage tab shows the workspace size.
+
 ## v3.5.1 — 2026-12-05
 
 Version 3.5.1 is a patch release on `main`, tagged as `v3.5.1`. No

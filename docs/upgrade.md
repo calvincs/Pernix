@@ -6,12 +6,75 @@ For the full list of changes by date, see [changelog.md](changelog.md). For DB s
 
 ---
 
-## Upcoming: reflect grade and canaries removed (unreleased)
+## Upgrading to 3.5.2
 
-Migrations **v50** to **v54** run on startup, followed by a cleanup of
-files the removed features left behind (see
-[Leftovers removed on upgrade](#leftovers-removed-on-upgrade)). Update and
-restart.
+Patch release, tagged as `v3.5.2`. **Back up `data/` first, and read the two
+notes below before you restart.** Migrations **v49** to **v54** run on
+startup, followed by a cleanup of files the removed features left behind (see
+[Leftovers removed on upgrade](#leftovers-removed-on-upgrade)). Update `main`
+(or check out `v3.5.2`) and restart; for Docker,
+`docker compose up -d --build pernix`. No new dependencies.
+
+- **Automatic Backup-model failover is now off.** Until 3.5.1 a call that
+  failed on the Primary or Background model was answered by the Backup model
+  (`fallback_model`) without being asked. From 3.5.2 that happens only when
+  `auto_backup_failover` is on, and it is **off by default**. If your install
+  relied on it, turn it on at **Settings → Providers & models → Model Roles →
+  "Switch to the Backup Model Automatically When a Call Fails"**. With it
+  off, a failed call is retried on the model that was asked for and then its
+  error is shown. A slot-wait timeout never fails over, and the scout never
+  calls the Backup model, whatever this says. Picking a model for a session
+  or passing `fallback_model` to `call_model` works either way.
+- **Copy out what you want to keep before you upgrade.** The first start on
+  3.5.2 deletes `data/workspace/dreams/DREAM-*.md` (the periodic dream
+  reports), `data/canaries/`, `data/eval/grader/` and `data/adaptive/`, and
+  migration v54 drops the adaptive tables. None of it can be recovered
+  afterward. Details are under
+  [Leftovers removed on upgrade](#leftovers-removed-on-upgrade).
+- **Dream was reworked.** It now looks only for contradictions and stale
+  memory entries, reads memory only (no post-mortems, no Candor), and judges
+  each finding once with a structured judge that must quote both entries.
+  The loser of a confirmed contradiction is archived (restorable) instead of
+  getting a corrective note. The periodic report, the deep RLM probe and
+  counterfactual scout replays are gone. Migration v49 adds the evidence-key
+  column that stops the same evidence being judged twice. Removed settings:
+  `dream_validation_replays_per_day`, `dream_report_interval_days`,
+  `dream_rlm_probe`, `dream_rlm_probe_interval_days`. See
+  [internals/dream.md](internals/dream.md).
+- **Credential-shaped text is masked in memory.** Every memory write masks
+  keyword assignments with machine-made values, `user:pass@` URLs, bearer
+  tokens, private-key blocks and common API-key prefixes. Dream's daily slot
+  masks existing memory files in place. Workspace files and the sessions
+  database are only scanned and reported by path or session id in one
+  `dream.secrets_found` notice; they are never rewritten.
+- **Daily workspace hygiene.** The 24-hour maintenance tier deletes kernel
+  snapshots untouched for 30 days, ages out extra scratch folders, removes
+  stale venvs nested in workspace projects, trims pip/uv caches past a cap,
+  records the workspace size for the Storage tab, and rotates
+  `data/.backups`. New settings: `workspace_scratch_dirs`,
+  `workspace_scratch_retention_days`, `workspace_stale_venv_days`,
+  `workspace_cache_max_mb`, `workspace_alert_gb`,
+  `kernel_snapshot_retention_days`, `legacy_backups_auto_rotate`; `0` (or
+  `false`) turns a rule off.
+- **Harness fixes, no action needed.** A message you send to a parent that is
+  waiting on workers runs at once, and a scheduled or worker message waits for
+  the resume instead of interjecting. The worker-wait timeout measures the
+  workers, not the parent, and an interjection no longer restarts it.
+  Waiting for a free model slot is fair: the session served least recently
+  goes first within a priority, and a background call is not starved by busy
+  orchestrators. Timers (scout, RLM runs, worker waits) start when the slot
+  is granted, so time spent queued no longer counts against them. One RLM run
+  may be in flight per worker session (two elsewhere), and queue time is
+  credited to the run's clock up to a ceiling. Spawned-but-unstarted and
+  parked workers count against `max_concurrent_workers`, and a spawn that
+  fails gives its slot back. A turn record now covers exactly one turn: it
+  ends at the next real user message, and a resumed task's metrics leave out
+  the turns that interjected. New settings: `reasoning_effort_tool_rounds`
+  (effort for rounds after the first, empty = off), `view_prune_prior_turns`,
+  `thinking_echo_keep_rows`, `thinking_echo_max_chars`, `jobs_finish_notice`
+  and `jobs_status_max_wait_s`; `view_prune_pressure` default 0.5 to 0.4.
+
+### Reflect grade, gates and canaries removed
 
 - **No model grades turns any more.** Every finished turn writes one
   post-mortem from worker checks and how the agent loop ended
@@ -80,7 +143,8 @@ restart.
   session's sandbox, and refuse anything outside the workspace.
 - **Shell reads of documents** (`cat`, `head`, `tail`, `sed -n`, `less`, `bat`
   of a `*.md` file) get the same source-stamp note as `file_read`.
-- **Removed settings** (ignored if still in `data/settings.json`):
+- **Removed settings** (ignored if still in `data/settings.json`; the four
+  `dream_*` keys are listed above):
   `reflect_enabled`, `reflect_min_messages`,
   `reflect_nonpass_confidence_floor`, `reflect_full_transcript`,
   `reflect_emit_digest_on_pass`, `reflect_experience`,
@@ -599,7 +663,7 @@ Two smaller defaults changed: `max_tool_rounds` is now **50** (was 10 — low en
 
 Nothing to do on upgrade: migrations v21–v25 run automatically at startup — v21 adds `cron_runs.fire_time` (claim-before-deliver scheduling), v22 the `gates` table, v23 `session_goals` plus `token_usage.goal_id`, v24 `canary_runs`, and v25 the `adaptive_*` tables. Every new feature is behind a flag that defaults **off** (`gates_enabled`, `goals_enabled`, `heartbeats_enabled`, `session_kernel_enabled`, `canary_enabled`, `adaptive_enabled`; semantic retrieval activates only when `embedding_model` is set), so behavior is unchanged until you opt in. The new OpenAI-compatible provider likewise stays invisible until `OPENAI_API_KEY` is set.
 
-(The adaptive layer was retired in 3.2; see [What's gone in 3.2](#whats-gone-in-32). The canary suite was removed later; see [Upcoming](#upcoming-reflect-grade-and-canaries-removed-unreleased).)
+(The adaptive layer was retired in 3.2; see [What's gone in 3.2](#whats-gone-in-32). The canary suite was removed later; see [Upgrading to 3.5.2](#upgrading-to-352).)
 
 ### 2026-07 — RLM (recursive processing) add-on, off by default
 
