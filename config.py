@@ -35,6 +35,23 @@ _RUNTIME_ONLY = {"auto_approve_dangerous"}
 # enums), which made clearing one of these in Settings revert on restart.
 _CLEARABLE_STR_FIELDS = {"embedding_fallback_model", "workspace_scratch_dirs"}
 
+# Version of the settings.json layout. A file without "settings_version" is
+# version 0. Raise this and add a _DEFAULT_MIGRATIONS entry when a release
+# changes a default that an existing file may have saved.
+SETTINGS_VERSION = 1
+
+# {to_version: {key: (old_default, new_default)}}. Applied once by load() to
+# a file older than to_version. The only rule: a saved value equal to the old
+# default takes the new default; any other saved value (higher or lower) was
+# set by hand and is kept. A key absent from the file takes the new default.
+_DEFAULT_MIGRATIONS: dict[int, dict[str, tuple]] = {
+    1: {
+        "max_tool_rounds": (50, 500),
+        "shell_timeout": (30, 600),
+        "rlm_timeout_seconds": (900, 3600),
+    },
+}
+
 
 def _parse_env(path: Path = ENV_PATH) -> dict[str, str]:
     """Parse .env file into dict. Handles KEY=value and KEY="quoted value"."""
@@ -60,6 +77,16 @@ def _parse_env(path: Path = ENV_PATH) -> dict[str, str]:
 @dataclass
 class Settings:
     """Application settings. Persisted to data/settings.json."""
+
+    # Set by load() when it migrated an older file: the version it came from,
+    # and [(key, before, after)] for each value that changed. Not dataclass
+    # fields, so never persisted. run.py logs the changes and saves once.
+    _migrated_from = None
+    _migration_changes = ()
+
+    # Layout version of the saved file (see SETTINGS_VERSION). Locked in the
+    # settings API; only load() moves it.
+    settings_version: int = SETTINGS_VERSION
 
     # --- LLM Providers ---
     llm_base_url: str = "http://localhost:11434/v1"
@@ -884,8 +911,40 @@ class Settings:
             except (ValueError, TypeError) as e:
                 logger.warning("Failed to coerce setting %s=%r: %s", key, value, e)
 
+        try:
+            from_version = int(data.get("settings_version", 0))
+        except (TypeError, ValueError):
+            from_version = 0
+        if from_version < SETTINGS_VERSION:
+            instance._migrate(data, from_version)
+
+        # After the migration, so a migrated value is clamped like any other.
         instance._clamp_unsafe_values()
         return instance
+
+    def _migrate(self, data: dict, from_version: int) -> None:
+        """Move defaults saved by an older release to this release's defaults.
+
+        Called by load() only, on the loaded instance; it does not save. The
+        caller (run.py at startup) persists the result once.
+        """
+        changes = []
+        for version in sorted(_DEFAULT_MIGRATIONS):
+            if version <= from_version or version > SETTINGS_VERSION:
+                continue
+            for key, (old_default, new_default) in _DEFAULT_MIGRATIONS[version].items():
+                if key in data:
+                    before = getattr(self, key)
+                    if before != old_default:
+                        continue  # set by hand: keep it
+                else:
+                    before = old_default
+                setattr(self, key, new_default)
+                if before != new_default:
+                    changes.append((key, before, new_default))
+        self.settings_version = SETTINGS_VERSION
+        self._migrated_from = from_version
+        self._migration_changes = tuple(changes)
 
     # Settings whose value is used as a divisor, a semaphore size or a
     # timeout budget: a zero or negative one does not degrade, it breaks a

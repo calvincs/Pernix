@@ -152,6 +152,26 @@ def _setup_logging() -> None:
     setup_logging()
 
 
+def _persist_settings_migration() -> None:
+    """Log and save a settings.json that config.load() migrated at import.
+
+    load() never writes; saving here, once, after logging is set up, keeps
+    the import side-effect free and leaves one line per changed key.
+    """
+    if settings._migrated_from is None:
+        return
+    log = logging.getLogger("pernix")
+    for key, before, after in settings._migration_changes:
+        log.info("settings: %s %r -> %r (old default -> new default)", key, before, after)
+    log.info(
+        "settings: migrated settings.json from version %s to %s",
+        settings._migrated_from,
+        settings.settings_version,
+    )
+    settings.save()
+    settings._migrated_from = None
+
+
 def _get_lan_ip() -> str:
     """Detect the machine's LAN IP via the default route. No packets sent."""
     import socket
@@ -496,6 +516,7 @@ def main():
 
     _install_log_filters()
     _setup_logging()
+    _persist_settings_migration()
     server = _choose_server(args.server, tls=bool(ssl_kwargs))
 
     if server == "granian":

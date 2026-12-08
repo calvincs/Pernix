@@ -115,7 +115,11 @@ _LOCKED_FIELDS = {
     "shell_env_allowlist",
     "auto_approve_dangerous",  # runtime-only: set via --dangerous flag at startup, never via API
     "auth_token",
+    "settings_version",  # moved only by config.load()'s migration
 }
+
+# Locked keys the schema leaves out: bookkeeping, not a setting to show.
+_SCHEMA_HIDDEN_FIELDS = {"settings_version"}
 
 
 @router.get("/api/settings")
@@ -467,7 +471,7 @@ async def get_settings_schema():
     defaults = Settings()
     out = {}
     for f in fields(defaults):
-        if f.name in _REDACTED_FIELDS:
+        if f.name in _REDACTED_FIELDS or f.name in _SCHEMA_HIDDEN_FIELDS:
             continue
         value = _field_default(f)
         if isinstance(value, bool):
