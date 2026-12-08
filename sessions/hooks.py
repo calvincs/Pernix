@@ -151,6 +151,8 @@ async def _close_turn(session_id: str, session_obj, gate_results: list, checks: 
         tool_summary=dict(turn.tool_summary or {}) or None,
         tool_summary_attempts=[dict(a) for a in (turn.tool_summary_attempts or [])] or None,
         turn_user_msg_id=getattr(session_obj, "current_turn_user_msg_id", None),
+        metrics_root_msg_id=getattr(turn, "root_msg_id", None),
+        legs=getattr(turn, "legs", 1),
     )
 
 

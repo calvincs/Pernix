@@ -101,8 +101,13 @@ def close_turn(
     tool_summary: dict | None = None,
     tool_summary_attempts: list | None = None,
     turn_user_msg_id: int | None = None,
+    metrics_root_msg_id: int | None = None,
+    legs: int | None = None,
 ):
-    """Derive the turn's outcome and write its post-mortem. Blocking; never raises."""
+    """Derive the turn's outcome and write its post-mortem. Blocking; never raises.
+
+    metrics_root_msg_id is the user row that opened the task's first leg;
+    turn_metrics start there so a multi-leg turn counts every leg."""
     try:
         result = derive_outcome(gate_results, checks, termination_reason, errored)
     except Exception as e:
@@ -111,6 +116,8 @@ def close_turn(
     extra = {"termination_reason": termination_reason or ""}
     if checks:
         extra["worker_checks"] = {k: checks.get(k) for k in ("flags", "deliverables_missing", "over_budget")}
+    if legs is not None:
+        extra["legs"] = int(legs)
     write_post_mortem(
         session_id,
         attempt,
@@ -122,6 +129,7 @@ def close_turn(
         tool_summary_attempts=tool_summary_attempts,
         turn_user_msg_id=turn_user_msg_id,
         outcome_source="gate",
+        metrics_root_msg_id=metrics_root_msg_id,
     )
     return result
 
@@ -137,6 +145,7 @@ def write_post_mortem(
     tool_summary_attempts: list | None = None,
     turn_user_msg_id: int | None = None,
     outcome_source: str = "llm",
+    metrics_root_msg_id: int | None = None,
 ) -> None:
     """Persist a post-mortem artifact for this reflect invocation (Phase 2c).
 
@@ -241,17 +250,21 @@ def write_post_mortem(
         # per-(model, category) averages. Observability only — no consumer
         # routes or budgets on it. Guarded: a metrics failure must never
         # cost the post-mortem row.
-        if turn_user_msg_id and "turn_metrics" not in payload:
+        _metrics_root = metrics_root_msg_id or turn_user_msg_id
+        if _metrics_root and "turn_metrics" not in payload:
             try:
-                _msg = db.get_message(int(turn_user_msg_id))
+                _msg = db.get_message(int(_metrics_root))
                 _t0 = str((_msg or {}).get("created_at") or "")
                 if _t0:
-                    # End anchor = the turn's last message, NOT now: deferred
-                    # reflect grades minutes after the turn ends, and a
-                    # now-anchored window would add the deferred delay to
-                    # wall_ms and swallow any next turn's tokens.
-                    _t1 = db.session_last_message_at(session_id, int(turn_user_msg_id)) or ""
-                    _usage = db.session_token_usage_since(session_id, _t0, until_iso=_t1)
+                    # End bound = the next user row the user really sent,
+                    # exclusive. Injected rows (steer corrections, worker
+                    # notes, the resume row) arrive inside the turn and do
+                    # not end it; anchoring on them once gave a 13-round
+                    # turn tokens 0 and llm_calls 0. No such row means the
+                    # turn is the newest one: the row is written at turn
+                    # close, so "now" is its end.
+                    _t1 = db.turn_end_bound(session_id, int(_metrics_root)) or ""
+                    _usage = db.session_token_usage_since(session_id, _t0, until_iso=_t1, until_exclusive=True)
                     _started = datetime.fromisoformat(_t0)
                     if _started.tzinfo is None:
                         _started = _started.replace(tzinfo=timezone.utc)
