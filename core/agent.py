@@ -1638,6 +1638,31 @@ class _ToolCallGate:
             parsed_calls.append({"tc": tc, "parsed_args": parsed_args})
         return parsed_calls
 
+    def _count_rejection(self, name: str, event_msg: str) -> None:
+        """Book a refused call in the turn record as `rejected`.
+
+        The call never ran, so `calls` and `failures` stay put (`failures`
+        means the tool is unreliable). Without this an unparseable or unknown
+        call left no trace in the turn record at all (2026-12-07). Readers
+        must accept an entry whose `calls` is 0.
+        """
+        turn = getattr(self._session, "turn", None)
+        if turn is None:
+            return
+        preview = (event_msg or "rejected")[:300]
+        entry = turn.tool_summary.setdefault(
+            name, {"calls": 0, "failures": 0, "refusals": 0, "errors": [], "total_latency_ms": 0}
+        )
+        entry["rejected"] = int(entry.get("rejected") or 0) + 1
+        previews = entry.setdefault("rejected_errors", [])
+        if preview not in previews:
+            previews.append(preview)
+        attempts = turn.tool_summary_attempts
+        while len(attempts) <= turn.reflect_count:
+            attempts.append({})
+        a_entry = attempts[turn.reflect_count].setdefault(name, {"calls": 0, "failures": 0, "refusals": 0})
+        a_entry["rejected"] = int(a_entry.get("rejected") or 0) + 1
+
     async def _reject(self, tc: dict, *, transcript_msg: str, event_msg: str, event_args: dict) -> None:
         """Refuse one call: tell the model, tell the UI, count it as a failure.
 
@@ -1646,6 +1671,7 @@ class _ToolCallGate:
         """
         self._tool_failures.setdefault(tc["name"], []).append(_hash_args(tc.get("arguments", "")))
         self._stuck.mark_failure()
+        self._count_rejection(tc["name"], event_msg)
         self._session.emit_event(
             {
                 "type": "tool.call",
