@@ -188,6 +188,10 @@ _DISPATCH_TIMEOUT_GRACE_S = 5
 # a diagnostic backstop, and the actionable knob is the pool size itself.
 _QUEUE_WAIT_CEILING_S = 300
 
+# A tool result longer than this (chars) is bound into the session kernel as a
+# variable and replaced in context by a head/tail stub. 0 turns binding off.
+LARGE_RESULT_BIND_THRESHOLD = 20000
+
 
 def _resolve_timeout(tool, arguments: dict | None) -> int:
     """Resolve the dispatch timeout for one call.
@@ -1024,7 +1028,7 @@ async def _bind_large_results(tool_calls: list[dict], results: list[ToolExecutio
 
     if not settings.session_kernel_enabled:
         return
-    threshold = int(settings.large_result_bind_threshold)
+    threshold = int(LARGE_RESULT_BIND_THRESHOLD)
     session_id = (context or {}).get("session_id", "")
     if not session_id or threshold <= 0:
         return

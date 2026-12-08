@@ -119,7 +119,7 @@ def bind_registry():
 
 def test_large_eligible_result_is_bound(monkeypatch, bind_registry):
     reg, payload = bind_registry
-    monkeypatch.setattr("config.settings.large_result_bind_threshold", 100)
+    monkeypatch.setattr("core.tools.executor.LARGE_RESULT_BIND_THRESHOLD", 100)
     ctx = {"session_id": "bind-1"}
 
     results = _round(reg, [{"name": "file_read", "arguments": {"path": "big.txt"}}], ctx)
@@ -142,7 +142,7 @@ def test_binding_covers_any_tool_not_excluded(monkeypatch, bind_registry):
     """Binding is an exclusion list, not a 4-tool allowlist: a big bash dump
     is data the model wants to slice exactly like a big file_read."""
     reg, payload = bind_registry
-    monkeypatch.setattr("config.settings.large_result_bind_threshold", 100)
+    monkeypatch.setattr("core.tools.executor.LARGE_RESULT_BIND_THRESHOLD", 100)
     ctx = {"session_id": "bind-bash"}
 
     r = _round(reg, [{"name": "bash", "arguments": {"command": "x"}}], ctx)[0]
@@ -155,7 +155,7 @@ def test_binding_covers_any_tool_not_excluded(monkeypatch, bind_registry):
 
 def test_binding_skips_excluded_small_and_disabled(monkeypatch, bind_registry):
     reg, payload = bind_registry
-    monkeypatch.setattr("config.settings.large_result_bind_threshold", 100)
+    monkeypatch.setattr("core.tools.executor.LARGE_RESULT_BIND_THRESHOLD", 100)
     ctx = {"session_id": "bind-2"}
 
     # Excluded tool (its answer is synthesized, not source data): untouched.
@@ -163,12 +163,12 @@ def test_binding_skips_excluded_small_and_disabled(monkeypatch, bind_registry):
     assert results[0].content == payload
 
     # Below threshold: untouched.
-    monkeypatch.setattr("config.settings.large_result_bind_threshold", 10_000_000)
+    monkeypatch.setattr("core.tools.executor.LARGE_RESULT_BIND_THRESHOLD", 10_000_000)
     results = _round(reg, [{"name": "file_read", "arguments": {}}], ctx)
     assert results[0].content == payload
 
     # Kernel disabled: untouched.
-    monkeypatch.setattr("config.settings.large_result_bind_threshold", 100)
+    monkeypatch.setattr("core.tools.executor.LARGE_RESULT_BIND_THRESHOLD", 100)
     monkeypatch.setattr("config.settings.session_kernel_enabled", False)
     results = _round(reg, [{"name": "file_read", "arguments": {}}], ctx)
     assert results[0].content == payload
@@ -176,7 +176,7 @@ def test_binding_skips_excluded_small_and_disabled(monkeypatch, bind_registry):
 
 def test_bind_ordinals_increment_and_survive_restart(monkeypatch, bind_registry):
     reg, payload = bind_registry
-    monkeypatch.setattr("config.settings.large_result_bind_threshold", 100)
+    monkeypatch.setattr("core.tools.executor.LARGE_RESULT_BIND_THRESHOLD", 100)
     ctx = {"session_id": "bind-3"}
 
     r1 = _round(reg, [{"name": "file_read", "arguments": {}}], ctx)[0]
@@ -199,7 +199,7 @@ def test_bound_payload_path_is_actually_readable(monkeypatch, bind_registry):
     from core.tools.paths import safe_read_path
 
     reg, payload = bind_registry
-    monkeypatch.setattr("config.settings.large_result_bind_threshold", 100)
+    monkeypatch.setattr("core.tools.executor.LARGE_RESULT_BIND_THRESHOLD", 100)
     ctx = {"session_id": "bind-path"}
 
     r = _round(reg, [{"name": "file_read", "arguments": {}}], ctx)[0]
