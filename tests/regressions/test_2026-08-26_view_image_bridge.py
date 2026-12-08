@@ -91,7 +91,7 @@ def test_view_image_rejects_missing_and_oversized(ws_png, monkeypatch):
     out = view_image(str(ws_png.with_name("nope.png")), _context={"session_id": sid})
     assert out.startswith("Error:") and "does not exist" in out
 
-    monkeypatch.setattr("config.settings.max_inline_attach_bytes", 10)
+    monkeypatch.setattr("core.context.compiler.MAX_INLINE_ATTACH_BYTES", 10)
     out = view_image(str(ws_png), _context={"session_id": sid})
     assert out.startswith("Error:") and "inline budget" in out
     assert _last_user_message(sid) is None

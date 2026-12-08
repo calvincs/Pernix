@@ -99,7 +99,7 @@ def echo_on(monkeypatch):
     # These rows sit in the turn before the root; the echo scope that leaves
     # them out by default has its own tests (thinking echo cache stability).
     monkeypatch.setattr(settings, "thinking_echo_scope", "all", raising=False)
-    monkeypatch.setattr(settings, "thinking_echo_keep_rows", 0, raising=False)
+    monkeypatch.setattr("core.context.compaction.THINKING_ECHO_KEEP_ROWS", 0)
     fake = SimpleNamespace(resolve_provider=lambda m: "openai" if m == MODEL else "openrouter")
     monkeypatch.setattr("core.llm.client.get_llm_client", lambda: fake)
 

@@ -39,7 +39,7 @@ def _first_change(a: list[dict], b: list[dict]) -> int:
 
 def test_the_cut_stays_put_while_the_live_turn_grows(monkeypatch):
     monkeypatch.setattr(settings, "view_prune_keep_recent", 30, raising=False)
-    monkeypatch.setattr(settings, "view_prune_step", 0.35, raising=False)
+    monkeypatch.setattr("core.context.compiler.VIEW_PRUNE_STEP", 0.35)
     monkeypatch.setattr(settings, "view_prune_min_chars", 1_000, raising=False)
     monkeypatch.setattr(settings, "view_prune_prior_turns", True, raising=False)
 
@@ -66,7 +66,7 @@ def test_the_cut_stays_put_while_the_live_turn_grows(monkeypatch):
 
 def test_a_new_root_recomputes_the_cut(monkeypatch):
     monkeypatch.setattr(settings, "view_prune_keep_recent", 30, raising=False)
-    monkeypatch.setattr(settings, "view_prune_step", 0.35, raising=False)
+    monkeypatch.setattr("core.context.compiler.VIEW_PRUNE_STEP", 0.35)
     monkeypatch.setattr(settings, "view_prune_min_chars", 1_000, raising=False)
     monkeypatch.setattr(settings, "view_prune_prior_turns", True, raising=False)
 

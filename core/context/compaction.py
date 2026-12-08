@@ -851,30 +851,31 @@ def in_echo_scope(row: dict, floor: int | None) -> bool:
         return False
 
 
+# Reasoning echo window: the newest N eligible rows echo their thinking (<= 0
+# echoes every row), and the windowed thinking is held under a char ceiling
+# (<= 0 = no ceiling). Fixed limits, see docs/internals/limits.md.
+THINKING_ECHO_KEEP_ROWS = 12
+THINKING_ECHO_MAX_CHARS = 120_000
+
+
 def reasoning_echo_window(rows: list[dict], eligible) -> set | None:
     """Ids of the rows whose stored reasoning is echoed, or None for all of them.
 
     A long tool-driven run is one turn, so the echo scope alone re-sent every
     earlier round's thinking on every round. Only the newest eligible rows
-    echo now (`thinking_echo_keep_rows`, N). The cut moves in whole steps of
+    echo now (`THINKING_ECHO_KEEP_ROWS`, N). The cut moves in whole steps of
     N, so between N and 2N - 1 rows echo and the prompt changes at the cut
     once every N rounds, not every round. When the windowed thinking is over
-    `thinking_echo_max_chars`, the cut moves forward by further whole steps
+    `THINKING_ECHO_MAX_CHARS`, the cut moves forward by further whole steps
     until it is under, keeping at least the newest step.
 
     A pure function of the stored rows (their order, ids and reasoning), so
     the same rows give the same window on every compile.
     """
-    try:
-        keep = int(getattr(settings, "thinking_echo_keep_rows", 12) or 0)
-    except (TypeError, ValueError):
-        keep = 12
+    keep = int(THINKING_ECHO_KEEP_ROWS)
     if keep <= 0:
         return None
-    try:
-        max_chars = int(getattr(settings, "thinking_echo_max_chars", 120_000) or 0)
-    except (TypeError, ValueError):
-        max_chars = 120_000
+    max_chars = int(THINKING_ECHO_MAX_CHARS)
     cands = [r for r in rows if eligible(r)]
     n = len(cands)
     cut = ((n - keep) // keep) * keep if n > keep else 0

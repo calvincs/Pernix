@@ -25,10 +25,10 @@ def echo_on(monkeypatch):
     monkeypatch.setattr("core.llm.reasoning.echo_enabled", lambda m: m == MODEL)
     monkeypatch.setattr("core.context.compiler.model_factor", lambda m: 1.0)
     monkeypatch.setattr(settings, "thinking_echo_scope", "turn", raising=False)
-    monkeypatch.setattr(settings, "thinking_shed_step", 0.35, raising=False)
+    monkeypatch.setattr("core.context.compiler.THINKING_SHED_STEP", 0.35)
     # These tests pin the scope and the trim shedding; the row window has its
     # own tests (thinking echo window).
-    monkeypatch.setattr(settings, "thinking_echo_keep_rows", 0, raising=False)
+    monkeypatch.setattr("core.context.compaction.THINKING_ECHO_KEEP_ROWS", 0)
 
 
 def _thought(i: int) -> str:
@@ -173,7 +173,7 @@ def test_consecutive_compiles_keep_a_stable_prefix_near_the_budget(echo_on):
 def test_old_rule_broke_the_prefix_nearly_every_round(echo_on, monkeypatch):
     from db import models as db
 
-    monkeypatch.setattr(settings, "thinking_shed_step", 0, raising=False)
+    monkeypatch.setattr("core.context.compiler.THINKING_SHED_STEP", 0)
     compiles = _run(db)
     assert _breaks(compiles, 15) >= 15
 
