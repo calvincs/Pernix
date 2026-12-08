@@ -9,7 +9,7 @@ output"). These tools make that shape first-class:
 
 - job_start launches the command DETACHED (setsid; survives turn end and
   cancellation) with output streaming to a log file the whole toolchain can
-  read, a hard wall-clock cap enforced by coreutils `timeout`, and the same
+  read, an optional wall-clock cap enforced by coreutils `timeout`, and the same
   RLIMIT_AS/RLIMIT_FSIZE caps as bash.
 - job_status / job_tail are cheap polls: state, elapsed, CPU, RSS, and paged
   output. Their results carry a timestamp line so identical-looking polls
@@ -53,6 +53,14 @@ from pathlib import Path
 from config import settings
 
 logger = logging.getLogger("pernix.tools.jobs")
+
+# Wall-clock limits. A job runs to done unless the caller asks for a limit:
+# 0 means no `timeout` wrapper at all. A requested limit is clamped to
+# JOBS_MAX_TIMEOUT_S. job_status waits at most JOBS_STATUS_MAX_WAIT_S per call.
+# Read through the module at call time so tests can patch them.
+JOBS_DEFAULT_TIMEOUT_S = 0
+JOBS_MAX_TIMEOUT_S = 7 * 86400
+JOBS_STATUS_MAX_WAIT_S = 600
 
 _LOG_READ_CAP = 50_000  # chars per job_tail call, mirroring bash output cap
 _STATUS_TAIL_LINES = 5
@@ -516,6 +524,14 @@ def _elapsed(job: dict) -> str:
         return "?"
 
 
+def _limit_text(deadline_s) -> str:
+    try:
+        seconds = int(deadline_s or 0)
+    except (TypeError, ValueError):
+        seconds = 0
+    return f"time limit {seconds}s" if seconds > 0 else "no time limit"
+
+
 def _format_job(job: dict, verbose: bool = False) -> str:
     rss, cpu = ("", "")
     if job["state"] == "running":
@@ -534,6 +550,7 @@ def _format_job(job: dict, verbose: bool = False) -> str:
     line = " | ".join(bits)
     if not verbose:
         return line
+    line += "\n  " + _limit_text(job.get("deadline_s"))
     tail = _tail_lines(job["log_path"], _STATUS_TAIL_LINES)
     if tail:
         line += "\n  last output:\n" + "\n".join(f"    {t}" for t in tail)
@@ -561,7 +578,7 @@ def job_start(
 
     # Same admission as foreground bash, in whichever mode is configured, and
     # before the concurrency cap so a refusal says what is actually wrong. A
-    # job runs the same shell in the same environment for two hours instead of
+    # job runs the same shell in the same environment for as long as it needs instead of
     # ten minutes; if the policy did not follow it here, job_start would be
     # the documented way around bash.
     blocked = check_shell_command(command)
@@ -580,9 +597,7 @@ def job_start(
         requested = int(wall_seconds or 0)
     except (TypeError, ValueError):
         requested = 0
-    timeout_s = (
-        min(requested, int(settings.jobs_max_timeout_s)) if requested > 0 else int(settings.jobs_default_timeout_s)
-    )
+    timeout_s = min(requested, int(JOBS_MAX_TIMEOUT_S)) if requested > 0 else int(JOBS_DEFAULT_TIMEOUT_S)
 
     from core.tools.paths import build_shell_env, roots_for_context
 
@@ -605,10 +620,12 @@ def job_start(
     exit_file = job_dir / "exit_code"
     finish_file = job_dir / "finished_at"
 
-    # coreutils `timeout` gives a thread-free hard cap (exit 124); the
-    # wrapper's final echo makes completion durable across server restarts.
+    # coreutils `timeout` gives a thread-free hard cap (exit 124) when a
+    # limit applies; with none the job runs to done. The wrapper's final echo
+    # makes completion durable across server restarts.
+    runner = f"timeout -k 10 {timeout_s} bash -c" if timeout_s > 0 else "bash -c"
     wrapped = (
-        f"timeout -k 10 {timeout_s} bash -c {shlex.quote(command)}; result=$?; "
+        f"{runner} {shlex.quote(command)}; result=$?; "
         f"date -u +%Y-%m-%dT%H:%M:%SZ > {shlex.quote(str(finish_file) + '.tmp')}; "
         f"mv {shlex.quote(str(finish_file) + '.tmp')} {shlex.quote(str(finish_file))}; "
         f'echo "$result" > {shlex.quote(str(exit_file) + ".tmp")}; '
@@ -655,10 +672,15 @@ def job_start(
         deadline_s=timeout_s,
     )
     logger.info(
-        "job %s started (session %s, pid %d, cap %ds, cwd %s)", job_id, session_id[:12], proc.pid, timeout_s, job_cwd
+        "job %s started (session %s, pid %d, cap %ds, cwd %s)",
+        job_id,
+        session_id[:12],
+        proc.pid,
+        timeout_s,
+        job_cwd,
     )
     return (
-        f"Job started: {job_id} (pid {proc.pid}, wall cap {timeout_s}s).\n"
+        f"Job started: {job_id} (pid {proc.pid}, {_limit_text(timeout_s)}).\n"
         f"[cwd: {job_cwd}]\n"
         f"It runs detached — keep working on something else. A notice arrives at the start "
         f"of your next round after it ends (no wake-up once your turn is over); if nothing "
@@ -723,7 +745,7 @@ def job_status(job_id: str = "", wait_s: int = 0, _context: dict | None = None) 
             return f"Error: no job '{job_id}'"
         job = _refresh(job)
         try:
-            wait = max(0, min(int(wait_s or 0), int(settings.jobs_status_max_wait_s)))
+            wait = max(0, min(int(wait_s or 0), int(JOBS_STATUS_MAX_WAIT_S)))
         except (TypeError, ValueError):
             wait = 0
         note = ""
@@ -852,8 +874,9 @@ def register(reg) -> None:
             "turn; output streams to a log file. Returns a job_id — keep working on "
             "something else: a notice arrives at the start of your next round after it ends "
             "(there is no wake-up once your turn is over). job_status(job_id, wait_s=N) "
-            "waits for it when nothing else is left; job_tail(job_id) reads the output. Wall-clock capped "
-            "(default 2h, exit 124 on timeout); same memory cap and same "
+            "waits for it when nothing else is left; job_tail(job_id) reads the output. It runs "
+            "until it ends or you job_kill it (no time limit unless you pass wall_seconds; "
+            "exit 124 when that limit is hit); same memory cap and same "
             "command policy as bash. Print progress lines in your command so "
             "polls show advancement."
         ),
@@ -864,7 +887,7 @@ def register(reg) -> None:
                 "name": {"type": "string", "description": "Optional short label shown in listings"},
                 "wall_seconds": {
                     "type": "integer",
-                    "description": "Optional wall-clock cap for the JOB in seconds (default 7200, max 21600). Named wall_seconds, not timeout: the tool call itself returns instantly.",
+                    "description": "Optional wall-clock cap for the JOB in seconds (default: no limit, max 604800 = 7 days). Named wall_seconds, not timeout: the tool call itself returns instantly.",
                 },
             },
             "required": ["command"],
@@ -899,7 +922,7 @@ def register(reg) -> None:
         tags=["job", "background", "status", "poll", "check", "progress", "wait"],
         # Covers the longest wait plus the final poll; a wait is cut short by
         # job end, cancel or a user message, never by dispatch.
-        timeout=lambda: int(getattr(settings, "jobs_status_max_wait_s", 600) or 0) + 15,
+        timeout=lambda: int(JOBS_STATUS_MAX_WAIT_S) + 15,
         parallel_safe=True,
         idempotent=False,  # time-varying answers must never dedup-cache
     )

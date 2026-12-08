@@ -149,9 +149,9 @@ def test_wait_gives_up_at_wait_s(monkeypatch):
         jobs_tool.job_kill(job_id, _context=ctx)
 
 
-def test_wait_is_capped_by_the_setting(monkeypatch):
+def test_wait_is_capped_by_the_constant(monkeypatch):
     monkeypatch.setattr(jobs_tool, "_WAIT_POLL_S", 0.1)
-    monkeypatch.setattr(settings, "jobs_status_max_wait_s", 1)
+    monkeypatch.setattr(jobs_tool, "JOBS_STATUS_MAX_WAIT_S", 1)
     ctx = _ctx()
     job_id = _start("sleep 30", ctx)
     try:
@@ -200,7 +200,7 @@ def test_registration_covers_the_longest_wait_and_keeps_order():
     calls = [c.kwargs for c in reg.register.call_args_list]
     assert [c["name"] for c in calls] == ["job_start", "job_status", "job_tail", "job_kill"]
     status = calls[1]
-    assert resolve_timeout(status["timeout"]) > settings.jobs_status_max_wait_s
+    assert resolve_timeout(status["timeout"]) > jobs_tool.JOBS_STATUS_MAX_WAIT_S
     assert "wait_s" in status["parameters"]["properties"]
     start = calls[0]["description"]
     assert "over about a minute" in start and "start of your next round after it ends" in start

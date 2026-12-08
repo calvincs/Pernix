@@ -58,9 +58,9 @@ def test_job_status_follows_its_wait_limit(monkeypatch):
     jobs_tool.register(reg)
     status = [c.kwargs for c in reg.register.call_args_list if c.kwargs["name"] == "job_status"][0]
     tool = SimpleNamespace(timeout=status["timeout"], max_timeout=status.get("max_timeout", 0))
-    monkeypatch.setattr(settings, "jobs_status_max_wait_s", 50)
+    monkeypatch.setattr(jobs_tool, "JOBS_STATUS_MAX_WAIT_S", 50)
     assert _resolve_timeout(tool, {}) == 50 + 15 + _DISPATCH_TIMEOUT_GRACE_S
-    monkeypatch.setattr(settings, "jobs_status_max_wait_s", 1234)
+    monkeypatch.setattr(jobs_tool, "JOBS_STATUS_MAX_WAIT_S", 1234)
     assert _resolve_timeout(tool, {}) == 1234 + 15 + _DISPATCH_TIMEOUT_GRACE_S
 
 
