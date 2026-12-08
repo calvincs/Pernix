@@ -116,7 +116,11 @@ One record per turn, newest first, holding everything the agent produced inside 
     "tool_calls": [ {"message_id","call_id","name","args_summary","latency_ms","was_error","started_at"} ],
     "scout":  {"approach","tools","tool_rationale","memory","model","scout_model",
                "latency_ms","from_cache","from_fallback","reused_prior", …} | null,
-    "reflect": [ {"attempt","verdict","reasoning","diagnostic","what_worked"} ],  // worker-check rows; older turns: LLM grades
+    "reflect": [ {"attempt","verdict","reasoning","diagnostic","what_worked",
+                  "mode": "checks|null",
+                  "checks": {"checked","flags","deliverables_found","deliverables_missing",
+                             "deliverables_stale","gates_passed","over_budget"} | null} ],  // worker-check rows; older turns: LLM grades
+    "checks_apply": true,
     "compactions": [ {"summary","compacted_up_to","original_count","at"} ],
     "notices": [ {"text","at"} ],
     "tokens": {"prompt","completion","total","calls","cost_estimate","models"},
@@ -130,6 +134,8 @@ One record per turn, newest first, holding everything the agent produced inside 
 **Phases** are the states the turn passed through, in order, with the wall-clock time spent in each. Retries repeat them (`scouting → processing → finalizing → scouting → …`) and a compaction round trip shows as its own `compacting` phase. They sum exactly to `elapsed_ms`, which the old client-side header did not: it added up every log row's `elapsed_ms` including the opening row's, which measures how long the session sat *idle before the prompt* — on one real turn that was 71 minutes of idle reported as turn time.
 
 **`was_error`** is the executor's own verdict, stamped on the tool row (`metadata.was_error`): the call raised, timed out, returned nothing, or returned an `Error:`. For rows written before that stamp existed it falls back to the transcript's old heuristic. It is deliberately narrower than that heuristic, which also flagged any result merely *containing* a traceback — 336 rows on the owner's box, nearly all successful `bash` calls whose script printed one.
+
+**`reflect[].checks`** is the deterministic worker-check result (`core/worker_checks.py`) for that attempt: `checked` (bool: a named file or gate applied), `flags` (why it failed), `deliverables_found` / `deliverables_missing` / `deliverables_stale` (paths; stale = existed before the run), `gates_passed` (int), `over_budget` (one readable line per file over its stated size). Lists hold at most 20 entries of at most 300 characters. It is null, and `mode` null, on older LLM-graded rows. **`checks_apply`** is true when the session is a worker session, the only kind whose turns get checks; on other sessions an empty `reflect` means nothing applied, not that a check was skipped.
 
 **`tokens.cost_estimate`** is null, not `0`, when no usage row priced itself — an unpriced local model has no cost, which is not the same as a free one. **`model`** is the model most assistant rows in the turn recorded; null for turns saved before assistant rows carried it.
 
