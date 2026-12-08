@@ -330,6 +330,11 @@ class AgentSession:
     # resume manifest compares it with the row's result_consumed_at, so a
     # worker read after it finished is not listed again.
     _finished_watch_at: dict = field(default_factory=dict)
+    # worker id -> time.monotonic() when a purge took a settled worker out of
+    # the watch set before the worker's own completion callback ran. That
+    # callback then finds the worker unwatched; this is how it knows the
+    # purge already counted it, so it does not ask for a second resume.
+    _purged_watch_at: dict = field(default_factory=dict)
     # time.monotonic() when the reaper first saw this session parked in
     # AWAITING_WORKERS. Measures the worker-wait ceiling; None when not parked.
     _awaiting_workers_since: float | None = None

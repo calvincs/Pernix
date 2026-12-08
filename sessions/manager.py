@@ -447,6 +447,38 @@ def _mark_finished_watch(parent: AgentSession, ids) -> None:
         at[wid] = now
 
 
+# How long a purge's claim on a worker's completion stands. The callback it
+# pre-empts runs at the end of the worker's own finalize, seconds later.
+_PURGED_WATCH_TTL_S = 300.0
+
+
+def _mark_purged_watch(parent: AgentSession, workers) -> None:
+    """Note settled, still-resident workers a purge removed from the watch set.
+
+    Their completion callback has not run yet (or already ran); when it
+    does, it finds them unwatched. See _purge_claimed."""
+    at = parent.__dict__.setdefault("_purged_watch_at", {})
+    now = time.monotonic()
+    for w in workers:
+        if w is not None:
+            at[w.session_id] = now
+
+
+def _purge_claimed(parent: AgentSession, worker_id: str) -> bool:
+    """True when a purge already counted this worker's completion.
+
+    Consumes the claim. Whoever purged the worker marked it finished and
+    fired the resume if the set emptied, so a second one would repeat it."""
+    at = getattr(parent, "_purged_watch_at", None)
+    if not at:
+        return False
+    stamped = at.pop(worker_id, None)
+    now = time.monotonic()
+    for wid in [w for w, t in at.items() if now - t > _PURGED_WATCH_TTL_S]:
+        at.pop(wid, None)
+    return stamped is not None and now - stamped <= _PURGED_WATCH_TTL_S
+
+
 def _consume_finished_watch(parent: AgentSession, ids) -> None:
     parent._finished_watch_ids.difference_update(ids)
     at = getattr(parent, "_finished_watch_at", None)
@@ -3610,6 +3642,17 @@ class SessionManager:
                 return
             parent = self.get_or_create(parent_id)
         watched: set = getattr(parent, "_watched_worker_ids", set())
+        if worker_session.session_id not in watched and _purge_claimed(parent, worker_session.session_id):
+            # A purge (the reaper, a re-parking interjection, a sibling's
+            # callback) saw this worker settled, took it out of the watch
+            # set and fired the resume itself. This callback is the same
+            # completion arriving second: another resume would run twice.
+            logger.info(
+                "Worker %s finished: already counted by a watch-set purge on %s — no second resume",
+                worker_session.session_id[:12],
+                parent_id[:12],
+            )
+            return
         if worker_session.session_id not in watched:
             # Unwatched worker (spawned without auto_resume_parent). If the
             # parent is watching nothing and already sits idle — typically a
@@ -3638,6 +3681,7 @@ class SessionManager:
                 await self._resume_from_workers(parent)
             return
         watched.discard(worker_session.session_id)
+        getattr(parent, "_purged_watch_at", {}).pop(worker_session.session_id, None)
         _mark_finished_watch(parent, (worker_session.session_id,))
         self._persist_watched(parent)
         if watched:
@@ -3658,6 +3702,7 @@ class SessionManager:
             if stale:
                 watched -= stale
                 _mark_finished_watch(parent, stale)
+                _mark_purged_watch(parent, (self.get(wid) for wid in stale))
                 self._persist_watched(parent)
             if watched:
                 return  # other workers still outstanding
@@ -3690,6 +3735,7 @@ class SessionManager:
         if stale:
             watched -= stale
             _mark_finished_watch(session, stale)
+            _mark_purged_watch(session, (self.get(wid) for wid in stale))
             self._persist_watched(session)
             if not watched:
                 self._spawn_detached(self._resume_from_workers(session), "resume-from-workers")
@@ -5021,6 +5067,7 @@ class SessionManager:
                             stale.add(wid)
                     if stale:
                         watched -= stale
+                        _mark_purged_watch(session, (self.get(wid) for wid in stale))
                         self._persist_watched(session)
                         logger.info(
                             "Reaper purged %d stale watched worker(s) from %s",
