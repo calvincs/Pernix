@@ -171,3 +171,11 @@ def test_no_adaptive_selectors_left_in_the_css():
         assert ".adaptive-" not in p.read_text("utf-8"), p.name
     for p in (ROOT / "static/js").rglob("*.js"):
         assert "adaptive-btn" not in p.read_text("utf-8"), p.name
+
+
+# U13: the browser page-load limit takes its bounds from the server's schema;
+# a client max of 120 hid the server's 600.
+def test_browser_timeout_has_no_client_bounds():
+    st = _src("static/js/components/modals/settings.js")
+    line = next(ln for ln in st.splitlines() if "key: 'browser_timeout'" in ln)
+    assert "min:" not in line and "max:" not in line

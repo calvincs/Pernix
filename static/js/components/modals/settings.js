@@ -271,7 +271,7 @@ const SECTIONS = [
             { key: 'tavily_api_key', label: 'Tavily API Key', type: 'apikey', envKey: 'TAVILY_API_KEY' },
             { key: 'browser_enabled', label: 'Enable Browser (Playwright)', type: 'bool', restart: RESTART_TOOLS },
             { key: 'browser_headless', label: 'Headless Mode', type: 'bool' },
-            { key: 'browser_timeout', label: 'Page load time limit (seconds)', type: 'number', min: 5, max: 120, advanced: true },
+            { key: 'browser_timeout', label: 'Page load time limit (seconds)', type: 'number', advanced: true },
         ],
     },
     {
