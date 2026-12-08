@@ -85,6 +85,22 @@ counted per edge in `sessions.state_v2.rejected_transition_stats()`, which
 non-zero count there means some producer emits a pair the graph never
 declared — declare the edge.
 
+**Manager code moves a session only through `_go()`** (`sessions/manager.py`).
+It wraps `transition()`, swallows a failed state-log write or emit (logged at
+ERROR, returns `False`), and returns the bool; a refusal is also logged at
+WARNING as "the step after it is skipped". Sites whose next step depends on the
+move branch on `False` and leave the session in its real state: turn start (no
+scout, no agent, no finalize), `scout-done` (no agent run; still SCOUTING means
+the write failed, so the turn fails through `scout-error`), `reflect-retry` (no
+retry run), `workers-still-pending` (no park stamp; the turn closes through
+`turn-complete`), pause and resume (the pause gate is put back and the control
+returns `rejected`), and the cancel endpoint's AWAITING_USER path (no
+`session.cancelled` event when the first hop is refused). A cancel entry that is
+refused still cascades to watched workers: nothing stops the user's Stop. Calls
+that can lose a benign race pass `expect_reject=True`: the reaper, boot
+reconcile and the cancel races in turn finalization. An undeclared edge there is
+not attempted, so it neither logs nor counts in `rejected_transitions`.
+
 The producers that compose a reason at runtime are enumerable, so the edges
 they can emit are checked by test rather than discovered in production:
 

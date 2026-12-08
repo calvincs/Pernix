@@ -334,6 +334,48 @@ def finalize_failure_reason(current: sv2.SessionStateV2) -> str:
     return "finalize-error" if current is sv2.SessionStateV2.FINALIZING else "reaper-unstick"
 
 
+def _go(
+    session: AgentSession,
+    to: sv2.SessionStateV2,
+    reason: str,
+    *,
+    expect_reject: bool = False,
+    **kw,
+) -> bool:
+    """The one way manager code moves a session. True when it moved.
+
+    Wraps sv2.transition and swallows a failed state-log write or emit (the
+    caller's turn goes on; the session stays where it really is). A rejected
+    edge is logged at warning level so the step after it is seen to be
+    skipped. ``expect_reject`` marks a call that can lose a benign race (the
+    reaper, boot reconcile, a cancel against a turn that already ended): an
+    undeclared edge there is not attempted at all, so it neither logs nor
+    counts as a rejected transition.
+    """
+    if expect_reject and sv2.TRANSITIONS.get((sv2._current_state(session), reason)) is not to:
+        logger.debug(
+            "Skipped transition %s --(%s)--> %s for %s: not declared from this state",
+            sv2._current_state(session).value,
+            reason,
+            to.value,
+            session.session_id[:12],
+        )
+        return False
+    try:
+        ok = sv2.transition(session, to, reason, **kw)
+    except Exception as e:
+        logger.error("Transition --(%s)--> %s failed for %s: %s", reason, to.value, session.session_id[:12], e)
+        return False
+    if not ok and not expect_reject:
+        logger.warning(
+            "Transition --(%s)--> %s rejected for %s; the step after it is skipped",
+            reason,
+            to.value,
+            session.session_id[:12],
+        )
+    return ok
+
+
 def _map_termination_to_v2_reason(tr: str | None) -> tuple[str, sv2.TerminationReason]:
     """Translate agent.py's legacy termination_reason string into a v2
     (reason, TerminationReason) pair for the PROCESSING → FINALIZING edge."""
@@ -1174,10 +1216,7 @@ class SessionManager:
                     "Boot reconcile: %s in AWAITING_WORKERS with empty watch-set; force-resuming",
                     sid,
                 )
-                try:
-                    sv2.transition(parent, sv2.SessionStateV2.IDLE_READY, "reaper-unstick")
-                except Exception as _e:
-                    logger.error("reconcile force-resume failed: %s", _e)
+                _go(parent, sv2.SessionStateV2.IDLE_READY, "reaper-unstick", expect_reject=True)
                 continue
             # Check whether any of the watched workers already finished.
             stale: set[str] = set()
@@ -1206,15 +1245,13 @@ class SessionManager:
                         wid[:12],
                         w_v2.value,
                     )
-                    try:
-                        sv2.transition(
-                            w,
-                            sv2.SessionStateV2.IDLE_READY,
-                            "reaper-unstick",
-                            termination_reason=sv2.TerminationReason.INTERRUPTED,
-                        )
-                    except Exception as _e:
-                        logger.error("reconcile interrupted-child reset failed for %s: %s", wid, _e)
+                    _go(
+                        w,
+                        sv2.SessionStateV2.IDLE_READY,
+                        "reaper-unstick",
+                        termination_reason=sv2.TerminationReason.INTERRUPTED,
+                        expect_reject=True,
+                    )
                     w.termination_reason = sv2.TerminationReason.INTERRUPTED.value
                     stale.add(wid)
             if stale:
@@ -1274,10 +1311,7 @@ class SessionManager:
             if current is sv2.SessionStateV2.PROCESSING:
                 # Normal v2 path: state_v2='processing' was persisted and restored.
                 logger.warning("Boot reconcile: resetting stuck PROCESSING session %s", sid[:12])
-                try:
-                    sv2.transition(session, sv2.SessionStateV2.IDLE_READY, "reaper-unstick")
-                except Exception as _e:
-                    logger.error("reconcile_processing reset failed for %s: %s", sid, _e)
+                if not _go(session, sv2.SessionStateV2.IDLE_READY, "reaper-unstick", expect_reject=True):
                     continue
             elif is_legacy_null and current is sv2.SessionStateV2.IDLE_READY:
                 # Legacy path: state_v2 was NULL (crash before the v2 column was
@@ -1352,23 +1386,21 @@ class SessionManager:
                     target_state.value,
                     sid[:12],
                 )
-                try:
-                    session.cancel_requested = False
-                    session.pause_event.set()  # IDLE_READY invariant; no task exists to wake
-                    if reason == "compaction-failed":
-                        sv2.transition(
-                            session,
-                            sv2.SessionStateV2.FINALIZING,
-                            reason,
-                            termination_reason=sv2.TerminationReason.COMPACTION_FAILED,
-                        )
-                    else:
-                        sv2.transition(session, sv2.TRANSITIONS[(target_state, reason)], reason)
-                    # COMPACTING lands in FINALIZING; finish the route home.
-                    if sv2._current_state(session) is sv2.SessionStateV2.FINALIZING:
-                        sv2.transition(session, sv2.SessionStateV2.IDLE_READY, "finalize-error")
-                except Exception as _e:
-                    logger.error("reconcile_interrupted reset failed for %s: %s", sid, _e)
+                session.cancel_requested = False
+                session.pause_event.set()  # IDLE_READY invariant; no task exists to wake
+                if reason == "compaction-failed":
+                    moved = _go(
+                        session,
+                        sv2.SessionStateV2.FINALIZING,
+                        reason,
+                        termination_reason=sv2.TerminationReason.COMPACTION_FAILED,
+                    )
+                else:
+                    moved = _go(session, sv2.TRANSITIONS[(target_state, reason)], reason)
+                # COMPACTING lands in FINALIZING; finish the route home.
+                if moved and sv2._current_state(session) is sv2.SessionStateV2.FINALIZING:
+                    moved = _go(session, sv2.SessionStateV2.IDLE_READY, "finalize-error")
+                if not moved:
                     continue
                 session.emit_event(
                     {
@@ -1780,20 +1812,15 @@ class SessionManager:
             return {"status": "rejected", "detail": f"Cannot {action} session in {current.value}"}
         if action == "pause":
             session.pause_event.clear()
-            try:
-                sv2.transition(session, sv2.S.PAUSE_REQUESTED, "pause-requested")
-            except Exception:
+            if not _go(session, sv2.S.PAUSE_REQUESTED, "pause-requested"):
                 session.pause_event.set()
-                raise
+                return {"status": "rejected", "detail": f"Cannot pause session in {current.value}"}
             detail = "Session will pause at next checkpoint"
         elif action == "resume":
             session.pause_event.set()
-            if current is sv2.S.PAUSE_REQUESTED:
-                try:
-                    sv2.transition(session, sv2.S.PROCESSING, "resume")
-                except Exception:
-                    session.pause_event.clear()
-                    raise
+            if current is sv2.S.PAUSE_REQUESTED and not _go(session, sv2.S.PROCESSING, "resume"):
+                session.pause_event.clear()
+                return {"status": "rejected", "detail": f"Cannot resume session in {current.value}"}
             detail = "Session resumed"
         else:
             return {"status": "rejected", "detail": f"Unsupported control: {action}"}
@@ -2608,6 +2635,7 @@ class SessionManager:
         a finished one."""
         run_message_id = session.current_turn_user_msg_id
         _was_cancelled = False
+        _start_rejected = False
         try:
             # The single turn boundary. Every path into a turn passes through
             # here — immediate prompt, queued-popped, answer-resumed and
@@ -2709,7 +2737,13 @@ class SessionManager:
                     )
                 except Exception as _e:
                     logger.warning("interjection mark failed for %s: %s", session.session_id[:12], _e)
-            sv2.transition(session, sv2.SessionStateV2.SCOUTING, start_reason)
+            if not _go(session, sv2.SessionStateV2.SCOUTING, start_reason):
+                # The turn never started: no scout, no agent, no finalize.
+                # The session stays in the state it really is in.
+                _start_rejected = True
+                session.error = f"turn start rejected in {sv2._current_state(session).value}"
+                session.emit_event({"type": "stream.error", "error": session.error})
+                return
             await self._run_scout_and_process(
                 session,
                 message,
@@ -2746,15 +2780,12 @@ class SessionManager:
                     if current in (sv2.SessionStateV2.PAUSED, sv2.SessionStateV2.PAUSE_REQUESTED)
                     else "cancel-requested"
                 )
-                try:
-                    sv2.transition(
-                        session,
-                        sv2.SessionStateV2.CANCELLING,
-                        _cancel_reason,
-                        termination_reason=sv2.TerminationReason.CANCELLED,
-                    )
-                except Exception as _e:
-                    logger.error("Cancel transition failed for %s: %s", session.session_id, _e)
+                _go(
+                    session,
+                    sv2.SessionStateV2.CANCELLING,
+                    _cancel_reason,
+                    termination_reason=sv2.TerminationReason.CANCELLED,
+                )
             # Cascade cancel to any workers this session is watching. They
             # have no other reason to stop, and leaving them running would
             # both waste tokens and orphan their entries in any other
@@ -2796,36 +2827,28 @@ class SessionManager:
             current = sv2._current_state(session)
             if current == sv2.SessionStateV2.SCOUTING:
                 session.termination_reason = "budget_exhausted" if is_budget_exhausted else "scout_error"
-                try:
-                    sv2.transition(
-                        session,
-                        sv2.SessionStateV2.FINALIZING,
-                        # The edge is still "the turn died during scout" —
-                        # only the classification of WHY changes.
-                        "scout-error",
-                        termination_reason=(
-                            sv2.TerminationReason.BUDGET_EXHAUSTED
-                            if is_budget_exhausted
-                            else sv2.TerminationReason.SCOUT_ERROR
-                        ),
-                    )
-                except Exception as _e:
-                    logger.error("Scout-error transition failed: %s", _e)
+                _go(
+                    session,
+                    sv2.SessionStateV2.FINALIZING,
+                    # The edge is still "the turn died during scout" —
+                    # only the classification of WHY changes.
+                    "scout-error",
+                    termination_reason=(
+                        sv2.TerminationReason.BUDGET_EXHAUSTED
+                        if is_budget_exhausted
+                        else sv2.TerminationReason.SCOUT_ERROR
+                    ),
+                )
             else:
                 session.termination_reason = "budget_exhausted" if is_budget_exhausted else "error"
-                try:
-                    sv2.transition(
-                        session,
-                        sv2.SessionStateV2.FINALIZING,
-                        "agent-error",
-                        termination_reason=(
-                            sv2.TerminationReason.BUDGET_EXHAUSTED
-                            if is_budget_exhausted
-                            else sv2.TerminationReason.ERROR
-                        ),
-                    )
-                except Exception as _e:
-                    logger.error("Agent-error transition failed: %s", _e)
+                _go(
+                    session,
+                    sv2.SessionStateV2.FINALIZING,
+                    "agent-error",
+                    termination_reason=(
+                        sv2.TerminationReason.BUDGET_EXHAUSTED if is_budget_exhausted else sv2.TerminationReason.ERROR
+                    ),
+                )
             session.emit_event({"type": "stream.error", "error": str(e)})
 
             # Notify the user so they know which session needs a nudge, rather
@@ -2839,13 +2862,14 @@ class SessionManager:
             # have finished. Settle its handle before dispatching another run:
             # reading session.error after queue dispatch reads the next run.
             try:
-                await self._finalize_turn(session, message, system_prompt, _was_cancelled)
+                if not _start_rejected:
+                    await self._finalize_turn(session, message, system_prompt, _was_cancelled)
             except asyncio.CancelledError:
                 session.termination_reason = "cancelled"
                 session.cancel_requested = False
                 session.pause_event.set()
                 if sv2._current_state(session) is not sv2.SessionStateV2.IDLE_READY:
-                    sv2.transition(session, sv2.SessionStateV2.IDLE_READY, "cancel-timeout")
+                    _go(session, sv2.SessionStateV2.IDLE_READY, "cancel-timeout", expect_reject=True)
             except Exception as exc:
                 logger.exception("Turn finalization failed for %s", session.session_id)
                 session.error = str(exc)
@@ -2853,7 +2877,7 @@ class SessionManager:
                 current = sv2._current_state(session)
                 if current is not sv2.SessionStateV2.IDLE_READY:
                     reason = finalize_failure_reason(current)
-                    sv2.transition(session, sv2.SessionStateV2.IDLE_READY, reason)
+                    _go(session, sv2.SessionStateV2.IDLE_READY, reason, expect_reject=True)
             finally:
                 if run_message_id is not None:
                     try:
@@ -2910,26 +2934,20 @@ class SessionManager:
             # the invariant check fires if cancel_requested is True on entry.
             session.cancel_requested = False
             if current == sv2.SessionStateV2.CANCELLING:
-                try:
-                    sv2.transition(
-                        session,
-                        sv2.SessionStateV2.IDLE_READY,
-                        "cancel-complete",
-                    )
-                except Exception as _e:
-                    logger.error("Cancel-complete transition failed: %s", _e)
+                _go(
+                    session,
+                    sv2.SessionStateV2.IDLE_READY,
+                    "cancel-complete",
+                )
             elif current != sv2.SessionStateV2.IDLE_READY:
                 # Race: cancel flag set but we never reached CANCELLING.
                 # Use an explicit cancel-timeout edge to IDLE_READY.
                 cancel_reason = "cancel-timeout"
-                try:
-                    sv2.transition(
-                        session,
-                        sv2.SessionStateV2.IDLE_READY,
-                        "cancel-timeout",
-                    )
-                except Exception as _e:
-                    logger.error("Cancel-timeout fallback failed: %s", _e)
+                _go(
+                    session,
+                    sv2.SessionStateV2.IDLE_READY,
+                    "cancel-timeout",
+                )
             # Record a transcript-visible marker so readers see the turn
             # ended in cancellation (not silently dropped). The "notice"
             # role is filtered from LLM context by core/context/compiler.py
@@ -2989,25 +3007,19 @@ class SessionManager:
             session.pause_event.set()
         if current in TERMINATION_ROUTED_STATES:
             v2_reason, v2_term = _map_termination_to_v2_reason(session.termination_reason)
-            try:
-                sv2.transition(
-                    session,
-                    sv2.SessionStateV2.FINALIZING,
-                    v2_reason,
-                    termination_reason=v2_term,
-                )
-            except Exception as _e:
-                logger.error("Loop-complete transition failed: %s", _e)
+            _go(
+                session,
+                sv2.SessionStateV2.FINALIZING,
+                v2_reason,
+                termination_reason=v2_term,
+            )
         elif current == sv2.SessionStateV2.COMPACTING:
-            try:
-                sv2.transition(
-                    session,
-                    sv2.SessionStateV2.FINALIZING,
-                    "compaction-failed",
-                    termination_reason=sv2.TerminationReason.COMPACTION_FAILED,
-                )
-            except Exception as _e:
-                logger.error("COMPACTING→FINALIZING fallback failed: %s", _e)
+            _go(
+                session,
+                sv2.SessionStateV2.FINALIZING,
+                "compaction-failed",
+                termination_reason=sv2.TerminationReason.COMPACTION_FAILED,
+            )
 
         # Post-hooks + Reflect retry loop (same control flow as before)
         reflect_retry_cap = (
@@ -3061,17 +3073,11 @@ class SessionManager:
             # doesn't linger in CANCELLING waiting for the 30s reaper timeout.
             _cur = sv2._current_state(session)
             if _cur == sv2.SessionStateV2.CANCELLING:
-                try:
-                    session.cancel_requested = False  # satisfy IDLE_READY invariant
-                    sv2.transition(session, sv2.SessionStateV2.IDLE_READY, "cancel-complete")
-                except Exception as _e:
-                    logger.error("Cancel-complete (retry cancel) failed for %s: %s", session.session_id, _e)
+                session.cancel_requested = False  # satisfy IDLE_READY invariant
+                _go(session, sv2.SessionStateV2.IDLE_READY, "cancel-complete", expect_reject=True)
             elif _cur != sv2.SessionStateV2.IDLE_READY:
-                try:
-                    session.cancel_requested = False  # satisfy IDLE_READY invariant
-                    sv2.transition(session, sv2.SessionStateV2.IDLE_READY, "cancel-timeout")
-                except Exception as _e:
-                    logger.error("Cancel-timeout (retry cancel) failed for %s: %s", session.session_id, _e)
+                session.cancel_requested = False  # satisfy IDLE_READY invariant
+                _go(session, sv2.SessionStateV2.IDLE_READY, "cancel-timeout", expect_reject=True)
             session.emit_event({"type": "turn.complete"})
             # Mirror the primary cancel branch: notify any watching parent
             # so it doesn't deadlock waiting on this cancelled worker.
@@ -3129,28 +3135,18 @@ class SessionManager:
         _reparked = False
         if sv2._current_state(session) == sv2.SessionStateV2.FINALIZING:
             if self._should_repark(session):
-                try:
-                    sv2.transition(
-                        session,
-                        sv2.SessionStateV2.AWAITING_WORKERS,
-                        "workers-still-pending",
-                    )
+                if _go(session, sv2.SessionStateV2.AWAITING_WORKERS, "workers-still-pending"):
                     # The same park goes on: its start time is kept, so a
                     # run of interjections cannot push the ceiling out.
                     if session._awaiting_workers_since is None:
                         session._awaiting_workers_since = time.monotonic()
                     _reparked = True
-                except Exception as _e:
-                    logger.error("Workers-still-pending transition failed: %s", _e)
             if sv2._current_state(session) == sv2.SessionStateV2.FINALIZING:
-                try:
-                    sv2.transition(
-                        session,
-                        sv2.SessionStateV2.IDLE_READY,
-                        "turn-complete",
-                    )
-                except Exception as _e:
-                    logger.error("Turn-complete transition failed: %s", _e)
+                _go(
+                    session,
+                    sv2.SessionStateV2.IDLE_READY,
+                    "turn-complete",
+                )
 
         # A leg that parked wrote no row: keep its tools for the leg that
         # continues the task. A re-parked interjection wrote its own row.
@@ -3573,7 +3569,13 @@ class SessionManager:
         session.emit_event(scout_event)
         db.add_message(session.session_id, "scout", json.dumps(scout_event))
 
-        sv2.transition(session, sv2.SessionStateV2.PROCESSING, "scout-done")
+        if not _go(session, sv2.SessionStateV2.PROCESSING, "scout-done"):
+            # No agent run outside PROCESSING. Still in SCOUTING (the state
+            # write failed): fail the turn through the declared scout-error
+            # edge. Anywhere else (a cancel won the race): just stop.
+            if sv2._current_state(session) is sv2.SessionStateV2.SCOUTING:
+                raise RuntimeError("scout-done transition failed")
+            return
 
         await self._agent_runner(
             session_id=session.session_id,
@@ -3595,7 +3597,8 @@ class SessionManager:
         session.error = None  # Clear previous error for fresh retry
         try:
             # FINALIZING → SCOUTING (new retry_index for the state log)
-            sv2.transition(session, sv2.SessionStateV2.SCOUTING, "reflect-retry")
+            if not _go(session, sv2.SessionStateV2.SCOUTING, "reflect-retry"):
+                return  # no retry run; the caller's loop sees FINALIZING again
 
             await self._run_scout_and_process(session, message, is_retry=True)
 
@@ -3613,49 +3616,40 @@ class SessionManager:
                 sv2.SessionStateV2.PROCESSING,
                 sv2.SessionStateV2.COMPACTING,
             ):
-                try:
-                    sv2.transition(
-                        session,
-                        sv2.SessionStateV2.CANCELLING,
-                        "cancel-requested",
-                        termination_reason=sv2.TerminationReason.CANCELLED,
-                    )
-                except Exception as _e:
-                    logger.error("Retry cancel transition failed: %s", _e)
+                _go(
+                    session,
+                    sv2.SessionStateV2.CANCELLING,
+                    "cancel-requested",
+                    termination_reason=sv2.TerminationReason.CANCELLED,
+                )
             elif current in (sv2.SessionStateV2.PAUSED, sv2.SessionStateV2.PAUSE_REQUESTED):
-                try:
-                    sv2.transition(
-                        session,
-                        sv2.SessionStateV2.CANCELLING,
-                        "cancel-during-pause",
-                        termination_reason=sv2.TerminationReason.CANCELLED,
-                    )
-                except Exception as _e:
-                    logger.error("Retry cancel (pause) transition failed: %s", _e)
+                _go(
+                    session,
+                    sv2.SessionStateV2.CANCELLING,
+                    "cancel-during-pause",
+                    termination_reason=sv2.TerminationReason.CANCELLED,
+                )
             raise  # outer finally handles the terminal IDLE_READY transition
         except Exception as e:
             logger.error("Reflect retry error in session %s: %s", session.session_id, e)
             session.error = str(e)
             current = sv2._current_state(session)
-            try:
-                if current == sv2.SessionStateV2.SCOUTING:
-                    session.termination_reason = "scout_error"
-                    sv2.transition(
-                        session,
-                        sv2.SessionStateV2.FINALIZING,
-                        "scout-error",
-                        termination_reason=sv2.TerminationReason.SCOUT_ERROR,
-                    )
-                else:
-                    session.termination_reason = "error"
-                    sv2.transition(
-                        session,
-                        sv2.SessionStateV2.FINALIZING,
-                        "agent-error",
-                        termination_reason=sv2.TerminationReason.ERROR,
-                    )
-            except Exception as _e:
-                logger.error("Retry error transition failed: %s", _e)
+            if current == sv2.SessionStateV2.SCOUTING:
+                session.termination_reason = "scout_error"
+                _go(
+                    session,
+                    sv2.SessionStateV2.FINALIZING,
+                    "scout-error",
+                    termination_reason=sv2.TerminationReason.SCOUT_ERROR,
+                )
+            else:
+                session.termination_reason = "error"
+                _go(
+                    session,
+                    sv2.SessionStateV2.FINALIZING,
+                    "agent-error",
+                    termination_reason=sv2.TerminationReason.ERROR,
+                )
             session.emit_event({"type": "stream.error", "error": str(e)})
         finally:
             # Caller expects us to end in FINALIZING so post-hooks can re-run.
@@ -3664,15 +3658,12 @@ class SessionManager:
                 session.pause_event.set()
             if current in TERMINATION_ROUTED_STATES:
                 v2_reason, v2_term = _map_termination_to_v2_reason(session.termination_reason)
-                try:
-                    sv2.transition(
-                        session,
-                        sv2.SessionStateV2.FINALIZING,
-                        v2_reason,
-                        termination_reason=v2_term,
-                    )
-                except Exception as _e:
-                    logger.error("Retry→FINALIZING transition failed: %s", _e)
+                _go(
+                    session,
+                    sv2.SessionStateV2.FINALIZING,
+                    v2_reason,
+                    termination_reason=v2_term,
+                )
 
     async def _on_watched_worker_done(self, worker_session: AgentSession) -> None:
         """Called when a worker completes its turn. If the parent is watching
@@ -4099,24 +4090,13 @@ class SessionManager:
         """
         if sv2._current_state(parent) is not sv2.SessionStateV2.AWAITING_WORKERS:
             return False
-        try:
-            sv2.transition(
-                parent,
-                sv2.SessionStateV2.CANCELLING,
-                "cancel-requested",
-                termination_reason=sv2.TerminationReason.CANCELLED,
-            )
-            sv2.transition(
-                parent,
-                sv2.SessionStateV2.IDLE_READY,
-                "cancel-complete",
-            )
-        except Exception as _e:
-            logger.error(
-                "Cancel-after-workers transition failed for %s: %s",
-                parent.session_id,
-                _e,
-            )
+        if _go(
+            parent,
+            sv2.SessionStateV2.CANCELLING,
+            "cancel-requested",
+            termination_reason=sv2.TerminationReason.CANCELLED,
+        ):
+            _go(parent, sv2.SessionStateV2.IDLE_READY, "cancel-complete")
         # The watch-set is what a later worker callback resumes against, and
         # what the reaper reads to decide a parked session is stuck. A
         # cancelled turn wants neither.
@@ -4970,10 +4950,7 @@ class SessionManager:
                     continue
                 if idle >= processing_timeout and not session.has_background_tasks:
                     logger.warning("Unsticking stuck PROCESSING session %s (idle=%ds)", sid, int(idle))
-                    try:
-                        sv2.transition(session, sv2.SessionStateV2.IDLE_READY, "reaper-unstick")
-                    except Exception as _e:
-                        logger.error("reaper-unstick failed for %s: %s", sid, _e)
+                    _go(session, sv2.SessionStateV2.IDLE_READY, "reaper-unstick", expect_reject=True)
                     session.touch()
                     session.emit_event(
                         {
@@ -5000,15 +4977,12 @@ class SessionManager:
                     # Route through FINALIZING(compaction-failed) — matches what
                     # agent.py does when compaction hard-fails, so post-hooks
                     # classify it honestly.
-                    try:
-                        sv2.transition(
-                            session,
-                            sv2.SessionStateV2.FINALIZING,
-                            "compaction-failed",
-                            termination_reason=sv2.TerminationReason.COMPACTION_FAILED,
-                        )
-                    except Exception as _e:
-                        logger.error("compaction-failed unstick failed for %s: %s", sid, _e)
+                    _go(
+                        session,
+                        sv2.SessionStateV2.FINALIZING,
+                        "compaction-failed",
+                        termination_reason=sv2.TerminationReason.COMPACTION_FAILED,
+                    )
                     session.touch()
                     unstuck += 1
                 continue
@@ -5036,10 +5010,7 @@ class SessionManager:
                     session.pause_event.set()
                     if session.task and not session.task.done():
                         session.task.cancel()
-                    try:
-                        sv2.transition(session, sv2.SessionStateV2.IDLE_READY, "reaper-unstick")
-                    except Exception as _e:
-                        logger.error("pause-requested unstick failed for %s: %s", sid, _e)
+                    _go(session, sv2.SessionStateV2.IDLE_READY, "reaper-unstick", expect_reject=True)
                     session.touch()
                     unstuck += 1
                 continue
@@ -5047,15 +5018,13 @@ class SessionManager:
             if v2 is sv2.SessionStateV2.CANCELLING:
                 if idle >= 30:
                     logger.warning("Force-unsticking stuck CANCELLING session %s (idle=%ds)", sid, int(idle))
-                    try:
-                        sv2.transition(
-                            session,
-                            sv2.SessionStateV2.IDLE_READY,
-                            "cancel-timeout",
-                            termination_reason=sv2.TerminationReason.CANCELLED,
-                        )
-                    except Exception as _e:
-                        logger.error("cancel-timeout unstick failed for %s: %s", sid, _e)
+                    _go(
+                        session,
+                        sv2.SessionStateV2.IDLE_READY,
+                        "cancel-timeout",
+                        termination_reason=sv2.TerminationReason.CANCELLED,
+                        expect_reject=True,
+                    )
                     session.touch()
                     session.emit_event(
                         {
@@ -5069,10 +5038,7 @@ class SessionManager:
             if v2 is sv2.SessionStateV2.FINALIZING:
                 if idle >= 120 and not session.has_background_tasks:
                     logger.warning("Force-unsticking stuck FINALIZING session %s (idle=%ds)", sid, int(idle))
-                    try:
-                        sv2.transition(session, sv2.SessionStateV2.IDLE_READY, "finalize-error")
-                    except Exception as _e:
-                        logger.error("finalize-error unstick failed for %s: %s", sid, _e)
+                    _go(session, sv2.SessionStateV2.IDLE_READY, "finalize-error")
                     session.touch()
                     unstuck += 1
                 continue
@@ -5099,10 +5065,7 @@ class SessionManager:
                     session.cancel_requested = True
                     # Wake the pause gate so the running task can observe the cancel.
                     session.pause_event.set()
-                    try:
-                        sv2.transition(session, sv2.SessionStateV2.IDLE_READY, "reaper-unstick")
-                    except Exception as _e:
-                        logger.error("paused unstick failed for %s: %s", sid, _e)
+                    _go(session, sv2.SessionStateV2.IDLE_READY, "reaper-unstick", expect_reject=True)
                     # Also cancel the asyncio task so it terminates even if the
                     # agent loop doesn't reach the cancel_requested check quickly.
                     if session.task and not session.task.done():
@@ -5121,10 +5084,7 @@ class SessionManager:
                     logger.warning(
                         "AWAITING_USER session %s has no question row (idle=%ds); force unstuck", sid, int(idle)
                     )
-                    try:
-                        sv2.transition(session, sv2.SessionStateV2.IDLE_READY, "reaper-unstick")
-                    except Exception as _e:
-                        logger.error("awaiting-user unstick failed for %s: %s", sid, _e)
+                    _go(session, sv2.SessionStateV2.IDLE_READY, "reaper-unstick", expect_reject=True)
                     session.touch()
                     unstuck += 1
                 continue
@@ -5177,10 +5137,7 @@ class SessionManager:
                         sid,
                         int(idle),
                     )
-                    try:
-                        sv2.transition(session, sv2.SessionStateV2.IDLE_READY, "reaper-unstick")
-                    except Exception as _e:
-                        logger.error("awaiting-workers unstick failed for %s: %s", sid, _e)
+                    _go(session, sv2.SessionStateV2.IDLE_READY, "reaper-unstick", expect_reject=True)
                     session.touch()
                     unstuck += 1
                     continue
@@ -5214,10 +5171,7 @@ class SessionManager:
                         int(stall),
                         len(watched),
                     )
-                    try:
-                        sv2.transition(session, sv2.SessionStateV2.IDLE_READY, "worker-timeout")
-                    except Exception as _e:
-                        logger.error("worker-timeout transition failed for %s: %s", sid, _e)
+                    _go(session, sv2.SessionStateV2.IDLE_READY, "worker-timeout")
                     session._awaiting_workers_since = None
                     # The watch set is kept: a worker that finishes later
                     # takes the Gap-1 route (_on_watched_worker_done ->
@@ -5245,10 +5199,7 @@ class SessionManager:
                         sid,
                         int(idle),
                     )
-                    try:
-                        sv2.transition(session, sv2.SessionStateV2.IDLE_READY, "reaper-unstick")
-                    except Exception as _e:
-                        logger.error("scouting unstick failed for %s: %s", sid, _e)
+                    _go(session, sv2.SessionStateV2.IDLE_READY, "reaper-unstick", expect_reject=True)
                     session.touch()
                     session.emit_event(
                         {
