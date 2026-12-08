@@ -56,6 +56,7 @@ const { ctx } = makeContext({
   document: { getElementById: () => inner },
   state: { streaming: false },
   _renderTarget: null,
+  TRANSCRIPT_SKIPPED_ROLES: new Set(['compaction', 'eval']),
   _streamingEl: null, _collected: '',
   _toolGroup: null, _toolGroupCount: 0, _toolGroupErrors: 0, _toolGroupLatency: 0, _toolGroupRunning: 0,
   _lastMsgTs: 0, _replayingTranscript: false,
