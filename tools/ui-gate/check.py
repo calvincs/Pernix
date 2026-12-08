@@ -24,6 +24,15 @@ import traceback
 
 from playwright.sync_api import sync_playwright
 
+# The State map draws every edge of the backend's transition table, so the
+# expected count comes from that table rather than from a number typed here:
+# a hard-coded count went stale each time an edge was added. state_v2 imports
+# only `logging`, so this pulls nothing heavy into the gate.
+sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "..")))
+from sessions.state_v2 import TRANSITIONS  # noqa: E402
+
+MAP_EDGE_COUNT = len({(src.value, dst.value) for (src, _event), dst in TRANSITIONS.items()})
+
 base, shots, tag, MAIN, PARENT = sys.argv[1:6]
 LEVEL = (sys.argv[6] if len(sys.argv) > 6 else os.environ.get("LEVEL", "m2")).lower()
 ROOT = os.path.dirname(shots.rstrip("/"))
@@ -973,7 +982,7 @@ MAP_STATES = [
 
 # The seeded arc, read back off the map as edges rather than as rows: three
 # turns, one of which retries (finalizing→scouting) and one of which compacts
-# (processing↔compacting). Seven of the 39 edges, and the other 32 stay faint.
+# (processing↔compacting). Seven of the MAP_EDGE_COUNT edges; the rest stay faint.
 MAP_USED_EDGES = {
     "idle_ready||scouting": 3,
     "scouting||processing": 4,
@@ -1083,10 +1092,10 @@ def state_map_colours(browser):
             problems.append(f"states drawn {drawn}")
         if m["svgs"] != 1:
             problems.append(f"{m['svgs']} svgs in the map container")
-        # The 39 distinct (from, to) pairs of TRANSITIONS (2dee81b, the 09-14
-        # edges and the 12-07 re-park), of which the seeded arc took seven.
-        if len(m["edges"]) != 39:
-            problems.append(f"{len(m['edges'])} edges drawn, the table has 39")
+        # Every distinct (from, to) pair of TRANSITIONS, counted from the
+        # backend table itself; the seeded arc took seven of them.
+        if len(m["edges"]) != MAP_EDGE_COUNT:
+            problems.append(f"{len(m['edges'])} edges drawn, the table has {MAP_EDGE_COUNT}")
         used = {k for k, v in m["edges"].items() if v["used"]}
         if used != set(MAP_USED_EDGES):
             problems.append(f"used edges {sorted(used)}")

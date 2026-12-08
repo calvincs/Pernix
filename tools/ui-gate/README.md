@@ -154,7 +154,7 @@ The map itself no longer goes through that bridge at all: it is inline SVG
 whose rects carry `tl-map-state tl-map-<name>` and take their `--state-*` pair
 from `layout.css`, so the token half of this pass now guards `theme.js` on
 behalf of the sigil and Monaco while the map half asserts that the CSS route is
-wired up. It draws all ten states of `sessions/state_v2.py` and all 31 edges of
+wired up. It draws all ten states of `sessions/state_v2.py` and every edge of
 its `TRANSITIONS` table whatever the session did, so the check pins the count
 of each, that no box is within a hair of `#000`, that every label clears 3:1
 against its own box, that exactly the seven edges the seeded arc took are drawn
