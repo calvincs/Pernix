@@ -4348,9 +4348,21 @@ class SessionManager:
             # row was already dispatched by someone else — is dropped and the
             # next entry considered, so a refused continuation cannot block a
             # real user message behind it.
+            # From a parent parked on its workers, only the workers' own
+            # resume (or timeout note) and a person's message may start a
+            # turn. Anything else in the queue (a scheduled job, a worker's
+            # notification, a goal continuation) stays where it is and runs
+            # after the resume: it must not interrupt the parked task, and
+            # it is not the workers' resume either.
+            parked = sv2._current_state(session) is sv2.SessionStateV2.AWAITING_WORKERS
             entry = None
-            while session.pending_messages:
-                candidate = PendingMessage.coerce(session.pending_messages.popleft())
+            index = 0
+            while index < len(session.pending_messages):
+                candidate = PendingMessage.coerce(session.pending_messages[index])
+                if parked and not self._runs_while_parked(session, candidate):
+                    index += 1
+                    continue
+                del session.pending_messages[index]
                 if await self._admit_continuation(session, candidate):
                     entry = candidate
                     break
@@ -4436,6 +4448,30 @@ class SessionManager:
                     )
                 except Exception as _e:
                     logger.warning("Continuation %s settle failed: %s", entry.continuation_id, _e)
+
+    def _runs_while_parked(self, session: AgentSession, entry: PendingMessage) -> bool:
+        """Whether a queued entry may start a turn on a parent parked on its workers.
+
+        The workers' resume and their timeout note continue the parked task.
+        A message a person sent runs as an interjection. Everything else
+        waits for the resume: a scheduled job, a worker's notification, a
+        goal continuation. An entry with a stored row and no registered
+        execution was recovered from the database, where only the row's own
+        delivery kind says who sent it."""
+        if _is_worker_resume(entry) or _is_worker_timeout(entry):
+            return True
+        if entry.msg_id is None or entry.is_goal_continuation or entry.continuation_id is not None:
+            return False
+        pending = self._pending_execs.get(session.session_id, {}).get(entry.msg_id)
+        if pending is not None:
+            return pending.origin == "user"
+        try:
+            meta = json.loads((db.get_message(entry.msg_id) or {}).get("metadata") or "{}") or {}
+        except Exception:
+            meta = {}
+        kind = meta.get("delivery_kind") if isinstance(meta, dict) else None
+        origin = meta.get("origin") if isinstance(meta, dict) else None
+        return kind in (None, "", "user", "correction") and origin in (None, "", "user")
 
     def _drop_stale_resumes(self, session: AgentSession) -> int:
         """Drop queued worker resumes whose watch-set is no longer the one
