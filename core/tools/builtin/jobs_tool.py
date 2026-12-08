@@ -369,7 +369,10 @@ def _refresh(job: dict) -> dict:
             code = int(raw)
         except ValueError:
             code = 1
-        state = "timeout" if code == 124 else ("done" if code == 0 else "failed")
+        # 124 is the `timeout` wrapper's code only for a job that has one. A
+        # job with no limit that exits 124 did so on its own: a failure.
+        timed_out = code == 124 and int(job.get("deadline_s") or 0) > 0
+        state = "timeout" if timed_out else ("done" if code == 0 else "failed")
         finished_at = None
         try:
             stamp = (exit_file.parent / "finished_at").read_text().strip()
