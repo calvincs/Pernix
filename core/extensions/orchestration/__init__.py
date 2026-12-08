@@ -811,6 +811,19 @@ def _worker_has_live_process(w) -> bool:
         return False
 
 
+def _slot_wait_seconds(sid: str) -> float:
+    """Seconds this session has been queued for an LLM slot, 0.0 when it is
+    not queued (or the scheduler cannot say)."""
+    try:
+        from core.llm.client import slot_wait_seconds
+    except ImportError:
+        return 0.0
+    try:
+        return float(slot_wait_seconds(sid) or 0.0)
+    except Exception:
+        return 0.0
+
+
 def _worker_idle_seconds(w) -> int:
     """Seconds since the worker last showed activity — 0 while one of its own
     subprocesses is still running.
@@ -824,6 +837,10 @@ def _worker_idle_seconds(w) -> int:
     if w is None:
         return 0
     if _worker_has_live_process(w):
+        return 0
+    # Queued for an LLM slot is waiting on the harness, not silence: the
+    # stall test must not abandon a worker the scheduler has not served.
+    if _slot_wait_seconds(getattr(w, "session_id", "")) > 0:
         return 0
     try:
         return int(w.idle_seconds)
@@ -859,8 +876,16 @@ def _model_progress(wid: str, worker_obj, row: dict | None, idle: int) -> list[s
         if model:
             parts.append(f"model {model}")
         parts.append(f"{replies} model repl{'y' if replies == 1 else 'ies'} in {age}s")
+        # A worker queued for an LLM slot is not slow on its model: telling
+        # the parent to cancel it as a SLOW MODEL killed work the scheduler
+        # simply had not reached yet.
+        wait = _slot_wait_seconds(wid)
+        if wait > 1:
+            parts.append(f"waiting for an LLM slot for {int(wait)}s")
         parts.extend(_turn_progress(wid, worker_obj))
         if worker_obj is not None and _worker_has_live_process(worker_obj):
+            return parts
+        if wait > 1:
             return parts
         slow = (replies == 0 and idle >= _SLOW_MODEL_WAIT_S) or (
             replies > 0 and idle >= _SLOW_MODEL_WAIT_S and age / replies >= _SLOW_MODEL_PER_REPLY_S
@@ -902,10 +927,13 @@ def _turn_progress(wid: str, worker_obj) -> list[str]:
         else:
             events = list(getattr(worker_obj, "events", []))[-300:]
         finished: dict[str, int] = {}
-        running = None
+        running: list[tuple[str, object]] = []
         timeout_note = ""
         # Newest first. A tool is running when its start has no result after
         # it and no model call came since; the scan ends at the turn's start.
+        # tool.call events land only when the whole round returns, so every
+        # unresolved start of the round is listed: naming the first one said
+        # "running grep for 214s" while rlm_process did the work.
         past_model_call = False
         for ev in reversed(events):
             kind = ev.get("type")
@@ -919,20 +947,47 @@ def _turn_progress(wid: str, worker_obj) -> list[str]:
                 result = str(ev.get("result") or "")
                 if not timeout_note and result.startswith("Error: Tool ") and " timed out after " in result:
                     timeout_note = "last tool timeout: " + result[len("Error: Tool ") :].split("\n", 1)[0][:80]
-            elif kind == "tool.start" and running is None and not past_model_call:
+            elif kind == "tool.start" and not past_model_call:
                 if finished.get(name):
                     finished[name] -= 1
                 else:
-                    running = (name, ev.get("timestamp"))
-        if running is not None:
-            name, ts = running
-            elapsed = f" for {int(time.time() - float(ts))}s" if ts else ""
-            parts.append(f"running {name}{elapsed}")
+                    running.append((name, ev.get("timestamp")))
+        if running:
+            running.reverse()  # call order
+            stamps = [float(ts) for _n, ts in running if ts]
+            elapsed = f" for {int(time.time() - min(stamps))}s" if stamps else ""
+            names = [n for n, _ts in running]
+            if len(names) == 1:
+                parts.append(f"running {names[0]}{elapsed}")
+            else:
+                parts.append(
+                    f"round of {len(names)} tools running{elapsed}: {', '.join(names)} "
+                    "(results are reported when the whole round ends)"
+                )
+            if "rlm_process" in names:
+                rlm = _rlm_run_progress(wid)
+                if rlm:
+                    parts.append(rlm)
         if timeout_note:
             parts.append(timeout_note)
     except Exception as e:  # noqa: BLE001 — a status line must never fail the check
         logger.debug("worker turn progress skipped for %s: %s", wid, e)
     return parts
+
+
+def _rlm_run_progress(wid: str) -> str:
+    """"rlm_process run <id>: iteration k, n sub-calls" for the session's
+    newest running RLM run, or ""."""
+    try:
+        for run in db.list_rlm_runs(session_id=wid, limit=5):
+            if run.get("status") == "running":
+                return (
+                    f"rlm_process run {str(run.get('run_id') or '?')[:12]}: "
+                    f"iteration {int(run.get('iterations') or 0)}, {int(run.get('subcalls') or 0)} sub-calls"
+                )
+    except Exception as e:  # noqa: BLE001 — a status line must never fail the check
+        logger.debug("rlm run progress skipped for %s: %s", wid, e)
+    return ""
 
 
 def check_workers(_context: dict | None = None, _filter_ids: list | None = None) -> str:
@@ -1037,7 +1092,11 @@ def check_workers(_context: dict | None = None, _filter_ids: list | None = None)
             empty += 1
         if v2 not in (sv2.SessionStateV2.IDLE_READY, sv2.SessionStateV2.AWAITING_USER):
             # A live subprocess is work in progress, not silence.
-            parts.append("running subprocess" if _worker_has_live_process(worker_obj) else f"idle {idle}s")
+            if _worker_has_live_process(worker_obj):
+                parts.append("running subprocess")
+            elif _slot_wait_seconds(wid) <= 1:
+                parts.append(f"idle {idle}s")
+            # else: _model_progress says "waiting for an LLM slot for Ns".
             parts.extend(_model_progress(wid, worker_obj, _row, idle))
 
         lines.append(f"- {wid} \"{title}\": {' | '.join(parts)}")
