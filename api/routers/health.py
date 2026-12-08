@@ -128,6 +128,10 @@ _LOCKED_FIELDS = {
     "mcp_stdio_enabled",
     "trust_local_requests",
     "cors_origins",
+    # Web Push key pair: generated at first boot by core/push.py, which sets
+    # the attributes directly; nothing writes them through the API.
+    "vapid_private_key",
+    "vapid_public_key",
 }
 
 # The 400 a locked key gets; the UI shows the same advice.
