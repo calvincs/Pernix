@@ -3202,9 +3202,12 @@ body.sidebar-resizing {
 }
 .tl-turn-term-complete { color: var(--state-processing-fg); background: var(--state-processing-bg); }
 .tl-turn-term-error,
+.tl-turn-term-compaction-failed,
+.tl-turn-term-interrupted,
 .tl-turn-term-scout-error { color: var(--state-cancelling-fg); background: var(--state-cancelling-bg); }
 .tl-turn-term-cancelled { color: var(--text-faint); background: color-mix(in srgb, var(--line-faint) 40%, transparent); }
 .tl-turn-term-round-ceiling,
+.tl-turn-term-stuck-loop,
 .tl-turn-term-budget-exhausted { color: var(--state-paused-fg); background: var(--state-paused-bg); }
 .tl-turn-parent {
     font-size: var(--text-xxs);

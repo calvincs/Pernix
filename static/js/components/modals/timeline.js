@@ -640,6 +640,26 @@ function _buildLaneRow(turn) {
     return row;
 }
 
+// A turn's end reason in plain words (sessions/state_v2.py TerminationReason).
+// The class slug keeps the raw value; the text is what a reader sees. An
+// unknown reason prints as it came.
+const END_REASON_LABELS = {
+    complete: 'complete',
+    round_ceiling: 'round limit reached',
+    budget_exhausted: 'goal budget ran out',
+    stuck_loop: 'stopped a repeating loop',
+    compaction_failed: 'context compaction failed',
+    cancelled: 'cancelled',
+    error: 'error',
+    scout_error: 'planning failed',
+    interrupted: 'interrupted by a restart',
+};
+
+export function endReasonLabel(reason) {
+    if (!reason) return '';
+    return END_REASON_LABELS[reason] || String(reason);
+}
+
 function _laneRowLabel(turn) {
     const parts = [`Turn ${turn.turn_id}`];
     if (turn.parent_turn_id != null) parts.push(`continuing turn ${turn.parent_turn_id}`);
@@ -647,7 +667,7 @@ function _laneRowLabel(turn) {
     parts.push(turn.running ? 'still running' : (_fmtMs(turn.elapsed_ms) || 'no elapsed time'));
     const tools = (turn.tool_calls || []).length;
     if (tools) parts.push(`${tools} tool call${tools === 1 ? '' : 's'}`);
-    if (turn.termination_reason) parts.push(turn.termination_reason);
+    if (turn.termination_reason) parts.push(endReasonLabel(turn.termination_reason));
     return parts.join(', ');
 }
 
@@ -753,7 +773,7 @@ function _renderStory() {
         ]),
         ...(turn.termination_reason
             ? [el('span', { class: `tl-turn-term tl-turn-term-${turn.termination_reason.replace(/_/g, '-')}` },
-                [text(turn.termination_reason)])]
+                [text(endReasonLabel(turn.termination_reason))])]
             : []),
     ]));
 
@@ -1821,7 +1841,7 @@ function _renderMap(pane, opts = {}) {
         captionParts.push(el('span', { class: 'tl-caption-current' }, [text(`Now: ${stats.current}`)]));
     }
     if (stats.termination) {
-        captionParts.push(el('span', { class: 'tl-caption-term' }, [text(`Last termination: ${stats.termination}`)]));
+        captionParts.push(el('span', { class: 'tl-caption-term' }, [text(`Last termination: ${endReasonLabel(stats.termination)}`)]));
     }
     if (stats.invariantViolations.length) {
         const n = stats.invariantViolations.length;
@@ -2120,7 +2140,7 @@ function _buildTurnHeader(turn, meta = {}) {
     if (meta.errors) parts.push(el('span', { class: 'tl-turn-meta tl-turn-errors' }, [text(`${meta.errors} error${meta.errors === 1 ? '' : 's'}`)]));
     if (meta.termination) {
         const slug = meta.termination.replace(/_/g, '-');
-        parts.push(el('span', { class: `tl-turn-term tl-turn-term-${slug}` }, [text(meta.termination)]));
+        parts.push(el('span', { class: `tl-turn-term tl-turn-term-${slug}` }, [text(endReasonLabel(meta.termination))]));
     }
     if (meta.parentTurnId != null) parts.push(el('span', { class: 'tl-turn-parent' }, [text(`↳ T${meta.parentTurnId}`)]));
     if (turn != null) parts.push(_buildStoryLink(turn));

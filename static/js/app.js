@@ -8,7 +8,7 @@ import { el, text, clear, initMarked, renderMarkdown, attachedImageRow, setChatI
 import { initSigil } from './sigil.js';
 import { icon } from './icons.js';
 import { openSettings } from './components/modals/settings.js';
-import { openTimeline, appendTimelineRow, appendTimelineToolRow, appendTimelineToolStart, isTimelineOpen } from './components/modals/timeline.js';
+import { openTimeline, appendTimelineRow, appendTimelineToolRow, appendTimelineToolStart, isTimelineOpen, endReasonLabel } from './components/modals/timeline.js';
 import { initBell, openBellPanel, closeBellPanel, refreshBell } from './components/notification-bell.js';
 import { initJobsIndicator } from './components/jobs-indicator.js';
 import {
@@ -4872,11 +4872,11 @@ function handleEvent(event) {
         _activeWorkers.delete(event.worker_id);
         const doneReason = event.error
             ? humanizeError(event.error)
-            : (event.termination_reason || 'done');
+            : (endReasonLabel(event.termination_reason) || 'done');
         _addDeadWorker(event.worker_id, {
             title: doneLabel,
             kind: (prev && prev.kind) || '',
-            reason: event.termination_reason || (event.error ? 'error' : 'done'),
+            reason: endReasonLabel(event.termination_reason) || (event.error ? 'error' : 'done'),
             endedAt: Date.now(),
         });
         _workerCardEnd(event.worker_id, {

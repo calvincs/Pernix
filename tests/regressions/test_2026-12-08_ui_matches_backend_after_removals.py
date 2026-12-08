@@ -135,3 +135,22 @@ def test_client_lock_fallback_covers_the_server_list():
     assert {"vapid_private_key", "vapid_public_key"} <= client
     assert "dropped without a word" not in st
     assert "The server drops rejected values (unknown key, locked" not in st
+
+
+# U10: every end reason has a plain label and a coloured badge rule, and the
+# worker card and the timeline print the label, not the raw value.
+def test_every_end_reason_has_a_label_and_a_colour():
+    from sessions.state_v2 import TerminationReason
+
+    tl = _src("static/js/components/modals/timeline.js")
+    m = re.search(r"const END_REASON_LABELS = \{(.*?)\n\};", tl, re.S)
+    assert m
+    labelled = set(re.findall(r"^\s*(\w+): '", m.group(1), re.M))
+    css = _src("static/css/layout.css")
+    for r in TerminationReason:
+        assert r.value in labelled, r.value
+        assert f".tl-turn-term-{r.value.replace('_', '-')}" in css, r.value
+    assert "[text(turn.termination_reason)]" not in tl
+    assert "[text(meta.termination)]" not in tl
+    app = _src("static/js/app.js")
+    assert "endReasonLabel(event.termination_reason)" in app
