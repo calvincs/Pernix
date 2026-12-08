@@ -213,7 +213,7 @@ async def test_a_failing_gate_requests_one_retry_without_a_model(mock_llm_client
     from sessions.hooks import _apply_check_retry
     from sessions.state import AgentSession
 
-    monkeypatch.setattr("config.settings.reflect_max_retries", 1)
+    monkeypatch.setattr("config.settings.check_max_retries", 1)
     sid, uid = _turn("Gate")
     obj = AgentSession(session_id=sid)
     failing = CheckResult(name="tests", command="pytest -q", passed=False, exit_code=1, output_tail="2 failed")

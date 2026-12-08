@@ -304,7 +304,7 @@ _run_agent_safe:                                  (manager.py:1260)
 
 ### 1.4 Check retry: a retry-loop INSIDE the turn
 
-When a worker check fails, `_apply_check_retry()` (`sessions/hooks.py`) sets `reflect_retry_requested` and `_run_agent_retry()` re-enters `SCOUTING → PROCESSING → FINALIZING` **within the same user turn**, re-feeding the retry directive into the scout — the failing check's output (`_build_retry_directive()` in `sessions/manager.py`). Bounded by `reflect_max_retries` (or `reflect_max_retries_worker` for workers), plus a circuit breaker when the last two attempts failed identically. No model grades the turn; the LLM reflect grade was removed in 2026-12. Eval retries have their own independent budget (`_EVAL_MAX_RETRIES` in `manager.py`) with the same mechanic; since 3.2 removed the feature-eval loop nothing requests one. So a single user turn can cycle `FINALIZING → SCOUTING → PROCESSING → FINALIZING` up to `1 + reflect_max_retries` times before settling into `IDLE_READY`.
+When a worker check fails, `_apply_check_retry()` (`sessions/hooks.py`) sets `reflect_retry_requested` and `_run_agent_retry()` re-enters `SCOUTING → PROCESSING → FINALIZING` **within the same user turn**, re-feeding the retry directive into the scout — the failing check's output (`_build_retry_directive()` in `sessions/manager.py`). Bounded by `check_max_retries` (or `check_max_retries_worker` for workers), plus a circuit breaker when the last two attempts failed identically. No model grades the turn; the LLM reflect grade was removed in 2026-12. Eval retries have their own independent budget (`_EVAL_MAX_RETRIES` in `manager.py`) with the same mechanic; since 3.2 removed the feature-eval loop nothing requests one. So a single user turn can cycle `FINALIZING → SCOUTING → PROCESSING → FINALIZING` up to `1 + check_max_retries` times before settling into `IDLE_READY`.
 
 ### 1.5 Turn-close verdicts and how they manifest
 
@@ -463,7 +463,7 @@ After the agent loop exits, `Manager._run_post_hooks()` runs — gated on `state
 3. **Distillation** scheduled, never awaited (it also writes `lesson` entries for evidenced tool failures)
 4. **Worker checks** for worker sessions (named deliverables, stated size budget)
 5. **Turn close** — one post-mortem, no model call, verdict `∈ {pass, retry, escalate, unchecked}` from worker checks and `termination_reason`; skipped for suspended (`AWAITING_USER`, `AWAITING_WORKERS`) and cancelled turns; the resuming turn records the task
-6. **Check retry** — a failing worker check sets `session.turn.reflect_retry_requested`; the caller runs another agent loop (capped by `reflect_max_retries`, or `reflect_max_retries_worker` for workers)
+6. **Check retry** — a failing worker check sets `session.turn.reflect_retry_requested`; the caller runs another agent loop (capped by `check_max_retries`, or `check_max_retries_worker` for workers)
    When a user message is already queued the hooks run with `superseded=True`: steps 1, 2 and 6 are skipped (a dropped retry leaves a notice), steps 3-5 still run, so the turn is recorded and the queued message starts without waiting on a model call.
 7. Back in `_finalize_turn`: restore model override if `switch_model` was called mid-turn (`manager.py:1655-1695`) — done AFTER all retries so retries run on the switched model, then transition FINALIZING→IDLE_READY and emit `turn.complete` (`manager.py:1722-1739`). `post_hooks_complete` is not set explicitly — it reads true the instant the state is IDLE_READY (§0.5).
 
@@ -619,7 +619,7 @@ Mechanics:
 
 A worker runs the **identical** pipeline as a user-facing session: `_run_agent_safe()` → scout → agent loop → post-hooks (worker checks, turn close). It is not a simplified path. Differences:
 
-- Worker retries use `reflect_max_retries_worker` — checked inline in `_finalize_turn`, `manager.py:1561`
+- Worker retries use `check_max_retries_worker` — checked inline in `_finalize_turn`, `manager.py:1561`
 - Worker's post-hooks include `_finalize_worker` — stamps summary file if worker didn't write its own
 - Worker typically has no queued user messages (it gets one prompt and completes)
 - Worker's system prompt includes task description + summary-file convention (`orchestration:103-145`)
@@ -664,7 +664,7 @@ Workers are typically single-turn (spawn → complete). But nothing stops a pare
 | Tool registry          | `core/tools/registry.py`, `core/extensions/`     | fixed `NATIVE_TOOLS` list per session; the rest via `lookup` / `use_tool`      |
 | Safety gate            | `core/tools/executor.py:322-400`                 | `safety_level` check; workers not exempt (unattended cron/worker sessions skip it); `denied_session_types` gates flat hierarchy |
 | Turn close             | `core/turn_close.py`, `sessions/hooks.py`        | verdict ∈ {pass, retry, escalate, unchecked} from worker checks/termination; no model call |
-| Check retry loop       | `sessions/manager.py`, `sessions/hooks.py`       | re-enters SCOUTING→PROCESSING→FINALIZING within one user turn while a worker check fails, up to `reflect_max_retries[_worker]` |
+| Check retry loop       | `sessions/manager.py`, `sessions/hooks.py`       | re-enters SCOUTING→PROCESSING→FINALIZING within one user turn while a worker check fails, up to `check_max_retries[_worker]` |
 | ask_user               | `core/tools/builtin/dialog_tools.py`, `api/routers/questions.py` | Transitions to `AWAITING_USER`, terminates turn; answer = new prompt           |
 | Snooze                 | `core/snooze.py`                                 | Process-global; cancelled by user msg; gates on every session being IDLE       |
 | Reaper                 | `sessions/manager.py` `reap_idle_sessions`       | Per-state timeouts (§0.7); unsticks stuck PROCESSING, reaps idle SCOUTING      |

@@ -514,7 +514,7 @@ async def _apply_check_retry(session_id: str, session: dict, session_obj, check_
         return
     turn = session_obj.turn
     max_retries = (
-        settings.reflect_max_retries_worker if session.get("session_type") == "worker" else settings.reflect_max_retries
+        settings.check_max_retries_worker if session.get("session_type") == "worker" else settings.check_max_retries
     )
     if turn.reflect_count >= max_retries:
         logger.info("Checks failing for %s but retry cap reached (%d)", session_id, turn.reflect_count)

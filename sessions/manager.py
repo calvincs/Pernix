@@ -2851,7 +2851,7 @@ class SessionManager:
 
         # Post-hooks + Reflect retry loop (same control flow as before)
         reflect_retry_cap = (
-            settings.reflect_max_retries_worker if session.session_type == "worker" else settings.reflect_max_retries
+            settings.check_max_retries_worker if session.session_type == "worker" else settings.check_max_retries
         )
         try:
             while True:

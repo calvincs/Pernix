@@ -101,7 +101,7 @@ After the main agent loop ends, **turn close** writes one post-mortem for the tu
 
 The row is stamped `outcome_source='gate'`. Thumbs are kept as message feedback and do not change the row. A cancelled turn writes no row. A turn suspended on `ask_user` or on its workers writes none either; the turn that resumes it records the task, including the tool calls made before the suspension. A message queued behind a turn does not stop the row being written.
 
-The only automatic retry is a failing worker check. It re-runs scout and the agent with the failure text, capped by `reflect_max_retries` (default 2; `reflect_max_retries_worker` for workers), and a circuit breaker stops when the last two attempts failed the same way.
+The only automatic retry is a failing worker check. It re-runs scout and the agent with the failure text, capped by `check_max_retries` (default 2; `check_max_retries_worker` for workers), and a circuit breaker stops when the last two attempts failed the same way.
 
 No model grades whether the reply was right. Lessons come from memory distillation instead: one `lesson` entry per tool failure whose evidence is verbatim in the transcript.
 

@@ -83,8 +83,9 @@ startup, followed by a cleanup of files the removed features left behind (see
   message feedback and are no longer stamped onto post-mortems. Cancelled turns write none. A suspended turn is recorded by the turn that resumes it, and a turn with a message queued behind it is still recorded.
   Older post-mortem rows are kept as they are.
 - **Retries** come only from a failing worker check, capped by
-  `reflect_max_retries` and `reflect_max_retries_worker` (both kept, default
-  2). The Settings card "Reflect" is now "Retries".
+  `check_max_retries` and `check_max_retries_worker` (default 2; renamed,
+  see "Renamed: check retries" below). The Settings card "Reflect" is now
+  "Retries".
 - **Lessons** are written by memory distillation, one per tool failure whose
   evidence is verbatim in the transcript.
 - **Gone:** deferred and next-message grading, the debrief, user
@@ -226,6 +227,15 @@ its first start on the new version.
   `rlm_max_subcalls` 5000, `max_tool_rounds` 5000, `browser_timeout` 600,
   `scout_timeout` 600.
 - `GET /api/settings` no longer returns `vapid_private_key`.
+
+### Renamed: check retries
+
+- **Settings.** `reflect_max_retries` is now `check_max_retries` and
+  `reflect_max_retries_worker` is now `check_max_retries_worker`. A saved
+  file with the old names keeps its values (a saved 0 still turns retries
+  off); the next save writes the new names. A settings POST that uses an old
+  name is saved under the new one. The old names are read until **3.5.3**,
+  which removes the alias.
 
 ### Settings removed: limits that became constants
 

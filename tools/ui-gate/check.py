@@ -2492,7 +2492,7 @@ def feedback_absent(browser):
     check(
         "absent",
         "m2: Settings hides a row this server has no key for, and still closes",
-        closed and not pending and "row-reflect_max_retries" in rows,
+        closed and not pending and "row-check_max_retries" in rows,
         {"closed": closed, "pending_rows": pending, "rows": len(rows)},
         "m2",
     )

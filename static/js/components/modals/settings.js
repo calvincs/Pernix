@@ -436,8 +436,8 @@ const SECTIONS = [
         tab: 'agent',
         description: 'A turn whose deterministic checks fail (a gate, a missing or oversized worker deliverable) is re-run automatically, up to this many times. No model grades the turn.',
         fields: [
-            { key: 'reflect_max_retries', label: 'Max Retries', type: 'number' },
-            { key: 'reflect_max_retries_worker', label: 'Max Retries (workers)', type: 'number' },
+            { key: 'check_max_retries', label: 'Max Retries', type: 'number' },
+            { key: 'check_max_retries_worker', label: 'Max Retries (workers)', type: 'number' },
             { key: 'post_mortem_retention_days', label: 'Post-mortem retention (days)', type: 'number' },
         ],
     },

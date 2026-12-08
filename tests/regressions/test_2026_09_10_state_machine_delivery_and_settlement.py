@@ -25,7 +25,7 @@ def manager(monkeypatch):
     manager = SessionManager()
     monkeypatch.setattr("sessions.manager._manager", manager)
     monkeypatch.setattr(settings, "goals_enabled", False)
-    monkeypatch.setattr(settings, "reflect_max_retries", 3)
+    monkeypatch.setattr(settings, "check_max_retries", 3)
     monkeypatch.setattr(manager, "_run_post_hooks", AsyncMock())
     return manager
 

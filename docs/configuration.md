@@ -147,8 +147,8 @@ Every finished turn writes one post-mortem with no model call: its verdict comes
 
 | Setting | Default | Description |
 |---|---|---|
-| `reflect_max_retries` | `2` | Automatic retries per turn when a gate or worker check fails. A circuit breaker stops earlier when the last two attempts failed the same way. The name keeps its old prefix so saved settings carry over. |
-| `reflect_max_retries_worker` | `2` | The same cap for worker sessions (bounds fan-out cost). |
+| `check_max_retries` | `2` | Automatic retries per turn when a gate or worker check fails. A circuit breaker stops earlier when the last two attempts failed the same way. Named `reflect_max_retries` before 3.5.2; a saved old name is still read until 3.5.3. |
+| `check_max_retries_worker` | `2` | The same cap for worker sessions (bounds fan-out cost). |
 | `worker_checks_enabled` | `true` | Deterministic worker checks (named output files exist, a size budget the task states holds, the reply agrees with its tool results) fill the worker result header the parent reads. |
 | `worker_deliverable_retry` | `true` | A worker whose task names an output file it never wrote, or whose file exceeds a size budget the task states, gets one automatic retry. |
 

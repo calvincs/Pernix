@@ -518,7 +518,7 @@ Every event includes `seq` (sequence number), `session_id`, and `timestamp`. The
 | Event | Description |
 |---|---|
 | `reflect.retry` | A failing worker check started a retry. Fields: `attempt`, `max`, `reasoning`. |
-| `reflect.exhausted` | The retry cap (`reflect_max_retries`, or `reflect_max_retries_worker`) was reached. Fields: `attempts`, `max`. |
+| `reflect.exhausted` | The retry cap (`check_max_retries`, or `check_max_retries_worker`) was reached. Fields: `attempts`, `max`. |
 | `reflect.circuit_breaker` | A further retry was refused because the last two attempts failed identically. Fields: `attempts`, `signature`. |
 
 The event names keep their `reflect.` prefix; no model grades the turn. `reflect.start`, `reflect.done`, `reflect.skipped`, `reflect.escalate`, `reflect.budget_exhausted` and the deferred-grade events are no longer emitted.

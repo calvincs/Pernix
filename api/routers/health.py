@@ -571,8 +571,12 @@ async def get_settings_schema():
 async def update_settings(body: dict):
     from dataclasses import fields
 
-    from config import _NO_PERSIST
+    from config import _NO_PERSIST, rename_legacy_keys
 
+    # A tab loaded before a rename still posts the old name: save it under
+    # the new one instead of dropping it as unknown.
+    body = dict(body)
+    rename_legacy_keys(body)
     locked = set(_LOCKED_FIELDS)
     if settings.network_enabled:
         locked |= {"llm_base_url", "openrouter_base_url"}

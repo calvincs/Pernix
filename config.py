@@ -52,6 +52,33 @@ _DEFAULT_MIGRATIONS: dict[int, dict[str, tuple]] = {
     },
 }
 
+# Keys renamed by a release: {old_name: new_name}. load() copies a saved old
+# key to its new name when the file has no value under the new name (a saved
+# 0 included), and the next save() writes only the new name. Remove an entry
+# one release after it was added: the reflect_ pair goes in 3.5.3.
+_RENAMED_KEYS: dict[str, str] = {
+    "reflect_max_retries": "check_max_retries",
+    "reflect_max_retries_worker": "check_max_retries_worker",
+}
+
+
+def rename_legacy_keys(data: dict) -> list[tuple[str, str]]:
+    """Move old setting names in ``data`` to their new names, in place.
+
+    A key whose new name is also present is dropped: the new name wins.
+    Returns [(old, new)] for each value that was moved. Used by load() and by
+    the settings API (a cached browser tab can still POST an old name).
+    """
+    moved = []
+    for old, new in _RENAMED_KEYS.items():
+        if old not in data:
+            continue
+        value = data.pop(old)
+        if new not in data:
+            data[new] = value
+            moved.append((old, new))
+    return moved
+
 
 def _parse_env(path: Path = ENV_PATH) -> dict[str, str]:
     """Parse .env file into dict. Handles KEY=value and KEY="quoted value"."""
@@ -691,10 +718,10 @@ class Settings:
 
     # --- Retries (deterministic) ---
     # A failing gate or worker check re-runs the turn up to this many times.
-    # The names keep their reflect_ prefix so saved settings carry over; the
-    # LLM reflect grade they once capped was removed in the 2026-12 overhaul.
-    reflect_max_retries: int = 2
-    reflect_max_retries_worker: int = 2  # Separate cap for worker sessions — bounds fan-out cost
+    # Named reflect_max_retries[_worker] before 3.5.2; load() still reads the
+    # old names (see _RENAMED_KEYS).
+    check_max_retries: int = 2
+    check_max_retries_worker: int = 2  # Separate cap for worker sessions — bounds fan-out cost
     # Deterministic worker checks (core/worker_checks.py): named deliverable
     # files exist, a stated size budget holds, deterministic gates. They fill
     # the worker result header the parent reads.
@@ -787,6 +814,14 @@ class Settings:
         except (json.JSONDecodeError, OSError) as e:
             logger.warning("Failed to load settings: %s", e)
             return instance
+
+        if not isinstance(data, dict):
+            logger.warning("Failed to load settings: not a JSON object")
+            return instance
+        # Independent of settings_version: an old name can sit in a file of
+        # any version, and the copy must not depend on the default migration.
+        for old, new in rename_legacy_keys(data):
+            logger.info("Setting %s was renamed to %s; the old name is read until 3.5.3", old, new)
 
         valid_fields = {f.name for f in fields(instance)} - _NO_PERSIST - _RUNTIME_ONLY
         for key, value in data.items():
