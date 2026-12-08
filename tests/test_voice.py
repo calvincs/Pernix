@@ -202,7 +202,7 @@ async def test_settings_voice_mode_enum_guard(monkeypatch):
     monkeypatch.setattr(settings, "voice_mode", "off")
     async with _client(_make_app(health.router)) as client:
         bad = await client.post("/api/settings", json={"voice_mode": "banana"})
-        assert "voice_mode" not in bad.json()["updated"]
+        assert bad.status_code == 400 and "voice_mode" in bad.json()["detail"]
         assert settings.voice_mode == "off"
 
         good = await client.post("/api/settings", json={"voice_mode": "local_whisper"})
@@ -216,7 +216,7 @@ async def test_settings_whisper_model_enum_guard(monkeypatch):
     monkeypatch.setattr(settings, "voice_whisper_model", "base")
     async with _client(_make_app(health.router)) as client:
         bad = await client.post("/api/settings", json={"voice_whisper_model": "enormous"})
-        assert "voice_whisper_model" not in bad.json()["updated"]
+        assert bad.status_code == 400 and "voice_whisper_model" in bad.json()["detail"]
 
         good = await client.post("/api/settings", json={"voice_whisper_model": "small"})
         assert "voice_whisper_model" in good.json()["updated"]
@@ -229,7 +229,7 @@ async def test_settings_voice_language_guard(monkeypatch):
     monkeypatch.setattr(settings, "voice_language", "")
     async with _client(_make_app(health.router)) as client:
         bad = await client.post("/api/settings", json={"voice_language": "eng-lish!"})
-        assert "voice_language" not in bad.json()["updated"]
+        assert bad.status_code == 400 and "voice_language" in bad.json()["detail"]
         assert settings.voice_language == ""
 
         good = await client.post("/api/settings", json={"voice_language": "EN"})

@@ -227,7 +227,7 @@ def is_local_client(host: str) -> bool:
 
 
 _SETTING_BOUNDS = {
-    "shell_timeout": (1, 600),
+    "shell_timeout": (1, 7200),
     "tool_timeout": (1, 3600),
     "context_budget": (1000, 2_000_000),
     "max_tokens": (100, 200_000),
@@ -235,9 +235,10 @@ _SETTING_BOUNDS = {
     "ollama_num_ctx_cap": (0, 2_000_000),
     "compaction_keep_tokens": (1000, 500_000),
     # Raised 100->1000 (Calvin, 2026-08-25): deep ARC-style work made 100
-    # rounds the binding constraint; the UI rejected his 500. The floor and
+    # rounds the binding constraint; the UI rejected his 500. Raised to 5000
+    # on 2026-12-08 with the default going to 500. The floor and
     # the round-cap-continuation machinery keep runaway risk bounded.
-    "max_tool_rounds": (1, 1000),
+    "max_tool_rounds": (1, 5000),
     # 0 effectively disables even when the bool is on; >5 would defeat the
     # "genuinely finished tasks are never looped" contract.
     "forced_followup_max_per_turn": (0, 5),
@@ -255,8 +256,8 @@ _SETTING_BOUNDS = {
     "cron_dispatch_timeout": (60, 86400),
     "max_concurrent_workers": (1, 20),
     "max_fetch_size": (1024, 10_000_000),
-    "browser_timeout": (5, 120),
-    "scout_timeout": (5, 300),
+    "browser_timeout": (5, 600),
+    "scout_timeout": (5, 600),
     "scout_max_rounds": (1, 6),
     "skill_proposal_auto_apply_after_hours": (0, 168),
     "skill_proposal_max_auto_applies_per_day": (1, 50),
@@ -268,9 +269,9 @@ _SETTING_BOUNDS = {
     "post_mortem_retention_days": (7, 3650),
     "rlm_max_iterations": (3, 1000),  # raised 100->1000 with max_tool_rounds (same request)
     "rlm_max_depth": (1, 3),
-    "rlm_max_subcalls": (5, 500),
+    "rlm_max_subcalls": (5, 5000),
     "rlm_max_concurrent_subcalls": (1, 8),
-    "rlm_timeout_seconds": (60, 3600),
+    "rlm_timeout_seconds": (60, 14_400),
     "rlm_run_retention_days": (1, 365),
     # Archive horizons. 0 is a real setting on both — "never auto-archive"
     # and "never delete the archive" — so the floor is 0 rather than 1, and
@@ -315,8 +316,7 @@ _SETTING_BOUNDS = {
     "mcp_max_tools_per_server": (1, 200),
     "mcp_max_description_chars": (200, 8000),
     "mcp_refresh_interval_s": (0, 86_400),  # 0 = manual reload only
-    # Cost and context knobs. These are refused with a 400 (see
-    # _STRICT_BOUNDED) rather than dropped, so a bad value says why.
+    # Cost and context knobs.
     "paid_spend_alert_usd": (0, 1_000_000),  # 0 = alert off
     "rlm_worker_timeout_seconds": (0, 86_400),
     "call_model_max_tokens": (1, 200_000),
@@ -326,46 +326,78 @@ _SETTING_BOUNDS = {
     "view_prune_step": (0, 0.9),  # 0 = off (the old rule)
 }
 
-# Bounded settings refused outright with a 400 that names the range, before
-# anything in the request is applied. The older keys above keep the quiet
-# drop the Settings page already reports as "rejected and reverted".
-_STRICT_BOUNDED = (
-    "paid_spend_alert_usd",
-    "rlm_worker_timeout_seconds",
-    "call_model_max_tokens",
-    "thinking_shed_step",
-    "steer_interrupt_stream_after_s",
-    "model_price_refresh_hours",
-    "view_prune_step",
-)
+# Enum settings: the accepted values. A typo would otherwise break the
+# feature quietly (a dead mic button, a bogus MCP safety level).
+_SETTING_ENUMS = {
+    "ssl_mode": ("self_signed", "custom"),
+    "push_urgency_floor": ("low", "normal", "high", "urgent"),
+    "voice_mode": ("off", "local_whisper", "remote_whisper", "model_direct", "web_speech"),
+    "voice_whisper_model": ("tiny", "base", "small", "medium", "large-v3"),
+    "mcp_default_safety": ("safe", "caution", "dangerous"),
+}
+
+# Sent verbatim to the model server, which 400s on a value it does not know.
+_REASONING_KEYS = ("reasoning_effort", "reasoning_effort_background", "reasoning_effort_tool_rounds")
 
 
-def _validate_strict_bounds(body: dict) -> None:
-    """400 on an out-of-range or non-numeric value for a _STRICT_BOUNDED key."""
+def _coerce_setting(key: str, raw, current):
+    """The value to store for ``key``, or ValueError naming what is accepted."""
     import math
 
-    for key in _STRICT_BOUNDED:
-        if key not in body:
-            continue
-        lo, hi = _SETTING_BOUNDS[key]
-        raw = body[key]
+    if key in _SETTING_ENUMS:
+        if raw not in _SETTING_ENUMS[key]:
+            raise ValueError(f"{key} must be one of {', '.join(_SETTING_ENUMS[key])}; got {raw!r}")
+        return raw
+    if key in _REASONING_KEYS:
+        from core.llm.reasoning import REASONING_EFFORTS
+
+        value = str(raw or "").strip().lower()
+        if value and value not in REASONING_EFFORTS:
+            raise ValueError(f"{key} must be empty or one of {', '.join(REASONING_EFFORTS)}; got {raw!r}")
+        return value
+    if key == "voice_language":
+        # "" (autodetect) or a 2-3 letter ISO code, normalised lowercase.
+        value = str(raw).strip().lower()
+        if value and not (value.isascii() and value.isalpha() and len(value) in (2, 3)):
+            raise ValueError(f"voice_language must be empty or a 2-3 letter language code; got {raw!r}")
+        return value
+    if isinstance(current, bool):
+        if isinstance(raw, bool):
+            return raw
+        return str(raw).lower() in ("true", "1", "yes")
+    if isinstance(current, list):
+        if not isinstance(raw, list):
+            raise ValueError(f"{key} must be a list")
+        return raw
+    if isinstance(current, dict):
+        if not isinstance(raw, dict):
+            raise ValueError(f"{key} must be an object")
+        return raw
+    if isinstance(current, (int, float)):
+        lo, hi = _SETTING_BOUNDS.get(key, (None, None))
+        span = f" from {lo} to {hi}" if lo is not None else ""
         try:
-            if isinstance(raw, bool):
+            if isinstance(raw, bool) or raw is None:
                 raise ValueError
             val = float(raw)
         except (TypeError, ValueError):
-            raise HTTPException(400, detail=f"{key} must be a number from {lo} to {hi}") from None
-        if not math.isfinite(val) or val < lo or val > hi:
-            raise HTTPException(400, detail=f"{key} must be from {lo} to {hi}; got {raw}")
-        current = getattr(settings, key, None)
-        if isinstance(current, int) and not isinstance(current, bool):
+            raise ValueError(f"{key} must be a number{span}") from None
+        if not math.isfinite(val):
+            raise ValueError(f"{key} must be a number{span}")
+        if lo is not None and (val < lo or val > hi):
+            raise ValueError(f"{key} must be from {lo} to {hi}; got {raw}")
+        if isinstance(current, int):
             if val != int(val):
-                raise HTTPException(400, detail=f"{key} must be a whole number from {lo} to {hi}; got {raw}")
-            # "8192.0" or 8192.0 is the whole number 8192: save it as such
-            # rather than letting int("8192.0") drop it later.
-            body[key] = int(val)
-        else:
-            body[key] = val
+                raise ValueError(f"{key} must be a whole number{span}; got {raw}")
+            # "8192.0" or 8192.0 is the whole number 8192.
+            return int(val)
+        return val
+    # Strings. An empty URL whose default is non-empty would break every
+    # request to it; the exempt URLs default to empty, where "" means off.
+    value = str(raw)
+    if current and value == "" and key.endswith("_url") and key not in _CLEARABLE_URL_FIELDS:
+        raise ValueError(f"{key} cannot be empty")
+    return value
 
 
 _RESTART_FIELDS = {"network_enabled", "ssl_mode", "ssl_cert_path", "ssl_key_path", "cors_origins"}
@@ -535,79 +567,24 @@ async def update_settings(body: dict):
     refused = sorted(k for k in body if k in locked)
     if refused:
         raise HTTPException(400, detail="; ".join(f"{k} {_LOCKED_NOTE}" for k in refused))
-    # Rejected outright (not skipped) before anything is applied, so a bad
-    # override never half-saves the rest of the request.
+    # Every value is checked before any is applied: one bad value refuses
+    # the whole request with a 400 that names each key and what it accepts,
+    # so a save never half-applies and a rejected value never reads as saved.
     _validate_notify_settings(body)
-    _validate_strict_bounds(body)
-    updated = []
+    pending, errors = {}, []
     for key, value in body.items():
         if key not in valid_fields:
-            continue
-        # Validate ssl_mode enum
-        if key == "ssl_mode" and value not in ("self_signed", "custom"):
-            continue
-        if key == "push_urgency_floor" and value not in ("low", "normal", "high", "urgent"):
-            continue
-        # Sent verbatim to the model server, which 400s on a value it does not
-        # know — so a typo is refused here instead of breaking every request.
-        if key in ("reasoning_effort", "reasoning_effort_background", "reasoning_effort_tool_rounds"):
-            from core.llm.reasoning import REASONING_EFFORTS
-
-            value = str(value or "").strip().lower()
-            if value and value not in REASONING_EFFORTS:
-                continue
-        # Validate voice enums — a typo'd mode would silently kill the mic button
-        if key == "voice_mode" and value not in (
-            "off",
-            "local_whisper",
-            "remote_whisper",
-            "model_direct",
-            "web_speech",
-        ):
-            continue
-        if key == "voice_whisper_model" and value not in ("tiny", "base", "small", "medium", "large-v3"):
-            continue
-        # Language hint: "" (autodetect) or a 2-3 letter ISO code, normalized
-        # lowercase — anything else would surface as a transcription failure.
-        if key == "voice_language":
-            v = str(value).strip().lower()
-            if v and not (v.isascii() and v.isalpha() and len(v) in (2, 3)):
-                continue
-            value = v
-        current = getattr(settings, key)
+            continue  # unknown or machine-only: a cached client may still send one
         try:
-            # Reject empty strings for URL fields that have non-empty defaults.
-            # The exempt set defaults to empty, so clearing one (turning remote
-            # transcription or webhook delivery off) is a legitimate edit rather
-            # than a truncated write.
-            if (
-                isinstance(current, str)
-                and current
-                and value == ""
-                and key.endswith("_url")
-                and key not in _CLEARABLE_URL_FIELDS
-            ):
-                continue
-            if isinstance(current, bool):
-                if isinstance(value, bool):
-                    setattr(settings, key, value)
-                else:
-                    setattr(settings, key, str(value).lower() in ("true", "1", "yes"))
-            elif isinstance(current, list):
-                if isinstance(value, list):
-                    setattr(settings, key, value)
-            else:
-                setattr(settings, key, type(current)(value))
-            # Bounds check for numeric settings
-            if key in _SETTING_BOUNDS:
-                lo, hi = _SETTING_BOUNDS[key]
-                val = getattr(settings, key)
-                if val < lo or val > hi:
-                    setattr(settings, key, current)  # revert
-                    continue
-            updated.append(key)
-        except (ValueError, TypeError):
-            pass
+            pending[key] = _coerce_setting(key, value, getattr(settings, key))
+        except ValueError as e:
+            errors.append(str(e))
+    if errors:
+        raise HTTPException(400, detail="; ".join(errors))
+    updated = []
+    for key, value in pending.items():
+        setattr(settings, key, value)
+        updated.append(key)
     settings.save()
 
     # If a provider URL changed, tear down the cached router so the next LLM
@@ -651,16 +628,6 @@ async def update_settings(body: dict):
                     await mgr.shutdown()
         except Exception:
             pass  # Non-critical — restart will always recover
-
-    # Validate mcp_default_safety like the other enums (a typo would stamp
-    # every future MCP tool with a bogus level).
-    if "mcp_default_safety" in updated and settings.mcp_default_safety not in (
-        "safe",
-        "caution",
-        "dangerous",
-    ):
-        settings.mcp_default_safety = "caution"
-        settings.save()
 
     restart_required = bool(_RESTART_FIELDS & set(updated))
 
