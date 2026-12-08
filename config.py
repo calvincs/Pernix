@@ -343,7 +343,8 @@ class Settings:
     # that manufactured its own failure (round_ceiling -> reflect escalate) and
     # forced the goal-continuation machinery to paper over it. Goal token/time
     # budgets and the stuck detector are the real spend guards.
-    max_tool_rounds: int = 50
+    # Raised 50 -> 500 (2026-12-08); settings_version 1 migrates a saved 50.
+    max_tool_rounds: int = 500
     # Extra full round-budgets a healthy turn may receive when it exhausts
     # max_tool_rounds mid-task (tools ran, no error, no stuck spiral). 0
     # disables. ARC-3 sweep: the cap was the binding constraint on deep work.
@@ -383,7 +384,8 @@ class Settings:
 
     # --- Tools / Shell ---
     tool_timeout: int = 300
-    shell_timeout: int = 30
+    # Raised 30 -> 600 (2026-12-08); settings_version 1 migrates a saved 30.
+    shell_timeout: int = 600
     # A user message sent mid-turn stops a bash command that has already run
     # this long, so the agent reads it now instead of after the command ends.
     # 2026-11-07 (937fd96364ba): a request to pause waited 8 minutes behind a
@@ -566,7 +568,8 @@ class Settings:
     rlm_max_depth: int = 1  # 1 = llm_query only; 2+ enables rlm_query recursion
     rlm_max_subcalls: int = 50  # sub-LLM call ledger, shared across depths
     rlm_max_concurrent_subcalls: int = 3
-    rlm_timeout_seconds: int = 900  # wall clock per run
+    # Raised 900 -> 3600 (2026-12-08); settings_version 1 migrates a saved 900.
+    rlm_timeout_seconds: int = 3600  # wall clock per run
     # Lower cap for a run started by a worker: the parent waits on the worker
     # meanwhile. The run's timeout is min(rlm_timeout_seconds, this).
     rlm_worker_timeout_seconds: int = 900
@@ -716,8 +719,10 @@ class Settings:
     # Only reproducible things are swept; work products never are. 0 turns
     # each rule off.
     # Other top-level scratch folders tools leave behind (comma-separated
-    # names), aged out like tmp/ but on their own, longer window.
-    workspace_scratch_dirs: str = "obscura-tmp"
+    # names), aged out like tmp/ but on their own, longer window. Empty for a
+    # fresh install; deliberately not in _DEFAULT_MIGRATIONS, so an existing
+    # install keeps the list it saved.
+    workspace_scratch_dirs: str = ""
     workspace_scratch_retention_days: int = 14
     # Virtualenvs nested inside workspace projects (e.g. summaries/<id>/.venv-diar),
     # never the workspace's own top-level .venv.
