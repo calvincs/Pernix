@@ -99,3 +99,18 @@ def test_notification_area_blurbs_match_the_registry():
     assert '"dream.secrets_found"' in notices and "credential-like" in labels
     assert '"system.push_rejected"' in notices and "rejected push" in labels
     assert '"system.workspace_large"' in notices and "storage size" in labels
+
+
+# U8: every {"tab": ...} link core/ passes to notify() has a bell target.
+def test_every_notice_tab_link_has_a_target():
+    bell = _src("static/js/components/notification-bell.js")
+    m = re.search(r"const TAB_TARGETS = \{(.*?)\n\};", bell, re.S)
+    assert m
+    targets = set(re.findall(r"^\s*(\w+): \{", m.group(1), re.M))
+    tabs = set()
+    for p in (ROOT / "core").rglob("*.py"):
+        tabs |= set(re.findall(r'"kind": "tab", "tab": "(\w+)"', p.read_text("utf-8")))
+    assert "spaces" in tabs
+    assert tabs <= targets, tabs - targets
+    assert "focusSuggestedSpaces" in m.group(1)
+    assert "export function focusSuggestedSpaces" in _src("static/js/components/sidebar.js")
