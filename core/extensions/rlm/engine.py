@@ -305,7 +305,7 @@ class RLMEngine:
             child.start()
             if self._on_child_spawn is not None and child.popen is not None:
                 self._on_child_spawn(child.popen)
-            child.load_context(self.staged)
+            child.load_context(self.staged, hard_deadline=clock.hard_deadline())
             result = self._loop(child, broker, clock, start)
         except RLMTimeout as e:
             result = self._salvage("timeout", e, start)

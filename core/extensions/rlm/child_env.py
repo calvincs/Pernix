@@ -285,8 +285,12 @@ class ChildREPL:
             self.cleanup()
             raise RLMChildDied(f"child REPL failed to start: {e}") from e
 
-    def load_context(self, staged: StagedContext) -> int:
+    def load_context(self, staged: StagedContext, *, hard_deadline: float | None = None) -> int:
+        """Load the staged context. `hard_deadline` (monotonic) is the run's
+        hard end; the child's sub-call stubs wait until then plus slack."""
         frame = {"type": "load_context", "items": staged.items, "extra_vars": staged.extra_vars}
+        if hard_deadline is not None:
+            frame["hard_deadline_in"] = max(0.0, hard_deadline - time.monotonic())
         reply = self._roundtrip(frame, deadline=time.monotonic() + LOAD_TIMEOUT)
         if not reply.get("ok"):
             raise RLMChildDied(f"context load failed in child: {reply.get('error')}")

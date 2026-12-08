@@ -71,8 +71,14 @@ def _recv_exact(sock, n):
 
 # Parent enforces its own (shorter) deadlines and always answers, even if only
 # with an error frame; these exist so a vanished parent can't hang us forever.
-_LLM_STUB_TIMEOUT = 900.0
-_RLM_STUB_TIMEOUT = 3900.0
+# The parent sends the run's hard deadline with load_context (as seconds from
+# now: the two processes need not share a clock origin), and each stub then
+# waits that long plus _STUB_SLACK_S, so a long nested run is never abandoned
+# by its stub. The constants are the fallback when no deadline was sent: the
+# longest run clock plus the largest queue credit plus slack.
+_STUB_SLACK_S = 60.0
+_LLM_STUB_TIMEOUT = 14400.0 + 3600.0 + 300.0
+_RLM_STUB_TIMEOUT = 14400.0 + 3600.0 + 300.0
 
 # Cap on the answer["content"] draft shipped back with each exec_result, so a
 # runaway draft can't blow up the result frame.
@@ -206,6 +212,9 @@ class ChildREPLRunner:
     def __init__(self, llm_sock_path: str, scaffold: str = "rlm"):
         self._llm_sock_path = llm_sock_path
         self._final_answer = None
+        # Monotonic time (this process) at which the parent's run ends; None
+        # until load_context tells us.
+        self._hard_deadline = None
         # "rlm" installs the sub-LLM stubs + answer dict; "plain" (session
         # kernels, adaptation plan 2a) omits them — there is no broker socket
         # to dial, and the stubs would hang against it. The restricted
@@ -231,6 +240,13 @@ class ChildREPLRunner:
 
     # ---- sub-LLM stubs (brokered to the parent; no credentials here) ----
 
+    def _stub_timeout(self, fallback: float) -> float:
+        """How long a stub waits on the parent: the run's remaining time plus
+        slack once the parent has sent its deadline, else the fallback."""
+        if self._hard_deadline is None:
+            return fallback
+        return max(0.0, self._hard_deadline - time.monotonic()) + _STUB_SLACK_S
+
     def _broker(self, payload: dict, timeout: float) -> dict:
         with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as s:
             s.settimeout(timeout)
@@ -240,7 +256,9 @@ class ChildREPLRunner:
 
     def _llm_query(self, prompt, model=None):
         try:
-            reply = self._broker({"type": "llm", "prompt": str(prompt), "model": model}, _LLM_STUB_TIMEOUT)
+            reply = self._broker(
+                {"type": "llm", "prompt": str(prompt), "model": model}, self._stub_timeout(_LLM_STUB_TIMEOUT)
+            )
             return reply.get("response") if reply.get("ok") else f"Error: {reply.get('error')}"
         except Exception as e:
             return f"Error: LM query failed - {e}"
@@ -248,7 +266,9 @@ class ChildREPLRunner:
     def _llm_query_batched(self, prompts, model=None):
         prompts = [str(p) for p in prompts]
         try:
-            reply = self._broker({"type": "llm_batched", "prompts": prompts, "model": model}, _LLM_STUB_TIMEOUT)
+            reply = self._broker(
+                {"type": "llm_batched", "prompts": prompts, "model": model}, self._stub_timeout(_LLM_STUB_TIMEOUT)
+            )
             if reply.get("ok"):
                 return reply.get("responses")
             return [f"Error: {reply.get('error')}"] * len(prompts)
@@ -257,7 +277,9 @@ class ChildREPLRunner:
 
     def _rlm_query(self, prompt, model=None):
         try:
-            reply = self._broker({"type": "rlm", "prompt": str(prompt), "model": model}, _RLM_STUB_TIMEOUT)
+            reply = self._broker(
+                {"type": "rlm", "prompt": str(prompt), "model": model}, self._stub_timeout(_RLM_STUB_TIMEOUT)
+            )
             return reply.get("response") if reply.get("ok") else f"Error: {reply.get('error')}"
         except Exception as e:
             return f"Error: RLM query failed - {e}"
@@ -265,7 +287,9 @@ class ChildREPLRunner:
     def _rlm_query_batched(self, prompts, model=None):
         prompts = [str(p) for p in prompts]
         try:
-            reply = self._broker({"type": "rlm_batched", "prompts": prompts, "model": model}, _RLM_STUB_TIMEOUT)
+            reply = self._broker(
+                {"type": "rlm_batched", "prompts": prompts, "model": model}, self._stub_timeout(_RLM_STUB_TIMEOUT)
+            )
             if reply.get("ok"):
                 return reply.get("responses")
             return [f"Error: {reply.get('error')}"] * len(prompts)
@@ -307,6 +331,9 @@ class ChildREPLRunner:
     # ---- frame handlers ----
 
     def load_context(self, frame: dict) -> dict:
+        hard_in = frame.get("hard_deadline_in")
+        if isinstance(hard_in, (int, float)) and not isinstance(hard_in, bool):
+            self._hard_deadline = time.monotonic() + max(0.0, float(hard_in))
         try:
             total = 0
             for item in frame.get("items", []):
