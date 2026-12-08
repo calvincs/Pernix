@@ -50,6 +50,7 @@ def turn(monkeypatch):
     monkeypatch.setenv("OPENROUTER_API_KEY", "test-key")
     monkeypatch.setattr("config.settings.llm_model", PRIMARY)
     monkeypatch.setattr("config.settings.fallback_model", FALLBACK)
+    monkeypatch.setattr("config.settings.auto_backup_failover", True)
     monkeypatch.setattr("config.settings.max_tool_rounds", 10)
     monkeypatch.setattr("config.settings.context_auto", True)
 

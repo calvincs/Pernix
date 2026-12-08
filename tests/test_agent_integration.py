@@ -459,6 +459,7 @@ async def test_fallback_sticky_across_rounds(monkeypatch):
     monkeypatch.setenv("OPENROUTER_API_KEY", "test-key-for-fallback-test")
     monkeypatch.setattr("config.settings.llm_model", "vendor/primary-model")
     monkeypatch.setattr("config.settings.fallback_model", "local-fallback")
+    monkeypatch.setattr("config.settings.auto_backup_failover", True)
     monkeypatch.setattr("config.settings.max_tool_rounds", 10)
 
     # Track every (model, attempt_type) call to verify fallback stickiness.
@@ -546,6 +547,7 @@ async def test_fallback_fires_on_same_provider(monkeypatch):
 
     monkeypatch.setattr("config.settings.llm_model", "local-primary")
     monkeypatch.setattr("config.settings.fallback_model", "local-fallback")
+    monkeypatch.setattr("config.settings.auto_backup_failover", True)
 
     models_called: list[str] = []
 

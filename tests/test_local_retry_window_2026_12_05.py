@@ -61,6 +61,7 @@ def _install_clock(monkeypatch, module, clock: _Clock, sleep=None):
 def clock(monkeypatch):
     monkeypatch.setattr("config.settings.local_llm_retry_window_s", WINDOW)
     monkeypatch.setattr("config.settings.fallback_model", BACKUP)
+    monkeypatch.setattr("config.settings.auto_backup_failover", True)
     c = _Clock()
     _install_clock(monkeypatch, stream_ladder, c)
     _install_clock(monkeypatch, router_mod, c)

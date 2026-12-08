@@ -42,6 +42,7 @@ from core.llm.errors import FailoverError, FailoverReason, classify_http_error
 from core.llm.router import (
     LOCAL_STREAM_BREAK_MARKERS,
     OPENAI_FORMAT_PROVIDERS,
+    auto_backup_enabled,
     local_retry_backoff,
     local_retry_window_s,
 )
@@ -603,7 +604,9 @@ async def stream_with_failover(
         # (model-specific failures, per-model rate buckets). Requiring a
         # different provider meant an Ollama-primary/Ollama-fallback config
         # silently had no failover at all.
-        fallback = settings.fallback_model
+        # Only when the user turned automatic failover on; otherwise the
+        # error goes back to the turn after the same-model retries above.
+        fallback = settings.fallback_model if auto_backup_enabled() else ""
         if fallback and not tried_fallback and fallback != current_model:
             _blocked = _quota_block_remaining(fallback)
             if _blocked > 0:

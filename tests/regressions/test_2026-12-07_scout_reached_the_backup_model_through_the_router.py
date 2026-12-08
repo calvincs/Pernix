@@ -38,6 +38,7 @@ def _router(primary_steps):
 @pytest.fixture(autouse=True)
 def _backup_configured(monkeypatch):
     monkeypatch.setattr(settings, "fallback_model", BACKUP)
+    monkeypatch.setattr(settings, "auto_backup_failover", True)
     monkeypatch.setattr(settings, "local_llm_retry_window_s", 0)
 
 

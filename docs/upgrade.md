@@ -585,7 +585,7 @@ The Explorer's Capabilities → Skills tab already points at the new paths; only
 |---|---|---|
 | Primary | `llm_model` | agent turns + compaction, reflect, eval, RLM root |
 | Background | `background_model` | scout, titles, distill, snooze, dream, RLM sub-calls |
-| Backup | `fallback_model` | any Primary or Background call that fails |
+| Backup | `fallback_model` | any Primary or Background call that fails (from 3.5.2, only with `auto_backup_failover` on) |
 
 **What to do:** if you had a distinct `scout_model`, copy it to `background_model` before or after upgrading. Everything else folds into `llm_model` and needs no action. Stale keys left in `data/settings.json` are ignored rather than erroring, so an un-migrated file still boots — it just runs scout on your Primary model until you set `background_model`. Nothing in the UI references the removed keys any more.
 

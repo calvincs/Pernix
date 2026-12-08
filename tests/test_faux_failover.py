@@ -60,6 +60,7 @@ async def test_429_reaches_a_tool_capable_backup_with_its_tools(monkeypatch):
     Stripping both is how a turn that needed a tool came back as prose and the
     agent loop read the empty tool-call list as a finished task."""
     monkeypatch.setattr("config.settings.fallback_model", LOCAL_BACKUP)
+    monkeypatch.setattr("config.settings.auto_backup_failover", True)
     router, remote, local = _router_with_fauxes(
         [raise_status(429, "rate limited")],
         infos={LOCAL_BACKUP: ModelInfo(id=LOCAL_BACKUP, provider="ollama", context_length=32_000)},
@@ -87,6 +88,7 @@ async def test_a_remote_backup_is_served_by_its_own_provider(monkeypatch):
     waits on that provider's semaphore — it does not go to Ollama because
     Ollama is where the fallback code happened to be written."""
     monkeypatch.setattr("config.settings.fallback_model", REMOTE_BACKUP)
+    monkeypatch.setattr("config.settings.auto_backup_failover", True)
     router, remote, local = _router_with_fauxes([raise_status(429, "rate limited")])
 
     resp = await router.chat([{"role": "user", "content": "hi"}], model=PRIMARY)
@@ -119,6 +121,7 @@ async def test_a_vision_backup_keeps_the_images_a_text_backup_loses_them(monkeyp
     ]
 
     monkeypatch.setattr("config.settings.fallback_model", REMOTE_BACKUP)
+    monkeypatch.setattr("config.settings.auto_backup_failover", True)
     router, _remote, _local = _router_with_fauxes([raise_status(429, "rate limited")], infos={REMOTE_BACKUP: seeing})
     await router.chat(list(messages), model=PRIMARY)
     kept = router._openai.chat_calls[0]["messages"][0]["content"]
@@ -126,6 +129,7 @@ async def test_a_vision_backup_keeps_the_images_a_text_backup_loses_them(monkeyp
     assert "_kind" not in kept[1], "our own bookkeeping does not go on the wire"
 
     monkeypatch.setattr("config.settings.fallback_model", LOCAL_BACKUP)
+    monkeypatch.setattr("config.settings.auto_backup_failover", True)
     router, _remote, local = _router_with_fauxes([raise_status(429, "rate limited")], infos={LOCAL_BACKUP: blind})
     await router.chat(list(messages), model=PRIMARY)
     assert local.chat_calls[0]["messages"][0]["content"] == "what is this\n[image omitted]"
@@ -138,6 +142,7 @@ async def test_a_tool_less_backup_surfaces_the_primary_error_instead(monkeypatch
     that needed tools is indistinguishable, to every caller, from a finished
     task."""
     monkeypatch.setattr("config.settings.fallback_model", LOCAL_BACKUP)
+    monkeypatch.setattr("config.settings.auto_backup_failover", True)
     router, remote, local = _router_with_fauxes(
         [raise_status(429, "rate limited")],
         infos={LOCAL_BACKUP: ModelInfo(id=LOCAL_BACKUP, provider="ollama", context_length=8_000, supports_tools=False)},
@@ -167,6 +172,7 @@ async def test_the_backup_gets_an_output_cap_derived_for_itself(monkeypatch):
     before the router is reached). Handing a 32k reservation to a backup that
     tops out at 4k is a 400 the caller never asked for."""
     monkeypatch.setattr("config.settings.fallback_model", LOCAL_BACKUP)
+    monkeypatch.setattr("config.settings.auto_backup_failover", True)
     monkeypatch.setattr("config.settings.context_auto", True)
     monkeypatch.setattr("config.settings.max_tokens", 32_000)
     router, _remote, local = _router_with_fauxes(
@@ -196,6 +202,7 @@ async def test_a_backup_equal_to_the_primary_is_not_a_failover(monkeypatch):
     is a retry wearing a failover's clothes — and it spends the one fallback
     the caller had."""
     monkeypatch.setattr("config.settings.fallback_model", PRIMARY)
+    monkeypatch.setattr("config.settings.auto_backup_failover", True)
     router, remote, local = _router_with_fauxes([raise_status(429, "rate limited")])
 
     with pytest.raises(FailoverError):
@@ -212,6 +219,7 @@ async def test_500_does_not_fall_back(monkeypatch):
     from core.llm.errors import FailoverError, FailoverReason
 
     monkeypatch.setattr("config.settings.fallback_model", LOCAL_BACKUP)
+    monkeypatch.setattr("config.settings.auto_backup_failover", True)
     router, remote, local = _router_with_fauxes([raise_status(401, "bad key")])
 
     with pytest.raises(FailoverError) as exc:
@@ -226,6 +234,7 @@ async def test_ollama_errors_never_fall_back(monkeypatch):
     import httpx
 
     monkeypatch.setattr("config.settings.fallback_model", LOCAL_BACKUP)
+    monkeypatch.setattr("config.settings.auto_backup_failover", True)
     router, remote, local = _router_with_fauxes([], ollama_steps=[raise_status(429, "busy")])
 
     with pytest.raises(Exception):
@@ -297,6 +306,7 @@ async def test_semaphores_released_after_fallback(monkeypatch):
     """The remote slot is released before the fallback acquires Ollama's —
     and both end fully available."""
     monkeypatch.setattr("config.settings.fallback_model", LOCAL_BACKUP)
+    monkeypatch.setattr("config.settings.auto_backup_failover", True)
     router, remote, local = _router_with_fauxes([raise_status(429, "rate limited")])
 
     await router.chat([{"role": "user", "content": "hi"}], model=PRIMARY)

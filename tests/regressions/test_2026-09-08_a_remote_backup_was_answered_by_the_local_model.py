@@ -81,6 +81,7 @@ async def test_a_remote_backup_is_called_on_its_own_provider(monkeypatch):
     """The whole finding in one assertion: the model the operator configured
     is the model that gets called, at the provider that owns it."""
     monkeypatch.setattr("config.settings.fallback_model", REMOTE_BACKUP)
+    monkeypatch.setattr("config.settings.auto_backup_failover", True)
     router = _router([raise_status(429, "rate limited")], backup_steps=[respond("backup answered")])
 
     resp = await router.chat([{"role": "user", "content": "hi"}], model=PRIMARY)
@@ -97,6 +98,7 @@ async def test_the_backups_own_semaphore_is_the_one_that_is_held(monkeypatch):
     the remote's limit was never enforced and the local queue was crowded by
     work that never ran there."""
     monkeypatch.setattr("config.settings.fallback_model", REMOTE_BACKUP)
+    monkeypatch.setattr("config.settings.auto_backup_failover", True)
     router = _router([raise_status(429, "rate limited")])
     seen: dict[str, int] = {}
 
@@ -122,6 +124,7 @@ async def test_a_tool_requiring_request_does_not_come_back_as_a_finished_answer(
     model is done'. A capable backup keeps the tools; an incapable one is not
     allowed to answer at all."""
     monkeypatch.setattr("config.settings.fallback_model", REMOTE_BACKUP)
+    monkeypatch.setattr("config.settings.auto_backup_failover", True)
     capable = {REMOTE_BACKUP: ModelInfo(id=REMOTE_BACKUP, provider="openai", context_length=128_000)}
     router = _router([raise_status(429, "rate limited")], infos=capable)
 
@@ -145,6 +148,7 @@ async def test_the_backup_is_not_handed_the_primarys_output_reservation(monkeypa
     the fallback overwrote only `model` — so a 32,000-token reservation
     computed for a large remote followed the request onto a small backup."""
     monkeypatch.setattr("config.settings.fallback_model", LOCAL_BACKUP)
+    monkeypatch.setattr("config.settings.auto_backup_failover", True)
     monkeypatch.setattr("config.settings.context_auto", True)
     monkeypatch.setattr("config.settings.max_tokens", 32_000)
     small = {LOCAL_BACKUP: ModelInfo(id=LOCAL_BACKUP, provider="ollama", context_length=32_000, max_output_tokens=4096)}
@@ -160,6 +164,7 @@ async def test_a_failed_backup_is_not_retried_by_the_layer_above(monkeypatch):
     raises. With the router silently trying the backup first, one bad minute
     on the backup was paid for twice."""
     monkeypatch.setattr("config.settings.fallback_model", REMOTE_BACKUP)
+    monkeypatch.setattr("config.settings.auto_backup_failover", True)
     router = _router(
         [raise_status(429, "rate limited")],
         backup_steps=[raise_status(503, "backup down"), raise_status(503, "backup down again")],
@@ -202,6 +207,7 @@ async def test_the_ladder_learns_which_model_answered(monkeypatch):
     turn reported — and persisted on the assistant row — named a model that had
     not produced a single token of it."""
     monkeypatch.setattr("config.settings.fallback_model", LOCAL_BACKUP)
+    monkeypatch.setattr("config.settings.auto_backup_failover", True)
     router = _router([raise_status(429, "rate limited")], ollama_steps=[stream_tokens("local answer")])
     outcome, events = await _run_ladder(_client(router), tools=TOOLS)
 
@@ -219,6 +225,7 @@ async def test_usage_is_booked_against_the_model_that_actually_served_it(monkeyp
     """Verified on real rows: a local answer recorded under vendor/big-model /
     openrouter, priced from the primary's rate card."""
     monkeypatch.setattr("config.settings.fallback_model", LOCAL_BACKUP)
+    monkeypatch.setattr("config.settings.auto_backup_failover", True)
     monkeypatch.setattr("config.settings.model_prices", {PRIMARY: {"in": 3.0, "out": 15.0}})
     usage = TokenUsage(prompt_tokens=1000, completion_tokens=500, total_tokens=1500)
     router = _router([raise_status(429, "rate limited")], ollama_steps=[stream_tokens("local", usage=usage)])
@@ -241,6 +248,7 @@ async def test_a_partial_stream_is_still_never_restarted(monkeypatch):
     the stream it already opened rather than raising into a caller that would
     treat it as a request that never ran."""
     monkeypatch.setattr("config.settings.fallback_model", LOCAL_BACKUP)
+    monkeypatch.setattr("config.settings.auto_backup_failover", True)
     router = _router([stream_then_raise(["half an "], 429, "rate limited")])
 
     events = [e async for e in router.chat_stream([{"role": "user", "content": "hi"}], model=PRIMARY)]
@@ -257,6 +265,7 @@ async def test_the_stream_fails_over_exactly_once(monkeypatch):
     router out of that business, a backup that also fails ends the ladder
     instead of starting another round of substitutions."""
     monkeypatch.setattr("config.settings.fallback_model", LOCAL_BACKUP)
+    monkeypatch.setattr("config.settings.auto_backup_failover", True)
     router = _router(
         [raise_status(429, "rate limited")],
         ollama_steps=[raise_status(429, "backup rate limited")],

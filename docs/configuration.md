@@ -33,7 +33,8 @@ These are the most important settings to configure before first use.
 |---|---|---|
 | `llm_base_url` | `http://localhost:11434/v1` | Base URL for the primary LLM provider. Points to Ollama by default. Change to any OpenAI-compatible endpoint. |
 | `llm_model` | *(empty)* | **Required. Primary** role — agent turns, plus every quality-critical call: compaction summaries and the RLM root. Set this before your first session. |
-| `fallback_model` | *(empty)* | **Backup** role — used whenever a Primary *or* Background call fails: provider failover, agent-loop stream failover, scout's last resort, and the one-shot retry wrapped around every non-streaming call. A different model on the **same** provider counts, so an all-Ollama setup still gets failover. Empty disables failover entirely. |
+| `fallback_model` | *(empty)* | **Backup** role — the model that answers a failed Primary or Background call, and only while `auto_backup_failover` is on. A different model on the **same** provider counts. Empty means there is no Backup. |
+| `auto_backup_failover` | `false` | Automatic failover to the Backup model. **Off** (default): a failed call is retried on the model that was asked for, and if it still fails the error is shown in the turn; no other model is called. **On**: a call that still fails after those retries is answered by `fallback_model` (provider failover, agent-loop stream failover, and the one-shot retry around compaction, titles and space suggestions). The scout never uses the Backup model, whatever this says. An explicit choice, such as `call_model`'s `fallback_model` argument or picking a model for a session, works either way. Settings → Models. |
 | `background_model` | *(empty)* | **Background** role — the fast/offline tier: scout planning, session auto-titling, memory distillation and ingest, refine input prep, LLM-backed Snooze activities, Dream, and RLM sub-calls. Quality-critical calls (compaction) run on Primary instead. Empty falls back to `llm_model`. |
 | `llm_max_concurrent` | `1` | Maximum simultaneous requests to Ollama. Increase only if your hardware supports parallel inference. |
 | `llm_session_timeout` | `0` | Wall-clock cap, in seconds, on one turn's LLM use. `0` (the default) means unlimited; long jobs are bounded by the stuck detector, `max_tool_rounds` and the Stop button instead. Set a number to cap every turn. |
@@ -74,7 +75,7 @@ See [deployment/llm-providers.md](deployment/llm-providers.md) for setup walkthr
 
 ### How Model Resolution Works
 
-Pernix can use Ollama, OpenRouter, and the OpenAI provider at the same time. Slash-less model names route to Ollama by default; names listed in `openai_models` route to the OpenAI provider first (the whitelist wins before the heuristic); slugged `org/model` names go to OpenRouter. When two providers offer the same name, **Ollama wins by default** (local, free, lower latency) — the `openrouter_models` / `openai_models` whitelists are the explicit overrides. Rate-limited or overloaded cloud calls fall back to the local `fallback_model` regardless of which cloud provider they started on.
+Pernix can use Ollama, OpenRouter, and the OpenAI provider at the same time. Slash-less model names route to Ollama by default; names listed in `openai_models` route to the OpenAI provider first (the whitelist wins before the heuristic); slugged `org/model` names go to OpenRouter. When two providers offer the same name, **Ollama wins by default** (local, free, lower latency) — the `openrouter_models` / `openai_models` whitelists are the explicit overrides. With `auto_backup_failover` on, rate-limited or overloaded cloud calls fall back to `fallback_model` regardless of which cloud provider they started on; it is off by default.
 
 ---
 

@@ -259,6 +259,7 @@ async def test_a_failover_is_always_shown_and_the_model_is_not_changed_for_it(mo
     monkeypatch.setattr(settings, "llm_base_url", "http://localhost:11434/v1")
     monkeypatch.setattr(settings, "openrouter_base_url", "https://api.example.com/v1")
     monkeypatch.setattr(settings, "fallback_model", "backup-model")
+    monkeypatch.setattr(settings, "auto_backup_failover", True)
     sid = _incognito_session()
     client = _FakeClient([_FAIL, _OK], {"main-model": "ollama", "backup-model": "openrouter"})
     out = await _ladder(client, sid)
@@ -272,6 +273,7 @@ async def test_a_failover_is_always_shown_and_the_model_is_not_changed_for_it(mo
 async def test_a_failover_to_this_machine_is_still_shown(monkeypatch):
     monkeypatch.setattr(settings, "llm_base_url", "http://localhost:11434/v1")
     monkeypatch.setattr(settings, "fallback_model", "backup-model")
+    monkeypatch.setattr(settings, "auto_backup_failover", True)
     sid = _incognito_session()
     client = _FakeClient([_FAIL, _OK], {"main-model": "ollama", "backup-model": "ollama"})
     await _ladder(client, sid)
@@ -563,6 +565,7 @@ async def test_the_privacy_endpoint_lists_where_each_endpoint_runs(monkeypatch, 
     monkeypatch.setattr(settings, "llm_model", "main-model")
     monkeypatch.setattr(settings, "background_model", "small-model")
     monkeypatch.setattr(settings, "fallback_model", "backup-model")
+    monkeypatch.setattr(settings, "auto_backup_failover", True)
     monkeypatch.setattr(settings, "openai_base_url", "http://10.0.0.5:8000/v1")
     monkeypatch.setattr(settings, "llm_base_url", "http://localhost:11434/v1")
     monkeypatch.setattr(settings, "openrouter_base_url", "https://api.example.com/v1")

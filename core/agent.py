@@ -4127,6 +4127,13 @@ async def _handle_stuck_signals(
     return "stop", nudges_used
 
 
+def _ladder_words() -> str:
+    """What the stream ladder tried, for the error notice."""
+    from core.llm.router import auto_backup_enabled
+
+    return "retries and the Backup model" if auto_backup_enabled() else "retries on the same model"
+
+
 async def _end_turn_on_stream_error(
     *,
     session: AgentSession,
@@ -4215,7 +4222,7 @@ async def _end_turn_on_stream_error(
             "sessions.stream_error",
             f"{title}: turn ended on a stream error",
             (
-                f"The LLM stream failed after retries and fallback: {error[:300]} — "
+                f"The LLM stream failed after {_ladder_words()}: {error[:300]} — "
                 "the turn's partial work is in the transcript, but it was not graded "
                 "(reflect skips errored turns). Reply in the session to resume."
             ),

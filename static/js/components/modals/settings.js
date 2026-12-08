@@ -544,7 +544,15 @@ const MODEL_SELECT_FIELDS = [
     // RLM sub-calls); Backup = used when Primary or Background fail.
     { key: 'llm_model', label: 'Primary Model', type: 'model-select' },
     { key: 'background_model', label: 'Background Model (scout/titles/idle work; empty = Primary)', type: 'model-select', allowEmpty: true },
-    { key: 'fallback_model', label: 'Backup Model (used when Primary or Background fail)', type: 'model-select', allowEmpty: true },
+    { key: 'fallback_model', label: 'Backup Model (used only when automatic failover is on)', type: 'model-select', allowEmpty: true },
+    {
+        key: 'auto_backup_failover',
+        label: 'Switch to the Backup Model Automatically When a Call Fails',
+        type: 'bool',
+        hint: 'Off: a failed call is retried on the same model, and if it still fails you see the error. '
+            + 'On: a call that still fails after those retries is answered by the Backup model, which may be a paid one. '
+            + 'The scout never uses the Backup model. Picking a model yourself is not affected.',
+    },
     // Free text, not model-select: embedding models (nomic-embed-text, ...)
     // don't appear in the chat-model dropdown. Empty = lexical search only.
     { key: 'embedding_model', label: 'Embedding Model (Ollama; empty = lexical search only)', type: 'text' },
@@ -1278,7 +1286,7 @@ function _refreshValidationUI() {
 function _rebuildModelSelects() {
     const allFields = [
         ...SECTIONS.flatMap(s => s.fields.filter(f => f.type === 'model-select')),
-        ...MODEL_SELECT_FIELDS,
+        ...MODEL_SELECT_FIELDS.filter(f => f.type === 'model-select'),
     ];
     for (const field of allFields) {
         const existing = document.getElementById(`setting-${field.key}`);
@@ -1375,8 +1383,9 @@ function collectChanges() {
     for (const field of MODEL_SELECT_FIELDS) {
         const input = document.getElementById(`setting-${field.key}`);
         if (!input) continue;
-        if (input.value !== _original[field.key]) {
-            changes[field.key] = input.value;
+        const value = field.type === 'bool' ? input.checked : input.value;
+        if (value !== (field.type === 'bool' ? !!_original[field.key] : _original[field.key])) {
+            changes[field.key] = value;
         }
     }
 
@@ -1529,7 +1538,7 @@ function buildModelsTab() {
     const selectFields = MODEL_SELECT_FIELDS.map(f => buildField(f, _original[f.key]));
     const selectSection = el('div', { class: 'settings-section' }, [
         el('h3', {}, [text('Model Roles')]),
-        el('p', { class: 'or-hint' }, [text('Primary handles conversations and every quality-critical call (compaction summaries, reflect verdicts, eval). Background is the fast/offline tier: scout planning, titles, memory distillation, idle-time work, and RLM sub-calls. Backup is used whenever a Primary or Background call fails. Any configured provider works for any role.')]),
+        el('p', { class: 'or-hint' }, [text('Primary handles conversations and every quality-critical call (compaction summaries, reflect verdicts, eval). Background is the fast/offline tier: scout planning, titles, memory distillation, idle-time work, and RLM sub-calls. Backup answers a call that still fails after its retries, and only when automatic failover is switched on below; it is off by default. Any configured provider works for any role.')]),
         ...selectFields,
     ]);
 

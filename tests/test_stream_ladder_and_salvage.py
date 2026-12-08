@@ -168,6 +168,7 @@ async def test_ladder_falls_back_once_then_reports(monkeypatch):
     from db import models as db
 
     monkeypatch.setattr("config.settings.fallback_model", "other/model")
+    monkeypatch.setattr("config.settings.auto_backup_failover", True)
     sid = db.create_session(title="ladder-fb")
     client = _FakeClient(
         [
@@ -205,6 +206,7 @@ async def test_ladder_surfaces_context_overflow_instead_of_retrying(monkeypatch)
     from db import models as db
 
     monkeypatch.setattr("config.settings.fallback_model", "other/model")
+    monkeypatch.setattr("config.settings.auto_backup_failover", True)
     sid = db.create_session(title="ladder-overflow")
 
     class _Overflowing(_FakeClient):
@@ -231,6 +233,7 @@ async def test_route_provenance_survives_sticky_round_and_final_answer(monkeypat
     from db.database import connect_sessions
 
     monkeypatch.setattr("config.settings.fallback_model", "paid")
+    monkeypatch.setattr("config.settings.auto_backup_failover", True)
     sid = db.create_session()
     usage = [
         StreamEvent(type=StreamEventType.USAGE, usage=TokenUsage(10, 5, 15)),

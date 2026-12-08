@@ -37,7 +37,7 @@ Read the [change summary](docs/changelog.md#v351--2026-12-05),
 - **Native OpenAI & OpenAI-compatible servers** — point `openai_base_url` at api.openai.com, vLLM, LM Studio, or a llama.cpp server; key via `OPENAI_API_KEY`
 - **Automatic fallback** — if a call fails or a cloud provider hits a rate limit, Pernix retries on your backup model; it can cross providers (OpenRouter → local Ollama) or just swap models within the same provider
 - **Prompt caching** — cache breakpoints for Anthropic models via OpenRouter (on by default); cache hit rates show in the session cost tooltip
-- **Three model roles** — **Primary** (`llm_model`) handles your conversation and every quality-critical call (compaction summaries, the RLM root); **Background** (`background_model`) runs the cheap/offline tier (scout, auto-titling, memory distillation, idle work); **Backup** (`fallback_model`) catches failures from either. Plus an optional embedding model for semantic recall, and per-request overrides for workers
+- **Three model roles** — **Primary** (`llm_model`) handles your conversation and every quality-critical call (compaction summaries, the RLM root); **Background** (`background_model`) runs the cheap/offline tier (scout, auto-titling, memory distillation, idle work); **Backup** (`fallback_model`) can answer a call that fails on either, once you switch automatic failover on (`auto_backup_failover`, off by default). Plus an optional embedding model for semantic recall, and per-request overrides for workers
 
 ### Agent Capabilities
 - **Persistent memory** — the agent remembers facts, decisions, and lessons across sessions using a full-text-searchable collection of markdown files
@@ -165,7 +165,7 @@ Full routing rules and walkthroughs: [docs/deployment/llm-providers.md](docs/dep
 
 ### Using Both Simultaneously
 
-Pernix can use Ollama, OpenRouter, and the OpenAI provider at the same time. You can use a cloud model as your Primary (`llm_model`) and a local Ollama model as your Backup (`fallback_model`) — if OpenRouter is rate-limited, Pernix switches to Ollama automatically. Backup doesn't have to cross providers, though: a second Ollama model is a perfectly good backup for an Ollama primary, and failover still works.
+Pernix can use Ollama, OpenRouter, and the OpenAI provider at the same time. You can use a cloud model as your Primary (`llm_model`) and a local Ollama model as your Backup (`fallback_model`) — with `auto_backup_failover` switched on, a call that still fails after its retries is answered by the Backup. It is off by default, so a failed call shows its error and no other model is called. Backup doesn't have to cross providers: a second Ollama model is a perfectly good backup for an Ollama primary.
 
 When both providers have a model with the same name, Ollama wins (local, free, lower latency). To use the OpenRouter version of a model, add it explicitly to `OPENROUTER_MODELS` in your `.env`.
 

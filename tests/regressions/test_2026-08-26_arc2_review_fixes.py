@@ -85,6 +85,7 @@ async def test_budget_exhaustion_does_not_fail_over(monkeypatch):
     from db import models as db
 
     monkeypatch.setattr("config.settings.fallback_model", "other/model")
+    monkeypatch.setattr("config.settings.auto_backup_failover", True)
     sid = db.create_session(title="budget-no-failover")
     client = _FakeClient([[StreamEvent(type=StreamEventType.ERROR, error=BUDGET_ERR)]])
     out = await _run_ladder(client, sid)
@@ -97,6 +98,7 @@ async def test_quota_capped_fallback_is_skipped_within_cooldown(monkeypatch):
     from db import models as db
 
     monkeypatch.setattr("config.settings.fallback_model", "other/model")
+    monkeypatch.setattr("config.settings.auto_backup_failover", True)
     sid = db.create_session(title="quota-breaker")
 
     # Run 1: primary dies (non-retryable), fallback dies on its daily cap.

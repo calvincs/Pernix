@@ -18,7 +18,7 @@ Either. Or both at once.
 
 - **Just Ollama:** local-only, no API key needed, runs on your hardware.
 - **Just OpenRouter:** cloud frontier models (Claude, GPT, Gemini, Grok), single API key.
-- **Both:** use a cloud model as `llm_model` and an Ollama model as `fallback_model` — if OpenRouter is rate-limited or down, Pernix transparently switches.
+- **Both:** use a cloud model as `llm_model` and an Ollama model as `fallback_model` and turn `auto_backup_failover` on — then a call that still fails after its retries is answered by the Ollama model. The switch is off by default.
 
 When both providers offer a model with the same name, **Ollama wins** (local, free, lower latency). To force OpenRouter for a name collision, list the model explicitly in `OPENROUTER_MODELS`.
 

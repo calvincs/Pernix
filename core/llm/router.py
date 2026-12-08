@@ -42,6 +42,16 @@ def no_backup():
         _no_backup.reset(token)
 
 
+def auto_backup_enabled() -> bool:
+    """Whether a failed call may be answered by settings.fallback_model on its own.
+
+    The one switch every automatic path to the Backup model reads: the stream
+    ladder, ProviderRouter.chat and chat_with_backup. Off unless the user
+    turned settings.auto_backup_failover on.
+    """
+    return bool(getattr(settings, "auto_backup_failover", False)) and bool(settings.fallback_model)
+
+
 # --- Local outage window ------------------------------------------------------
 # A self-hosted model server that restarts (a model reload takes about a
 # minute) refuses connections, answers 5xx, or drops an open stream. That is a
@@ -322,7 +332,7 @@ class ProviderRouter:
         a tool-carrying request: answering it with text the caller cannot tell
         from a finished answer is worse than surfacing the primary's error.
         """
-        if _no_backup.get():
+        if _no_backup.get() or not auto_backup_enabled():
             return False
         backup = settings.fallback_model
         if not backup or not self._fallback_eligible(provider):

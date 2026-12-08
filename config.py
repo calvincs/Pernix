@@ -66,12 +66,21 @@ class Settings:
     #                      distill/ingest, snooze activities, dream,
     #                      RLM sub-calls. Empty = llm_model.
     #   fallback_model   — BACKUP: used when a Primary or Background call
-    #                      fails (stream failover, provider failover, scout
-    #                      last resort, one-shot retry). Empty = no backup.
+    #                      fails (stream failover, provider failover,
+    #                      one-shot retry), and only while
+    #                      auto_backup_failover is on. Empty = no backup.
     # Per-request overrides (switch_model, spawn_worker(model=), worker
     # specs) remain the task-scoped axis.
     llm_model: str = ""
     fallback_model: str = ""
+    # Automatic failover to the Backup model. OFF by default: a failed call
+    # is retried on the model that was asked for and then its error is shown.
+    # ON: a call that still fails after those retries is answered by
+    # fallback_model (stream failover, provider failover, one-shot retry).
+    # The scout never uses the Backup model, whatever this says. An explicit
+    # choice (call_model's fallback_model argument, picking the model for a
+    # session) is not automatic failover and works either way.
+    auto_backup_failover: bool = False
     background_model: str = ""
     # Embedding model (not a chat role): local embedding model served by
     # Ollama (e.g. "nomic-embed-text"). Setting it IS the switch — empty

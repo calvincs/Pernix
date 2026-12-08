@@ -97,7 +97,7 @@ For a self-hosted OpenAI-compatible server, additionally point `openai_base_url`
 
 **Reasoning models on vLLM** (for example Inkling 2 Mini). The thinking is shown folded in the chat, stored with the message, and sent back to the same model on the next request, as the model expects. Each request asks for `max_tokens` plus reasoning headroom for the chosen effort, cut to fit the model window. See `reasoning_effort` in [configuration.md](../configuration.md).
 
-Resolution and fallback work like OpenRouter's: a whitelisted bare name routes here (on a name collision with a local model, Ollama wins unless the name is whitelisted), and rate-limit/overload/timeout failures fall back to your local `fallback_model` with the same message sanitization. Cached prompt tokens reported by the API (`prompt_tokens_details.cached_tokens`) surface as cache reads in the cost tooltip.
+Resolution and fallback work like OpenRouter's: a whitelisted bare name routes here (on a name collision with a local model, Ollama wins unless the name is whitelisted), and, with `auto_backup_failover` on, rate-limit/overload/timeout failures fall back to your `fallback_model` with the same message sanitization. Cached prompt tokens reported by the API (`prompt_tokens_details.cached_tokens`) surface as cache reads in the cost tooltip.
 
 Without `OPENAI_API_KEY` and with the default api.openai.com URL, this provider is invisible to Pernix.
 
@@ -122,9 +122,9 @@ Pernix uses **three chat-model roles**. You can assign a different model to each
 |---|---|---|---|
 | Primary | `llm_model` | Main agent turns, streaming, tool calls — plus every quality-critical call: compaction summaries and the RLM root | Your strongest model — `qwen3:32b` locally, `anthropic/claude-sonnet-4.6` on OpenRouter |
 | Background | `background_model` | Fast/offline tier: scout planning, session auto-titling, memory distillation and ingest, Snooze activities, Dream, RLM sub-calls | A fast smaller model — `qwen3:8b`, `anthropic/claude-haiku-4.5` |
-| Backup | `fallback_model` | Used whenever a Primary **or** Background call fails (rate limits, provider errors, stream failures, scout's last resort). Any provider works — same-provider different-model failover is supported | Any reliable model — a local `qwen3:8b`, or a second cloud model |
+| Backup | `fallback_model` | Answers a Primary **or** Background call that still fails after its retries (rate limits, provider errors, stream failures), and only when `auto_backup_failover` is on. The scout never uses it. Any provider works — same-provider different-model failover is supported | Any reliable model — a local `qwen3:8b`, or a second cloud model |
 
-You don't have to fill all three. If `background_model` is empty, Pernix uses the primary `llm_model` for background work. If `fallback_model` is empty, failover is disabled.
+You don't have to fill all three. If `background_model` is empty, Pernix uses the primary `llm_model` for background work. Failover is off unless `auto_backup_failover` is on and `fallback_model` is set.
 
 > Earlier releases exposed `scout_model`, `reflect_model`, `critical_model`, `rlm_root_model` and `rlm_sub_model`. These were consolidated away in the 2026-08 refactor; each is now covered by one of the three roles above. Stale keys left in `data/settings.json` are ignored.
 
@@ -134,7 +134,7 @@ There is also an optional non-chat role: `embedding_model` — a local Ollama em
 
 Scout runs in a fresh context window, once per session by default (`scout_first_turn_only`). Its job is fast and structured: read the user message, search memory, pick the skill, draft a plan. A small model is fine — sometimes better, since it tends to follow the structured-output instructions more reliably.
 
-Running scout on the same heavy model as the main agent is wasteful — you'd pay the slow model's latency for a job a fast model handles in 2 seconds. If scout exhausts its retries on Background it makes one final attempt on Backup before falling through to a deterministic stub report.
+Running scout on the same heavy model as the main agent is wasteful — you'd pay the slow model's latency for a job a fast model handles in 2 seconds. If scout exhausts its retries on Background it falls through to a deterministic stub report; it never calls the Backup model.
 
 ### Task-scoped overrides are a separate axis
 
@@ -160,7 +160,9 @@ Common pattern: most sessions use a heavy model, but a "quick lookup" session us
 
 ## Failover semantics
 
-There are three layers, all of them landing on the Backup role.
+Automatic failover is a setting, `auto_backup_failover`, and it is **off by default** (Settings → Models, "Switch to the Backup Model Automatically When a Call Fails"). While it is off, none of the layers below runs: a failed call is retried on the model that was asked for, and if it still fails the turn shows the error. No other model is called. The scout stays on its own model in both positions. An explicit choice is not automatic failover and always works: `call_model(fallback_model=…)`, `switch_model`, a session's model override, a worker's model.
+
+With it on there are three layers, all of them landing on the Backup role.
 
 **1. Router-level provider failover.** When a cloud provider returns a rate-limit, quota-exceeded, or overload error, the router attempts failover:
 
@@ -175,7 +177,7 @@ Router-level failover also covers a provider that's down entirely: a connection 
 
 **3. One-shot Backup retry.** The non-streaming call sites that use it (compaction, session titles, space suggestions) go through `chat_with_backup()`: try the role's model, and on any exception retry exactly once on `fallback_model`. Because that retry is re-routed by the model registry, it can land on a different provider or the same one.
 
-If `fallback_model` is empty, all three layers are skipped and the caller sees the original error.
+If `auto_backup_failover` is off or `fallback_model` is empty, all three layers are skipped and the caller sees the original error.
 
 ---
 

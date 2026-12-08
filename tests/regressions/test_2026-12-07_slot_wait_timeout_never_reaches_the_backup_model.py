@@ -30,6 +30,7 @@ BACKUP = "paid/model"
 @pytest.fixture(autouse=True)
 def _backup(monkeypatch):
     monkeypatch.setattr("config.settings.fallback_model", BACKUP)
+    monkeypatch.setattr("config.settings.auto_backup_failover", True)
 
 
 async def test_chat_with_backup_reraises_a_slot_wait_timeout():

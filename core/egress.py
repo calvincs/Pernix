@@ -837,7 +837,9 @@ def privacy_report(session_id: str) -> dict:
     chat = _model_endpoint("chat model", _chat_model_of(session_id))
     endpoints = [chat]
     endpoints.append(_model_endpoint("background model", settings.background_model or settings.llm_model))
-    if settings.fallback_model:
+    # The Backup model only ever sees a conversation through automatic
+    # failover, which is the user's switch.
+    if settings.fallback_model and getattr(settings, "auto_backup_failover", False):
         endpoints.append(_model_endpoint("fallback model", settings.fallback_model))
     if settings.embedding_model:
         from core.llm import embeddings

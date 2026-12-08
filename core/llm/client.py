@@ -9,7 +9,7 @@ from typing import AsyncGenerator
 
 from config import settings
 from core.llm.budget import derive_max_output
-from core.llm.router import ProviderRouter
+from core.llm.router import ProviderRouter, auto_backup_enabled
 from core.llm.semaphore import PRIORITY_BACKGROUND, PRIORITY_ORCHESTRATOR, PRIORITY_WORKER, LLMConcurrencyError
 from core.llm.types import ChatResponse, HealthStatus, ModelInfo, StreamEvent
 
@@ -221,8 +221,9 @@ def sched_identity(session_id: str) -> tuple[float, int]:
 async def chat_with_backup(client: "LLMClient", *, model: str, **kwargs) -> "ChatResponse":
     """One-shot chat with Backup-role failover (three-role scheme).
 
-    Tries `model`; on failure retries once on settings.fallback_model when it
-    is set and different. This gives every one-shot call site (compaction,
+    Tries `model`; on failure retries once on settings.fallback_model when
+    settings.auto_backup_failover is on and the Backup is set and different.
+    With the setting off the first error is raised as it is. This gives every one-shot call site (compaction,
     reflect, titles, eval, distill) the same resilience the streaming agent
     loop already has — Backup is used whenever Primary or Background fail.
     """
@@ -233,6 +234,9 @@ async def chat_with_backup(client: "LLMClient", *, model: str, **kwargs) -> "Cha
         # never ran: it is not a model failure, and retrying on Backup would
         # be the harness switching models on its own.
         if isinstance(first_err, LLMConcurrencyError):
+            raise
+        # Automatic failover is the user's switch (auto_backup_failover).
+        if not auto_backup_enabled():
             raise
         backup = settings.fallback_model
         if not backup or backup == model:

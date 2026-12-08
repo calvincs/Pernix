@@ -32,6 +32,7 @@ def scout_env(monkeypatch):
     monkeypatch.setattr("config.settings.scout_retry_on_empty_approach", False)
     monkeypatch.setattr("config.settings.scout_timeout", 0.3)
     monkeypatch.setattr("config.settings.fallback_model", BACKUP)
+    monkeypatch.setattr("config.settings.auto_backup_failover", True)
     monkeypatch.setattr("config.settings.background_model", "local/primary")
     monkeypatch.setattr(runner, "should_bypass_scout", lambda *a, **k: False)
     monkeypatch.setattr(runner, "_validate_report", lambda report, sid, msg: report)
