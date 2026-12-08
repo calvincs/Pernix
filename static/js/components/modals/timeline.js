@@ -912,7 +912,12 @@ function _buildActRow(call) {
 
 // --- Verify ------------------------------------------------------------
 
-const _VERDICT_CLASS = { pass: 'tl-chip-pass', retry: 'tl-chip-retry', escalate: 'tl-chip-escalate', unchecked: 'tl-chip' };
+// pass, flagged and unchecked are what the worker checks write; retry and
+// escalate stay for rows an older build stored.
+const _VERDICT_CLASS = {
+    pass: 'tl-chip-pass', flagged: 'tl-chip-fail', unchecked: 'tl-chip',
+    retry: 'tl-chip-retry', escalate: 'tl-chip-escalate',
+};
 
 function _verifyCard(turn) {
     const reflects = turn.reflect || [];
@@ -924,7 +929,7 @@ function _verifyCard(turn) {
     const parts = [];
     for (const entry of reflects) {
         const head = [
-            el('span', { class: 'tl-verify-attempt' }, [text(`reflect ${entry.attempt}`)]),
+            el('span', { class: 'tl-verify-attempt' }, [text(`check ${entry.attempt}`)]),
         ];
         if (entry.verdict) {
             head.push(el('span', {

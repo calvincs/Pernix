@@ -35,3 +35,12 @@ def test_check_card_header_and_verdict_styles():
     wc = _src("core/worker_checks.py")
     for verdict in set(re.findall(r'verdict(?:, verification)? = "(\w+)"', wc)):
         assert f".reflect-{verdict} " in css, verdict
+
+
+# U2: the timeline Verify card labels each entry as a check and styles flagged.
+def test_verify_card_labels_checks_and_styles_flagged():
+    tl = _src("static/js/components/modals/timeline.js")
+    assert "`check ${entry.attempt}`" in tl
+    assert "`reflect ${entry.attempt}`" not in tl
+    m = re.search(r"const _VERDICT_CLASS = \{(.*?)\};", tl, re.S)
+    assert m and "flagged: 'tl-chip-fail'" in m.group(1)
