@@ -126,8 +126,10 @@ def build_system_messages(
     ]
 
 
-def build_turn_prompt(iteration: int, max_iterations: int) -> dict[str, str]:
-    body = f"Turn {iteration + 1}/{max_iterations}:"
+def build_turn_prompt(iteration: int) -> dict[str, str]:
+    # No "of N": the iteration cap is a far backstop, and a denominator read
+    # as a schedule to fill.
+    body = f"Turn {iteration + 1}:"
     if iteration == 0:
         body = (
             "You have not interacted with the REPL environment or seen your prompt / context "

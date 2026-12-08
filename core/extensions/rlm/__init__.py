@@ -63,6 +63,10 @@ _GUARD_SLACK = 30.0
 # Run endings that count as a tool failure (OUTCOME_KEY=True).
 _ERROR_STATUSES = frozenset({"timeout", "failed", "budget_exhausted"})
 
+# Root REPL turns per run. A backstop, not a working limit: the run clock and
+# the sub-call budget end real runs long before this.
+RLM_MAX_ITERATIONS = 500
+
 # How often a tool thread re-checks a model call it is waiting on.
 _CHAT_POLL_S = 1.0
 
@@ -727,7 +731,7 @@ def _rlm_process(task: str, source, model: str, continue_from: str, _context: di
         return f"Error: could not create RLM run dir: {e}"
 
     caps = RLMCaps(
-        max_iterations=settings.rlm_max_iterations,
+        max_iterations=RLM_MAX_ITERATIONS,
         max_subcalls=settings.rlm_max_subcalls,
         max_concurrent_subcalls=settings.rlm_max_concurrent_subcalls,
         timeout_seconds=run_timeout,
@@ -909,7 +913,7 @@ def register(reg: ToolRegistry) -> None:
             "HOW: stage big content as workspace file(s) first (file_write / fetched pages / transcripts), "
             "then call with source=path or source=[path, ...]; a single non-path string is treated as "
             "inline text. `task` is the question to answer about the source. Runs take minutes (caps: "
-            f"{settings.rlm_max_iterations} turns, {settings.rlm_max_subcalls} sub-calls, "
+            f"{RLM_MAX_ITERATIONS} turns, {settings.rlm_max_subcalls} sub-calls, "
             f"{settings.rlm_timeout_seconds}s counted as model time: time queued for a busy model is not "
             f"counted, up to {_engine.hard_ceiling_seconds(settings.rlm_timeout_seconds):.0f}s in all) "
             "and return one answer plus a trace in workspace rlm/<run_id>/. "

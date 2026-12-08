@@ -541,7 +541,8 @@ def test_engine_completes(tmp_path):
     trace = (engine.run_dir / "trace.jsonl").read_text()
     assert '"type": "end"' in trace and '"subcall"' in trace
     # turn prompts flowed through the seam
-    assert "Turn 1/5" in root.calls[0][-1]["content"]
+    assert "Turn 1:" in root.calls[0][-1]["content"]
+    assert "Turn 1/" not in root.calls[0][-1]["content"]
 
 
 def test_engine_no_block_nudge(tmp_path):

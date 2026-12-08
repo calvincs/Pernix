@@ -366,7 +366,7 @@ class RLMEngine:
                 budget_notified = True
                 self._trace({"type": "notice", "notice": "budget_exhausted", "iteration": i})
 
-            messages.append(build_turn_prompt(i, self.caps.max_iterations))
+            messages.append(build_turn_prompt(i))
             response = self._call_root(messages, remaining)
             iterations = self._iterations = i + 1
             if response and response.strip():
