@@ -3721,9 +3721,14 @@ async def _record_round_results(
         # a memory recall gets one line saying it describes the past. Same
         # append-only channel as the lesson hint.
         if not result.was_error:
+            from core.source_stamp import resolve_mtime as _resolve_mtime
+            from core.source_stamp import source_path as _source_path
             from core.source_stamp import stamp as _source_stamp
 
-            _note = _source_stamp(result.tool_name, _args, result.content)
+            _mtime = None
+            if result.tool_name in ("file_read", "bash"):
+                _mtime = _resolve_mtime(_source_path(result.tool_name, _args), _workspace_roots(session))
+            _note = _source_stamp(result.tool_name, _args, result.content, mtime=_mtime)
             if _note:
                 stored_content = stored_content + "\n\n" + _note
 
