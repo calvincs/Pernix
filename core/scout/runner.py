@@ -2293,6 +2293,62 @@ def _validate_report(report: ScoutReport, session_id: str = "", message: str = "
     report.approach_guidance = report.approach_guidance[:2000]
     report.model_rationale = report.model_rationale[:500]
 
+    allowlist, session_type = _session_tool_scope(session_id)
+    return _clamp_to_allowlist(report, allowlist, session_type)
+
+
+def _session_tool_scope(session_id: str) -> tuple[list, str]:
+    """(tool_allowlist, session_type) of a live session, read the way the
+    brief reads it. Empty allowlist = no limit."""
+    if not session_id:
+        return [], ""
+    try:
+        from sessions.manager import get_manager
+
+        live = get_manager().get(session_id)
+        if live is not None:
+            return sorted(getattr(live, "tool_allowlist", None) or []), getattr(live, "session_type", "") or ""
+    except Exception as e:
+        logger.debug("Scout allowlist lookup failed for %s: %s", session_id, e)
+    try:
+        return [], (db.get_session(session_id) or {}).get("session_type", "") or ""
+    except Exception:
+        return [], ""
+
+
+def _clamp_to_allowlist(report: ScoutReport, allowlist, session_type: str = "") -> ScoutReport:
+    """Keep the briefing inside the tools this session may call.
+
+    A worker kind or a scheduled job's charter limits the session's tools,
+    and the agent's schema already enforces it; the briefing did not, so an
+    explore worker was told to use bash and the web tools it cannot call.
+    """
+    allowed = set(allowlist or [])
+    if session_type == "worker" or allowed:
+        # A keyword hit is a hint for open-ended sessions, not for a worker
+        # with a fixed brief.
+        if report.suggested_skill_source == "keyword":
+            report.suggested_skill = ""
+            report.suggested_skill_source = ""
+            report.skill_rationale = re.sub(r"\s*\[source=keyword\][^\n]*", "", report.skill_rationale or "").strip()
+    if not allowed:
+        return report
+    dropped = sorted((set(report.recommended_tools) | set(report.extra_tools)) - allowed)
+    report.recommended_tools = sorted(t for t in report.recommended_tools if t in allowed)
+    report.extra_tools = [t for t in report.extra_tools if t in allowed] if "use_tool" in allowed else []
+    if "load_skill" not in allowed:
+        if report.recommended_skills or report.injected_skill_name or report.suggested_skill:
+            dropped.append("skills")
+        report.recommended_skills = []
+        report.injected_skill = ""
+        report.injected_skill_name = ""
+        report.suggested_skill = ""
+        report.suggested_skill_source = ""
+    clause = "limited to this worker kind's tools"
+    if clause not in (report.tool_rationale or ""):
+        report.tool_rationale = f"{(report.tool_rationale or '').rstrip('. ')}; {clause}".lstrip("; ")
+    if dropped:
+        logger.info("Scout briefing limited to the session's allowlist; dropped: %s", ", ".join(dropped))
     return report
 
 
@@ -2390,7 +2446,7 @@ def _build_fallback_report(
         # "pending" read as "never validated" in post-mortems and metrics.
         report.tool_rationale = "Planned without the scout LLM (run-once mode)"
         report.viability = "inherited"
-    return report
+    return _clamp_to_allowlist(report, brief.tool_allowlist, brief.session_type)
 
 
 # Checkpoint-file surfacing (module level so the glob contract is testable).
