@@ -317,6 +317,9 @@ class AgentSession:
     # resume manifest compares it with the row's result_consumed_at, so a
     # worker read after it finished is not listed again.
     _finished_watch_at: dict = field(default_factory=dict)
+    # time.monotonic() when the reaper first saw this session parked in
+    # AWAITING_WORKERS. Measures the worker-wait ceiling; None when not parked.
+    _awaiting_workers_since: float | None = None
 
     # Subprocesses tools are currently blocked on (bash, RLM children), keyed
     # by an opaque handle. A single slot used to live here, but two concurrent

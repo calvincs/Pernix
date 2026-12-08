@@ -354,6 +354,8 @@ def _map_termination_to_v2_reason(tr: str | None) -> tuple[str, sv2.TerminationR
 # reads it to recognize a Gap-1 resume (parent already idle when the workers
 # finished, so the resume enters as an ordinary "prompt-arrived" turn).
 _WORKER_RESUME_PREFIX = "[Watched workers have completed"
+# The fixed head of the note queued when a worker wait times out.
+_WORKER_TIMEOUT_PREFIX = "[Worker wait timed out"
 
 
 def _next_turn_state(session: AgentSession) -> TurnState:
@@ -428,6 +430,44 @@ def _iso_to_epoch(value) -> float | None:
         return dt.timestamp()
     except (ValueError, TypeError):
         return None
+
+
+def _slot_wait_seconds(session_id: str) -> float:
+    """Seconds this session has been queued for an LLM slot (0.0 if none).
+
+    Wraps core.llm.client.slot_wait_seconds, which may not exist yet in
+    every build; a missing meter reads as "not waiting"."""
+    try:
+        from core.llm.client import slot_wait_seconds
+    except ImportError:
+        return 0.0
+    try:
+        return float(slot_wait_seconds(session_id) or 0.0)
+    except Exception:
+        return 0.0
+
+
+def worker_stall_seconds(w) -> float:
+    """How long a resident worker has gone without progress.
+
+    0 while it has a live subprocess or is queued for an LLM slot: both are
+    progress the session's activity clock does not see. Otherwise the
+    session's idle time."""
+    try:
+        if any(p.poll() is None for p in w.all_processes()):
+            return 0.0
+    except Exception:
+        pass
+    if _slot_wait_seconds(w.session_id) > 0:
+        return 0.0
+    return max(0.0, w.idle_seconds)
+
+
+def _worker_wait_ceiling(workers_timeout: float) -> float:
+    """Hard bound on one AWAITING_WORKERS park, whatever the workers do."""
+    from core.llm.client import MAX_SESSION_WALL_CLOCK_S
+
+    return min(MAX_SESSION_WALL_CLOCK_S, 4 * workers_timeout)
 
 
 def _is_worker_resume(entry) -> bool:
@@ -2447,6 +2487,7 @@ class SessionManager:
             # _process_pending (the queued-popped path) and
             # _resume_from_workers.
             session.turn = _next_turn_state(session)
+            session._awaiting_workers_since = None
 
             # This turn's own execution options go on HERE — at the boundary of
             # the turn that owns them, not when their message was admitted. A
@@ -2546,6 +2587,7 @@ class SessionManager:
                         self.cancel_session(w, cascade=False)
                 session._watched_worker_ids.clear()
                 self._persist_watched(session)
+            session._awaiting_workers_since = None
             logger.info("Session %s agent task cancelled", session.session_id)
         except Exception as e:
             logger.error("Agent error in session %s: %s", session.session_id, e, exc_info=True)
@@ -3573,6 +3615,60 @@ class SessionManager:
         )
         return "\n".join(lines)
 
+    def _build_timeout_message(self, parent: AgentSession, waited: int, reason: str, stall: int = 0) -> str:
+        """The note a parent gets when its worker wait times out.
+
+        Lists what is ready to read and what is still running (with how
+        long each has gone without progress), and which rule fired. Blocking
+        DB reads — callers run it off the loop."""
+        inventory = self.worker_inventory(parent)
+        watched = set(getattr(parent, "_watched_worker_ids", ()) or ())
+        listed, running, rows = self._resume_worker_sets(parent, inventory)
+        why = (
+            f"no watched worker made progress for {stall}s"
+            if reason == "stall"
+            else f"the wait reached its {waited}s ceiling while workers were still working"
+        )
+        lines = [
+            f"{_WORKER_TIMEOUT_PREFIX} after {waited}s — {why}; "
+            f"{len(listed)} to read, {len(running)} still running]",
+        ]
+        status_lines, problem_workers = self._worker_status_lines(listed, rows)
+        lines.extend(status_lines)
+        for wid in running:
+            w = self.get(wid)
+            tag = " (watched)" if wid in watched else ""
+            if w is not None:
+                lines.append(f"  - {wid}{tag}: still running, {int(worker_stall_seconds(w))}s without progress")
+            else:
+                lines.append(f"  - {wid}{tag}: still running")
+        if listed:
+            lines.append("Call get_worker_result(worker_id) for each finished worker listed above.")
+        if problem_workers:
+            lines.append(f"⚠ Inspect transcripts before proceeding for: {', '.join(problem_workers)}.")
+        lines.append(
+            "Running workers are still watched: a resume arrives when they finish. Use check_workers() "
+            "to inspect them, and decide whether to wait, cancel, or proceed without them."
+        )
+        return "\n".join(lines)
+
+    async def _queue_worker_timeout(self, session: AgentSession, waited: int, reason: str, stall: int) -> None:
+        """Build the worker-timeout note off the loop, queue it and drain."""
+        finished_snap = frozenset(session._finished_watch_ids)
+        try:
+            msg = await asyncio.to_thread(self._build_timeout_message, session, waited, reason, stall)
+        except Exception as e:
+            logger.error("worker-timeout note failed for %s: %s", session.session_id, e)
+            msg = (
+                f"{_WORKER_TIMEOUT_PREFIX} after {waited}s]\n"
+                "Use check_workers() to inspect your workers and call get_worker_result(worker_id) "
+                "for any that finished."
+            )
+        _consume_finished_watch(session, finished_snap)
+        watched = frozenset(session._watched_worker_ids)
+        session.pending_messages.append(PendingMessage(msg, None, False, watch_key=watched or None))
+        await self._process_pending(session)
+
     def _worker_settled(self, wid: str, row: dict | None = None) -> bool:
         """True when worker `wid` ran (or failed) and has settled: it will
         not produce more output without a new prompt. Resident workers are
@@ -3732,6 +3828,7 @@ class SessionManager:
         # cancelled turn wants neither.
         parent._watched_worker_ids.clear()
         _clear_finished_watch(parent)
+        parent._awaiting_workers_since = None
         self._persist_watched(parent)
         parent.emit_event({"type": "turn.complete"})
         try:
@@ -4704,38 +4801,48 @@ class SessionManager:
                     unstuck += 1
                     continue
 
-                # Wall-clock timeout. The blocking-poll path of await_workers
-                # caps at 1800s; suspend mode had no equivalent (worker-timeout
-                # was a dead transition until this fix). Use 2x max_idle to
-                # give legitimately long-running orchestrations more headroom
-                # than the blocking variant, but still bound the wait.
+                # Worker-wait timeout. Measured on the WORKERS, not on the
+                # parent: a parked parent never touches itself, so its own
+                # idle time fired the timeout a fixed time after parking
+                # whatever the workers were doing. The stall rule fires when
+                # no watched worker has progressed for 2x max_idle; the
+                # ceiling bounds the whole park.
+                now_mono = time.monotonic()
+                if getattr(session, "_awaiting_workers_since", None) is None:
+                    session._awaiting_workers_since = now_mono
                 workers_timeout = max_idle * 2
-                if watched and idle >= workers_timeout:
+                ceiling = _worker_wait_ceiling(workers_timeout)
+                waited = now_mono - session._awaiting_workers_since
+                resident = [w for w in (self.get(wid) for wid in watched) if w is not None]
+                stall = min((worker_stall_seconds(w) for w in resident), default=idle)
+                reason = None
+                if watched and stall >= workers_timeout:
+                    reason = "stall"
+                elif watched and waited >= ceiling:
+                    reason = "ceiling"
+                if reason:
                     logger.warning(
-                        "AWAITING_WORKERS session %s timed out (idle=%ds, watched=%d); firing worker-timeout",
+                        "AWAITING_WORKERS session %s timed out (%s, waited=%ds, stall=%ds, watched=%d); "
+                        "firing worker-timeout",
                         sid,
-                        int(idle),
+                        reason,
+                        int(waited),
+                        int(stall),
                         len(watched),
                     )
                     try:
                         sv2.transition(session, sv2.SessionStateV2.IDLE_READY, "worker-timeout")
                     except Exception as _e:
                         logger.error("worker-timeout transition failed for %s: %s", sid, _e)
-                    # Without a synthetic prompt, the parent silently resumes
-                    # IDLE_READY and the LLM has no idea its workers timed out.
-                    # Queue a message so the next turn (whoever triggers it)
-                    # has the timeout context.
-                    timeout_msg = (
-                        f"[Worker wait timed out after {int(idle)}s — "
-                        f"{len(watched)} worker(s) did not complete in time]\n"
-                        "Use check_workers() to inspect their state and call "
-                        "get_worker_result(worker_id) for any that did finish. "
-                        "Decide whether to retry, cancel, or proceed without them."
+                    session._awaiting_workers_since = None
+                    # The watch set is kept: a worker that finishes later
+                    # takes the Gap-1 route (_on_watched_worker_done ->
+                    # _resume_from_workers from IDLE_READY). The note tells
+                    # the LLM what timed out; it is built off the loop.
+                    self._spawn_detached(
+                        self._queue_worker_timeout(session, int(waited), reason, int(stall)),
+                        "worker-timeout",
                     )
-                    session.pending_messages.append(PendingMessage(timeout_msg, None, False))
-                    session._watched_worker_ids.clear()
-                    self._persist_watched(session)
-                    self._spawn_detached(self._process_pending(session), "process-pending")
                     session.touch()
                     unstuck += 1
                 continue
