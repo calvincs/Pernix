@@ -526,6 +526,17 @@ def _is_worker_timeout(entry) -> bool:
     return e.msg_id is None and str(e.message or "").startswith(_WORKER_TIMEOUT_PREFIX)
 
 
+def _is_harness_timeout_row(row: dict) -> bool:
+    """True for a stored worker-timeout note the harness injected into a turn."""
+    if not str(row.get("content") or "").startswith(_WORKER_TIMEOUT_PREFIX):
+        return False
+    try:
+        meta = json.loads(row.get("metadata") or "{}") or {}
+    except (TypeError, ValueError):
+        return False
+    return isinstance(meta, dict) and meta.get("origin") == "harness"
+
+
 def _apply_space_fields(session: AgentSession, space_id: str | None) -> None:
     """Set space_id + workspace_home on a session object (create AND
     rehydrate must both run this, or a restart strips space behavior).
@@ -3830,10 +3841,13 @@ class SessionManager:
         watched = frozenset(session._watched_worker_ids)
         if any(_is_worker_timeout(e) for e in session.pending_messages):
             return  # one note is enough
-        if any(PendingMessage.coerce(e).msg_id is not None for e in session.pending_messages):
-            # A real message is already waiting. Deliver the note inside
-            # that turn, as an injected harness row, rather than as a later
-            # turn that would answer an outdated question.
+        # The timeout moved the session to IDLE_READY before this note was
+        # built, so a prompt that arrived in between has already started a
+        # turn. That turn, like a real message still waiting in the queue,
+        # gets the note as an injected harness row: queued behind it, the
+        # note would run as a turn of its own, answering an outdated question.
+        live = self._turn_in_flight(session)
+        if live or any(PendingMessage.coerce(e).msg_id is not None for e in session.pending_messages):
             meta = {
                 "injected": True,
                 "delivery_kind": "correction",
@@ -3842,6 +3856,8 @@ class SessionManager:
             }
             try:
                 await asyncio.to_thread(db.add_message, session.session_id, "user", msg, metadata=json.dumps(meta))
+                if live and self._turn_in_flight(session):
+                    session.turn.user_row_version += 1
             except Exception as e:
                 logger.error("worker-timeout note insert failed for %s: %s", session.session_id, e)
         else:
@@ -4517,6 +4533,18 @@ class SessionManager:
         # them, so get_orphaned_user_messages finds them every sweep. Without
         # this guard the sweep loops forever re-queuing the same messages.
         orphans = [o for o in orphans if o["id"] not in session.swept_orphan_ids]
+        # A worker-timeout note injected into a turn that had no round left
+        # to read it stays in the transcript, where the next turn sees it.
+        # Re-queued, it would run as a turn of its own after the user's.
+        late_notes = [o for o in orphans if _is_harness_timeout_row(o)]
+        if late_notes:
+            ids = [o["id"] for o in late_notes]
+            try:
+                db.set_message_delivery(session.session_id, ids, "consumed")
+            except Exception as e:
+                logger.warning("late worker-timeout note not settled for %s: %s", session.session_id[:12], e)
+            session.swept_orphan_ids.update(ids)
+            orphans = [o for o in orphans if o["id"] not in ids]
         if not orphans:
             return
         logger.warning(
