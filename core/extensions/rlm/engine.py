@@ -75,6 +75,11 @@ class RunClock:
     once) and credits the wait when the call ends. The deadline never passes
     hard_deadline() = start + budget * (1 + _SLOT_CREDIT_FACTOR).
     Shared by nested engines and read from several threads.
+
+    Calls that queue at the same time are credited once: the credit is the
+    wall-clock time during which at least one call was queued, not the sum
+    of the calls' waits. Meters made by new_meter() feed that union; a meter
+    from elsewhere is credited on its own, as before.
     """
 
     def __init__(self, budget: float, *, fixed_deadline: float | None = None):
@@ -84,6 +89,15 @@ class RunClock:
         self._credit = 0.0
         self._live: list = []
         self._lock = threading.Lock()
+        from core.llm.semaphore import SlotWaitMeter
+
+        self._union = SlotWaitMeter()
+
+    def new_meter(self):
+        """A meter for one call whose queue time counts once across parallel calls."""
+        from core.llm.semaphore import SlotWaitMeter
+
+        return SlotWaitMeter(parent=self._union)
 
     @classmethod
     def fixed(cls, deadline: float) -> "RunClock":
@@ -105,7 +119,7 @@ class RunClock:
     @property
     def credit(self) -> float:
         with self._lock:
-            return self._credit
+            return self._credit + self._union.total()
 
     def add_credit(self, seconds: float) -> None:
         if seconds > 0:
@@ -123,7 +137,8 @@ class RunClock:
                 self._live.remove(meter)
             except ValueError:
                 return
-            self._credit += max(0.0, meter.total())
+            if getattr(meter, "parent", None) is not self._union:
+                self._credit += max(0.0, meter.total())
 
     def deadline(self) -> float:
         if self._fixed is not None:
@@ -131,8 +146,13 @@ class RunClock:
         with self._lock:
             if self._start is None:
                 return float("inf")
-            live = max((m.total() for m in self._live), default=0.0)
-            soft = self._start + self.budget + self._credit + live
+            # The union meter holds finished and live queue time of its own
+            # meters; `live` is only for meters that do not feed it.
+            live = max(
+                (m.total() for m in self._live if getattr(m, "parent", None) is not self._union),
+                default=0.0,
+            )
+            soft = self._start + self.budget + self._credit + self._union.total() + live
             hard = self._start + self.budget * (1 + _SLOT_CREDIT_FACTOR)
         return min(soft, hard)
 

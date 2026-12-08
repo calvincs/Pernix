@@ -576,7 +576,7 @@ def _rlm_process(task: str, source, model: str, continue_from: str, _context: di
         return "Error: task is required — what question should the RLM answer about the source?"
 
     from core.llm.client import ensure_session_budget, get_llm_client, session_seconds_remaining
-    from core.llm.semaphore import LLMSessionTimeoutError, SlotWaitMeter, run_metered
+    from core.llm.semaphore import LLMSessionTimeoutError, run_metered
     from core.tools.executor import OUTCOME_KEY, REFUSAL_MARKER
     from core.tools.truncation import truncate_output
 
@@ -634,7 +634,7 @@ def _rlm_process(task: str, source, model: str, continue_from: str, _context: di
         # `timeout` is model time: while the call is queued for a local slot
         # it keeps waiting (up to the run's hard ceiling), and the queue time
         # is credited to the run clock so the run does not lose it.
-        meter = SlotWaitMeter()
+        meter = run_clock.new_meter()
         future = asyncio.run_coroutine_threadsafe(
             run_metered(
                 client.chat(

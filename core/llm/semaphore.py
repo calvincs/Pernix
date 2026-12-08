@@ -53,28 +53,39 @@ class SlotWaitMeter:
     before it parks on its future and end() on every exit. Thread-safe so a
     tool thread can read it while the event loop updates it. Overlapping
     queued acquires (parallel children) count once.
+
+    A meter may have a `parent`: the parent is queued whenever any of its
+    children is, so its total is the wall-clock union of their waits, not
+    their sum.
     """
 
-    def __init__(self) -> None:
+    def __init__(self, parent: "SlotWaitMeter | None" = None) -> None:
         self.waited = 0.0
         self.waiting_since: float | None = None
+        self.parent = parent
         self._depth = 0
         self._lock = threading.Lock()
 
     def begin(self) -> None:
         with self._lock:
-            if self._depth == 0:
+            first = self._depth == 0
+            if first:
                 self.waiting_since = time.monotonic()
             self._depth += 1
+        if first and self.parent is not None:
+            self.parent.begin()
 
     def end(self) -> None:
         with self._lock:
             if self._depth <= 0:
                 return
             self._depth -= 1
-            if self._depth == 0 and self.waiting_since is not None:
+            last = self._depth == 0
+            if last and self.waiting_since is not None:
                 self.waited += time.monotonic() - self.waiting_since
                 self.waiting_since = None
+        if last and self.parent is not None:
+            self.parent.end()
 
     @property
     def queued(self) -> bool:
