@@ -61,6 +61,7 @@ def _space_worker(mgr, slug="lab", title="W"):
         space_id=space["id"],
     )
     wreport.begin_run(wid, workspace_home=mgr.get(wid).workspace_home, reason="spawn")
+    mgr.get(wid)._turn_id = 1  # it ran; a never-started worker has no result
     return space, parent, wid
 
 
@@ -182,6 +183,7 @@ def test_two_concurrent_workers_keep_their_own_reports(mgr):
             space_id=space["id"],
         )
         wreport.begin_run(wid, workspace_home=mgr.get(wid).workspace_home, reason="spawn")
+        mgr.get(wid)._turn_id = 1  # it ran; a never-started worker has no result
         db.add_message(wid, "user", "go")
         db.add_message(wid, "assistant", f"{name} chatter")
         _write_as_worker(mgr, wid, wreport.report_name(wid), f"# Worker {name}\n{name} deliverable\n")
@@ -199,6 +201,7 @@ def test_a_stale_shared_summary_is_not_served_as_a_workers_result(mgr):
     for name in ("A", "B"):
         wid = mgr.create_session(title=name, session_type="worker", parent_session_id=parent)
         wreport.begin_run(wid, workspace_home=None, reason="spawn")
+        mgr.get(wid)._turn_id = 1  # it ran; a never-started worker has no result
         db.add_message(wid, "user", "go")
         db.add_message(wid, "assistant", f"{name} real output")
         ids.append(wid)
@@ -219,6 +222,7 @@ def test_a_pre_fix_workers_shared_summary_is_still_reachable_but_labelled(mgr):
     inside its own activity window and no sibling competes for it."""
     parent = mgr.create_session(title="P")
     wid = mgr.create_session(title="old", session_type="worker", parent_session_id=parent)
+    mgr.get(wid)._turn_id = 1  # it ran; a never-started worker has no result
     db.add_message(wid, "user", "go")
     ws = Path(settings.workspace_dir)
     ws.mkdir(parents=True, exist_ok=True)

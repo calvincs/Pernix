@@ -1350,6 +1350,16 @@ def get_worker_result(worker_id: str, _context: dict | None = None, _mark_consum
     _worker_obj = _get_mgr().get(worker_id)
     term_reason, _err = worker_termination_reason(worker_id, _worker_obj)
 
+    # A running worker has no result yet. This check used to come after the
+    # report file and the last-message fallback, so a call mid-run returned
+    # an earlier run's report or a mid-run message and marked it consumed.
+    # A queued worker is IDLE_READY too, so a turn must have started (or an
+    # ending must be recorded) before idle can mean finished. Never consumes.
+    if _worker_obj is not None:
+        _started = getattr(_worker_obj, "_turn_id", 0) > 0 or db.latest_turn_id(worker_id) > 0
+        if _worker_is_mid_turn(_worker_obj) or (not _started and not _worker_obj.error and not term_reason):
+            return _still_running_text(worker_id, _worker_obj)
+
     def _cap(full_text: str, ref=None) -> str:
         """Truncate to 3000 chars WITH a visible marker — silently cutting a
         worker's report mid-sentence left the parent with no signal that
@@ -1427,21 +1437,37 @@ def get_worker_result(worker_id: str, _context: dict | None = None, _mark_consum
     # No output at all
     if _worker_obj and _worker_obj.error:
         return f"Worker {worker_id[:8]} FAILED with error: {_worker_obj.error}.{_next_step(worker_id)}"
-    # Still working is not the same as no output. Told "may have failed
-    # silently, consider retrying", the model retried live workers, and each
-    # retry cancelled the run it replaced. A queued worker is IDLE_READY too,
-    # so a turn must have started before idle can mean finished.
-    if _worker_obj is not None:
-        _started = getattr(_worker_obj, "_turn_id", 0) > 0 or db.latest_turn_id(worker_id) > 0
-        if _worker_is_mid_turn(_worker_obj) or not _started:
-            return (
-                f"Worker {worker_id[:8]} is still running, so it has no result yet. "
-                "Call await_workers to wait for it."
-            )
     _kind_of_end, _evidence = _silent_end(worker_id, term_reason)
     if _kind_of_end != "empty":
         return _silent_end_report(worker_id, _kind_of_end, _evidence)
     return f"Worker {worker_id[:8]} finished with no output.{_next_step(worker_id)}"
+
+
+def _still_running_text(worker_id: str, worker_obj) -> str:
+    """The answer to get_worker_result for a worker that has not finished.
+
+    Still working is not the same as no output. Told "may have failed
+    silently, consider retrying", the model retried live workers, and each
+    retry cancelled the run it replaced.
+    """
+    try:
+        from sessions import state_v2 as sv2
+
+        if sv2._current_state(worker_obj) is sv2.SessionStateV2.AWAITING_USER:
+            return f"Worker {worker_id[:8]} is waiting on a user answer, so it has no result yet."
+    except Exception:
+        pass
+    progress = ""
+    try:
+        parts = _model_progress(worker_id, worker_obj, db.get_session(worker_id), _worker_idle_seconds(worker_obj))
+        if parts:
+            progress = f" ({'; '.join(parts)})"
+    except Exception:  # noqa: BLE001 — the answer must not fail on its status line
+        progress = ""
+    return (
+        f"Worker {worker_id[:8]} is still running{progress}, so it has no result yet. "
+        "Call await_workers to wait for it, or get_worker_transcript to look at its progress."
+    )
 
 
 def _archived_result(worker_id: str) -> str:
