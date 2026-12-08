@@ -185,7 +185,8 @@ def test_register_is_hard_gated(monkeypatch):
     tool = reg.get("rlm_process")
     assert tool is not None
     assert tool.long_poll and not tool.parallel_safe and tool.safety_level == "caution"
-    assert tool.timeout == settings.rlm_timeout_seconds + 60
+    # 2026-12-07: the run clock credits slot-queue time up to budget * 3.
+    assert tool.timeout == settings.rlm_timeout_seconds * 3 + 60
 
 
 def test_rlm_process_end_to_end_with_stubbed_engine(monkeypatch, mock_llm_client):
@@ -430,7 +431,8 @@ def test_rlm_process_budget_preflight_tops_up_and_proceeds(monkeypatch, mock_llm
     out = rlm_process("q?", "inline text body", _context={"_loop": object(), "session_id": "sess-budget-ok"})
     text = out[0] if isinstance(out, tuple) else out
     assert "the topped-up answer" in text and "completed" in text
-    assert asked == [("sess-budget-ok", float(settings.rlm_timeout_seconds) + _BUDGET_GRACE + _GUARD_SLACK)]
+    # The window is the run's hard ceiling (budget plus credited queue time).
+    assert asked == [("sess-budget-ok", float(settings.rlm_timeout_seconds) * 3 + _BUDGET_GRACE + _GUARD_SLACK)]
 
 
 def test_rlm_process_budget_preflight_tolerates_clock_drift(monkeypatch, mock_llm_client):

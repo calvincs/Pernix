@@ -26,7 +26,7 @@ from pathlib import Path
 from config import settings
 from core.extensions.rlm import runs
 from core.extensions.rlm.child_env import MAX_SOURCE_BYTES, SOURCE_WARN_BYTES, stage_context
-from core.extensions.rlm.engine import RLMEngine
+from core.extensions.rlm.engine import _SLOT_CREDIT_FACTOR, RLMEngine, RunClock
 from core.extensions.rlm.types import RLMBudgetExhausted, RLMCaps, RLMRunError, RLMRunResult
 from core.tools.registry import ToolRegistry
 from db import models as db
@@ -58,6 +58,43 @@ _BUDGET_GRACE = 120.0
 # a fraction below `needed` and the guard refuses a run it just funded
 # (session c87e64f87fae: "~1920s left, but needs up to 1920s — refused").
 _GUARD_SLACK = 30.0
+
+# How often a tool thread re-checks a model call it is waiting on.
+_CHAT_POLL_S = 1.0
+
+# Parallel rlm_process runs per session. Each run can queue
+# rlm_max_concurrent_subcalls calls on the shared local slots, so runs
+# started side by side mostly wait on each other. A worker gets one.
+_MAX_PARALLEL_RUNS = 2
+_MAX_PARALLEL_RUNS_WORKER = 1
+_active_runs: dict[str, int] = {}
+_active_runs_lock = threading.Lock()
+
+
+def _run_gate_enter(sid: str, is_worker: bool) -> str | None:
+    """Count a run in for `sid`; return a refusal text when over the cap."""
+    if not sid:
+        return None
+    cap = _MAX_PARALLEL_RUNS_WORKER if is_worker else _MAX_PARALLEL_RUNS
+    with _active_runs_lock:
+        n = _active_runs.get(sid, 0)
+        if n >= cap:
+            return (
+                f"Error: this session already has {n} rlm_process run(s) in flight (limit {cap}). "
+                "Wait for that result, then call again. Do not start runs in parallel."
+            )
+        _active_runs[sid] = n + 1
+    return None
+
+
+def _run_gate_exit(sid: str) -> None:
+    with _active_runs_lock:
+        n = _active_runs.get(sid, 0) - 1
+        if n > 0:
+            _active_runs[sid] = n
+        else:
+            _active_runs.pop(sid, None)
+
 
 # continue_from targets root-level run dirs only (mint_run_dir: token_hex(4)).
 _RUN_ID_RE = re.compile(r"^[0-9a-f]{8}$")
@@ -519,15 +556,25 @@ def _make_rlm_fn(*, parent_engine, parent_run_id, depth, chat, sub_model, allowe
     return rlm_fn
 
 
-def rlm_process(task: str, source, model: str = "", continue_from: str = "", _context: dict | None = None) -> str:
+def rlm_process(task: str, source, model: str = "", continue_from: str = "", _context: dict | None = None):
     """Run one RLM pass over a large input. Blocking; runs on a long-poll tool thread."""
+    gate: dict = {}
+    try:
+        return _rlm_process(task, source, model, continue_from, _context, gate)
+    finally:
+        if gate.get("sid"):
+            _run_gate_exit(gate["sid"])
+
+
+def _rlm_process(task: str, source, model: str, continue_from: str, _context: dict | None, gate: dict):
     if not settings.rlm_enabled:
         return "Error: RLM is disabled (settings.rlm_enabled)."
     if not task or not task.strip():
         return "Error: task is required — what question should the RLM answer about the source?"
 
     from core.llm.client import ensure_session_budget, get_llm_client, session_seconds_remaining
-    from core.llm.semaphore import LLMSessionTimeoutError
+    from core.llm.semaphore import LLMSessionTimeoutError, SlotWaitMeter, run_metered
+    from core.tools.executor import OUTCOME_KEY, REFUSAL_MARKER
     from core.tools.truncation import truncate_output
 
     try:
@@ -563,31 +610,62 @@ def rlm_process(task: str, source, model: str = "", continue_from: str = "", _co
 
     client = get_llm_client()
     session, sid, created_at, priority = _session_identity(ctx)
+    is_worker = getattr(session, "session_type", None) == "worker"
+    if not is_worker and sid and session is None:
+        try:
+            is_worker = (db.get_session(sid) or {}).get("session_type") == "worker"
+        except Exception:
+            is_worker = False
+    refusal = _run_gate_enter(sid, is_worker)
+    if refusal:
+        return refusal, {REFUSAL_MARKER: True, OUTCOME_KEY: True}
+    gate["sid"] = sid
     run_timeout = _run_timeout(session, sid)
+    # Model time plus credited slot-queue time; see RunClock.
+    run_clock = RunClock(run_timeout)
     root_model = _resolve_root_model()
     sub_model = model or _resolve_sub_model()
     allowed = {m for m in (root_model, sub_model, settings.background_model, settings.llm_model) if m}
 
     def _chat(messages: list[dict], use_model: str, timeout: float) -> str:
+        # `timeout` is model time: while the call is queued for a local slot
+        # it keeps waiting (up to the run's hard ceiling), and the queue time
+        # is credited to the run clock so the run does not lose it.
+        meter = SlotWaitMeter()
         future = asyncio.run_coroutine_threadsafe(
-            client.chat(
-                messages,
-                model=use_model,
-                max_tokens=settings.max_tokens,
-                session_id=sid,
-                session_created_at=created_at,
-                session_priority=priority,
-                usage_source="rlm",
+            run_metered(
+                client.chat(
+                    messages,
+                    model=use_model,
+                    max_tokens=settings.max_tokens,
+                    session_id=sid,
+                    session_created_at=created_at,
+                    session_priority=priority,
+                    usage_source="rlm",
+                ),
+                meter,
             ),
             loop,
         )
+        run_clock.track(meter)
+        started = time.monotonic()
         try:
-            return future.result(timeout=timeout).content
-        except TimeoutError:
-            future.cancel()  # release the coroutine (and its scheduler slot) on the loop
-            raise
+            while True:
+                try:
+                    return future.result(timeout=_CHAT_POLL_S).content
+                except TimeoutError:
+                    now = time.monotonic()
+                    if meter.queued:
+                        if now < run_clock.hard_deadline():
+                            continue
+                    elif (now - started) - meter.total(now) < timeout:
+                        continue
+                    future.cancel()  # release the coroutine (and its scheduler slot) on the loop
+                    raise
         except LLMSessionTimeoutError as e:
             raise RLMBudgetExhausted(str(e)) from e
+        finally:
+            run_clock.untrack(meter)
 
     def root_chat(messages, timeout):
         return _chat(messages, root_model, timeout)
@@ -608,7 +686,8 @@ def rlm_process(task: str, source, model: str = "", continue_from: str = "", _co
     # here — before staging context, spawning a child, or minting run rows —
     # with an answer the agent can act on instead of retrying.
     if sid:
-        needed = run_timeout + _BUDGET_GRACE
+        # Up to the run's hard ceiling: queue time is credited back to it.
+        needed = run_timeout * (1 + _SLOT_CREDIT_FACTOR) + _BUDGET_GRACE
         try:
             ensure_session_budget(sid, needed + _GUARD_SLACK)
             remaining = session_seconds_remaining(sid)
@@ -738,6 +817,7 @@ def rlm_process(task: str, source, model: str = "", continue_from: str = "", _co
         on_child_spawn=on_child_spawn,
         progress_fn=_make_progress_fn(run_id, ui_session_id, sid),
         continuation_note=continuation_note,
+        deadline=run_clock,
     )
     if caps.max_depth > 1:  # caps is the single source of truth (built from settings above)
         engine.rlm_fn = _make_rlm_fn(
@@ -821,7 +901,8 @@ def register(reg: ToolRegistry) -> None:
             f"{settings.rlm_max_iterations} turns, {settings.rlm_max_subcalls} sub-calls, "
             f"{settings.rlm_timeout_seconds}s, or "
             f"{min(settings.rlm_timeout_seconds, settings.rlm_worker_timeout_seconds or settings.rlm_timeout_seconds)}s "
-            "when called from a worker) and return one answer plus a trace in workspace rlm/<run_id>/. "
+            "when called from a worker, counted as model time: time queued for a busy model is not counted) "
+            "and return one answer plus a trace in workspace rlm/<run_id>/. "
             "The optional `model` overrides the sub-call model for this run. If a run ends partial "
             "(timeout/caps), its durable outputs are saved — call again with continue_from=<run_id>, the "
             "same source, and a narrowed task to build on that work instead of restarting."
@@ -859,7 +940,8 @@ def register(reg: ToolRegistry) -> None:
         func=rlm_process,
         category="analysis",
         tags=["rlm", "long-context", "recursive", "summarize", "corpus", "transcript"],
-        timeout=settings.rlm_timeout_seconds + _DISPATCH_GRACE,
+        # The run clock credits slot-queue time up to the hard ceiling.
+        timeout=settings.rlm_timeout_seconds * (1 + _SLOT_CREDIT_FACTOR) + _DISPATCH_GRACE,
         long_poll=True,
         parallel_safe=False,
         safety_level="caution",

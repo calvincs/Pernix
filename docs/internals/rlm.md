@@ -93,7 +93,16 @@ literal text.
 
 ## Kill discipline
 
-Every blocking wait is bounded by the run deadline (`rlm_timeout_seconds`).
+Every blocking wait is bounded by the run deadline, kept by a shared
+`RunClock` (`engine.py`). The budget (`rlm_timeout_seconds`, or the lower
+worker cap) is model time: time a root or sub call spends queued for a local
+LLM slot is credited back to the clock, live while the call waits and in
+full when it ends, up to a hard ceiling of budget x (1 + `_SLOT_CREDIT_FACTOR`
+= 2.0). The session-budget pre-flight and the executor dispatch timeout are
+sized to that ceiling. A session may have one `rlm_process` run in flight
+(worker) or two (other sessions); a further call is refused at once with the
+executor's refusal marker, before anything is staged.
+
 A cell with no result AND no in-flight sub-calls for 300s gets SIGINT
 (→ `KeyboardInterrupt` in the cell, namespace preserved); SIGKILL to the
 process group after a grace period if unresponsive. The child is registered as

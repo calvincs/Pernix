@@ -77,3 +77,17 @@ class RLMCancelled(RLMRunError):
 
 class RLMBudgetExhausted(RLMRunError):
     """The session's LLM scheduler budget ran out mid-run."""
+
+
+def deadline_value(deadline) -> float | None:
+    """A run deadline as a monotonic float.
+
+    Accepts None, a float, or a callable returning a float (a RunClock's
+    bound deadline method), so the deadline can move while a cell or a
+    sub-call is running: queue time for a local slot is credited back.
+    """
+    if deadline is None:
+        return None
+    if callable(deadline):
+        return float(deadline())
+    return float(deadline)

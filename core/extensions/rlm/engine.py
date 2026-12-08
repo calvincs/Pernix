@@ -60,6 +60,94 @@ PAYLOAD_FIELD_CAP_CHARS = 300_000
 # run did), not the fact that time passed (dream journal precedent).
 HEARTBEAT_INTERVAL_SECONDS = 10.0
 
+# How far queue time for a local slot can stretch a run: the clock credits
+# back every second a root or sub call spent queued, up to budget * factor
+# on top of the budget. Beyond that the run times out however it was spent.
+_SLOT_CREDIT_FACTOR = 2.0
+
+
+class RunClock:
+    """The run's deadline: model time plus credited slot-queue time.
+
+    `budget` is the run's time limit. Time a call spends queued for a local
+    LLM slot is not model time: the tool glue tracks each call's
+    SlotWaitMeter here while it runs (live queue time extends the deadline at
+    once) and credits the wait when the call ends. The deadline never passes
+    hard_deadline() = start + budget * (1 + _SLOT_CREDIT_FACTOR).
+    Shared by nested engines and read from several threads.
+    """
+
+    def __init__(self, budget: float, *, fixed_deadline: float | None = None):
+        self.budget = float(budget)
+        self._fixed = fixed_deadline
+        self._start: float | None = None
+        self._credit = 0.0
+        self._live: list = []
+        self._lock = threading.Lock()
+
+    @classmethod
+    def fixed(cls, deadline: float) -> "RunClock":
+        """A clock with a plain deadline and no credit (old float callers)."""
+        return cls(0.0, fixed_deadline=float(deadline))
+
+    def start(self) -> None:
+        with self._lock:
+            if self._start is None:
+                self._start = time.monotonic()
+
+    def hard_deadline(self) -> float:
+        if self._fixed is not None:
+            return self._fixed
+        with self._lock:
+            start = self._start if self._start is not None else time.monotonic()
+        return start + self.budget * (1 + _SLOT_CREDIT_FACTOR)
+
+    @property
+    def credit(self) -> float:
+        with self._lock:
+            return self._credit
+
+    def add_credit(self, seconds: float) -> None:
+        if seconds > 0:
+            with self._lock:
+                self._credit += seconds
+
+    def track(self, meter) -> None:
+        with self._lock:
+            self._live.append(meter)
+
+    def untrack(self, meter) -> None:
+        """Stop tracking a call's meter and credit the time it queued."""
+        with self._lock:
+            try:
+                self._live.remove(meter)
+            except ValueError:
+                return
+            self._credit += max(0.0, meter.total())
+
+    def deadline(self) -> float:
+        if self._fixed is not None:
+            return self._fixed
+        with self._lock:
+            if self._start is None:
+                return float("inf")
+            live = max((m.total() for m in self._live), default=0.0)
+            soft = self._start + self.budget + self._credit + live
+            hard = self._start + self.budget * (1 + _SLOT_CREDIT_FACTOR)
+        return min(soft, hard)
+
+    def remaining(self) -> float:
+        return self.deadline() - time.monotonic()
+
+
+def _as_clock(deadline, budget: float) -> RunClock:
+    if isinstance(deadline, RunClock):
+        return deadline
+    if deadline is None:
+        return RunClock(budget)
+    return RunClock.fixed(float(deadline))
+
+
 _SYNTHESIS_MSG = {
     "role": "user",
     "content": (
@@ -126,8 +214,8 @@ class RLMEngine:
         # Extra user-message paragraph for continue_from runs: tells the root
         # what run it continues and what the `prior` REPL variable holds.
         self._continuation_note = continuation_note
-        # Set at run() start; nested runs share the remaining wall clock.
-        self.deadline: float | None = None
+        # The run clock, set at run() start; nested runs share it.
+        self.deadline: RunClock | None = None
         self._trace_lock = threading.Lock()
         self._trace_fh = None
         self._payload_fh = None
@@ -144,8 +232,9 @@ class RLMEngine:
     def run(self) -> RLMRunResult:
         self._assert_off_loop()
         start = time.monotonic()
-        deadline = self._deadline if self._deadline is not None else start + self.caps.timeout_seconds
-        self.deadline = deadline
+        clock = _as_clock(self._deadline, self.caps.timeout_seconds)
+        clock.start()
+        self.deadline = clock
 
         self.run_dir.mkdir(parents=True, exist_ok=True)
         self._trace_fh = open(self.run_dir / "trace.jsonl", "a", encoding="utf-8")
@@ -167,7 +256,7 @@ class RLMEngine:
             ledger=self.ledger,
             limiter=self.limiter,
             allowed_models=self._allowed_models,
-            deadline=deadline,
+            deadline=clock.deadline,
             trace_fn=self._trace,
             payload_fn=self._payload,
             rlm_fn=self.rlm_fn if self._recursion_allowed() else None,
@@ -181,7 +270,7 @@ class RLMEngine:
             if self._on_child_spawn is not None and child.popen is not None:
                 self._on_child_spawn(child.popen)
             child.load_context(self.staged)
-            result = self._loop(child, broker, deadline, start)
+            result = self._loop(child, broker, clock, start)
         except RLMTimeout as e:
             result = self._salvage("timeout", e, start)
         except RLMCancelled as e:
@@ -218,7 +307,7 @@ class RLMEngine:
 
     # ---- the loop ----
 
-    def _loop(self, child: ChildREPL, broker: LLMBroker, deadline: float, start: float) -> RLMRunResult:
+    def _loop(self, child: ChildREPL, broker: LLMBroker, clock: RunClock, start: float) -> RLMRunResult:
         messages = build_system_messages(
             self.task,
             self.staged.context_type,
@@ -232,7 +321,7 @@ class RLMEngine:
 
         for i in range(self.caps.max_iterations):
             self._check_cancel()
-            remaining = deadline - time.monotonic()
+            remaining = clock.remaining()
             if remaining <= 0:
                 raise RLMTimeout("run wall clock expired", partial_answer=self._best_partial)
 
@@ -260,7 +349,7 @@ class RLMEngine:
             for block in blocks:
                 cell = child.execute_cell(
                     block,
-                    deadline=deadline,
+                    deadline=clock.deadline,
                     cancel_check=self._cancel_check,
                     in_flight=broker.in_flight,
                     last_activity=broker.last_activity,
@@ -296,7 +385,7 @@ class RLMEngine:
 
         # Iteration cap: one synthesis call, then the draft, then best partial.
         answer = None
-        remaining = deadline - time.monotonic()
+        remaining = clock.remaining()
         if remaining >= MIN_SYNTHESIS_SECONDS:
             try:
                 answer = self._call_root(messages + [_SYNTHESIS_MSG], remaining)
@@ -342,6 +431,13 @@ class RLMEngine:
             return self._root_chat(messages, timeout)
         except RLMBudgetExhausted:
             raise
+        except TimeoutError as e:
+            # The call's model time ran out, or it queued past the run's hard
+            # ceiling: either way the run's clock is spent.
+            raise RLMTimeout(
+                f"root model call timed out: {e}",
+                partial_answer=self._best_partial,
+            ) from e
         except Exception as e:
             raise RLMRunError(
                 f"root model call failed: {type(e).__name__}: {e}",

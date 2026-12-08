@@ -25,7 +25,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 
 from core.extensions.rlm.protocol import FrameError, recv_frame, send_frame
-from core.extensions.rlm.types import CellResult, RLMCancelled, RLMChildDied, RLMTimeout
+from core.extensions.rlm.types import CellResult, RLMCancelled, RLMChildDied, RLMTimeout, deadline_value
 
 logger = logging.getLogger(__name__)
 
@@ -296,7 +296,7 @@ class ChildREPL:
         self,
         code: str,
         *,
-        deadline: float,
+        deadline,
         cancel_check=None,
         in_flight=None,
         last_activity=None,
@@ -307,6 +307,9 @@ class ChildREPL:
 
         `in_flight`/`last_activity` come from the broker: a cell with live (or
         recently active) sub-LLM calls is working, not hung.
+
+        `deadline` is a monotonic float, or a callable re-read on every poll
+        (an RLM run clock that grows while sub-calls wait for a slot).
 
         soft_abort (session kernels, plan 2b): on cancel or deadline, SIGINT
         the cell (aborting it, preserving the namespace) instead of killing
@@ -321,9 +324,18 @@ class ChildREPL:
         # to receive it.
         waited = self._acquire_rt("cell execution", timeout=lock_timeout or RT_LOCK_TIMEOUT)
         try:
+            if callable(deadline):
+                base = deadline
+
+                def _shifted() -> float:
+                    return base() + waited
+
+                shifted = _shifted
+            else:
+                shifted = deadline + waited
             return self._execute_cell_locked(
                 code,
-                deadline=deadline + waited,
+                deadline=shifted,
                 cancel_check=cancel_check,
                 in_flight=in_flight,
                 last_activity=last_activity,
@@ -336,7 +348,7 @@ class ChildREPL:
         self,
         code: str,
         *,
-        deadline: float,
+        deadline,
         cancel_check=None,
         in_flight=None,
         last_activity=None,
@@ -361,7 +373,7 @@ class ChildREPL:
                 else:
                     self.kill()
                     raise RLMCancelled("session cancelled during RLM cell execution")
-            if now > deadline:
+            if now > deadline_value(deadline):
                 if soft_abort:
                     if interrupted_at is None:
                         logger.info("cell deadline reached — sending SIGINT (namespace preserved)")

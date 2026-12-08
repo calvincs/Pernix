@@ -22,7 +22,7 @@ from pathlib import Path
 import httpx
 
 from core.extensions.rlm.protocol import FrameError, recv_frame, send_frame
-from core.extensions.rlm.types import RLMBudgetExhausted, RLMCaps
+from core.extensions.rlm.types import RLMBudgetExhausted, RLMCaps, deadline_value
 
 logger = logging.getLogger(__name__)
 
@@ -136,7 +136,7 @@ class LLMBroker:
         ledger: SubcallLedger,
         limiter: "SubcallLimiter | None" = None,
         allowed_models: set[str] | None = None,
-        deadline: float | None = None,
+        deadline=None,
         trace_fn: Callable[[dict], None] | None = None,
         payload_fn: Callable[[dict], None] | None = None,
         rlm_fn: Callable[[str, str | None], str] | None = None,
@@ -238,8 +238,9 @@ class LLMBroker:
         if model is not None and self._allowed_models and model not in self._allowed_models:
             return False, f"model '{model}' is not allowed for this run"
         timeout = SUBCALL_TIMEOUT
-        if self._deadline is not None:
-            remaining = self._deadline - time.monotonic()
+        deadline = deadline_value(self._deadline)
+        if deadline is not None:
+            remaining = deadline - time.monotonic()
             if remaining <= 0:
                 return False, "run wall clock expired"
             timeout = min(timeout, remaining + 30.0)
