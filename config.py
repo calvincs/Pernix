@@ -62,6 +62,24 @@ _RENAMED_KEYS: dict[str, str] = {
 }
 
 
+# Keys removed by a release whose saved value used to do something: load()
+# logs one line when a file still sets one to a non-default value, then
+# ignores it like any unknown key (the next save drops it). {key: (inert
+# value, what to use instead)}.
+_REMOVED_KEYS: dict[str, tuple] = {
+    "llm_session_timeout": (
+        0,
+        "the session clock was removed in 3.5.2; to bound a long turn, give its goal a time budget",
+    ),
+}
+
+
+def _note_removed_keys(data: dict) -> None:
+    for key, (inert, hint) in _REMOVED_KEYS.items():
+        if key in data and data[key] not in (inert, None, ""):
+            logger.warning("Setting %s=%r is no longer read: %s", key, data[key], hint)
+
+
 def rename_legacy_keys(data: dict) -> list[tuple[str, str]]:
     """Move old setting names in ``data`` to their new names, in place.
 
@@ -158,12 +176,6 @@ class Settings:
     embedding_fallback_after_minutes: int = 30
     embedding_fallback_recover_minutes: int = 60
     llm_max_concurrent: int = 1  # Max concurrent Ollama requests (semaphore slots)
-    # Wall-clock cap on one turn's LLM use (0 = unlimited, the default). It
-    # was 1800, which cut long jobs mid-item (a 319-video ingest stopped at
-    # video 20 and sat idle for 100 minutes): the clock counts the whole turn,
-    # and slots are taken one call at a time, so it never protected other
-    # sessions. The stuck detector, max_tool_rounds and Stop are the guards.
-    llm_session_timeout: int = 0
     # How long a self-hosted model server that is down or restarting is
     # retried, with backoff, before a call falls back to the backup model.
     # Self-hosted means Ollama, or the openai provider with any base URL that
@@ -822,6 +834,7 @@ class Settings:
         # any version, and the copy must not depend on the default migration.
         for old, new in rename_legacy_keys(data):
             logger.info("Setting %s was renamed to %s; the old name is read until 3.5.3", old, new)
+        _note_removed_keys(data)
 
         valid_fields = {f.name for f in fields(instance)} - _NO_PERSIST - _RUNTIME_ONLY
         for key, value in data.items():

@@ -254,8 +254,6 @@ _SETTING_BOUNDS = {
     # tick and silently stopped snooze).
     "snooze_interval_ticks": (1, 1440),
     "snooze_max_cycle_seconds": (30, 7200),
-    # 0 means "unlimited" here, so the floor is 0 rather than 1.
-    "llm_session_timeout": (0, 86400),
     "cron_dispatch_timeout": (60, 86400),
     "max_concurrent_workers": (1, 20),
     "max_fetch_size": (1024, 10_000_000),
@@ -420,7 +418,7 @@ _TLS_FIELDS = {"network_enabled", "ssl_mode", "ssl_cert_path", "ssl_key_path"}
 
 # Settings a provider copies when the LLM router is built. Changing one
 # rebuilds the router (and refills its model registry). The per-provider
-# max_concurrent caps and llm_session_timeout are built into the router too,
+# max_concurrent caps are built into the router too,
 # but rebuilding for those would drop every running session's scheduler
 # state mid-turn, so the Settings UI marks them restart-required instead.
 _ROUTER_URL_FIELDS = {"llm_base_url", "openrouter_base_url", "openai_base_url"}

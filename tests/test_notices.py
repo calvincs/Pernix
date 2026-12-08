@@ -45,11 +45,6 @@ def test_default_tier_and_session_type_map():
     assert notices.resolve_tier("sessions.stream_error", "snooze") == "log"
 
 
-def test_the_session_clock_notice_category_is_gone():
-    # 2026-12-08: the session clock was removed, and its notice with it.
-    assert "sessions.timeout" not in notices.CATEGORIES
-
-
 def test_reflect_notice_categories_are_gone():
     assert "sessions.reflect_attention" not in notices.CATEGORIES
     assert "sessions.reflect_followup" not in notices.CATEGORIES

@@ -66,6 +66,8 @@ DELETED = (
     "snooze_consolidation_cluster_threshold",
     "dream_max_pending",
     "browser_session_idle_s",
+    # Wave 3: the session clock's setting, once its last reader went.
+    "llm_session_timeout",
 )
 
 

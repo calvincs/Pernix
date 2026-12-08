@@ -4,8 +4,8 @@ The clock (llm_session_timeout, 0 = off by default) counted wall-clock time
 from a session's first LLM slot and refused later acquires once it ran out.
 Its API (remaining/extend/ensure/renew/reset and the timeout error) had no
 caller left once the top-ups were removed. No source module may reach for it
-again, and the router no longer reads the setting; only config.py and the
-settings bounds still name the field until it is deleted.
+again. The field itself is deleted too; only config.py still names it, in
+the list of removed keys load() warns about.
 """
 
 from __future__ import annotations
@@ -21,8 +21,8 @@ CLOCK_API = re.compile(
     r"|reset_session_budget|session_seconds_remaining|LLMSessionTimeoutError"
     r"|MAX_SESSION_WALL_CLOCK_S|_session_first_active|_session_timeout_override"
 )
-# The field itself is removed later; these two files are its definition and bound.
-FIELD_HOLDERS = {"config.py", "api/routers/health.py"}
+# config.py names the key only in _REMOVED_KEYS (the load-time notice).
+FIELD_HOLDERS = {"config.py"}
 
 
 def _sources():
@@ -78,3 +78,11 @@ def test_the_slot_wait_meter_survives():
 
     assert client.slot_wait_seconds("") == 0.0
     assert SessionAwareLLMScheduler(max_concurrent=1).waiting_seconds("nobody") == 0.0
+
+
+def test_config_names_the_key_only_as_removed():
+    import config
+
+    src = (ROOT / "config.py").read_text(encoding="utf-8")
+    assert "llm_session_timeout: int" not in src
+    assert "llm_session_timeout" in config._REMOVED_KEYS

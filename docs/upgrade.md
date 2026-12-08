@@ -247,7 +247,7 @@ its first start on the new version.
 
 ### Settings removed: limits that became constants
 
-43 settings are gone. Each was either a limit nobody tuned, now a
+44 settings are gone. Each was either a limit nobody tuned, now a
 constant in code with the same value unless noted, or a limit that no longer
 exists. The constants, their modules and what each one catches are listed in
 [internals/limits.md](internals/limits.md). A removed key still in
@@ -302,6 +302,7 @@ The one value that changed for everyone: the per-session queue limit is now
 | `snooze_consolidation_interval_hours` | `CONSOLIDATION_INTERVAL_HOURS` = 24 |
 | `snooze_consolidation_cluster_threshold` | `CLUSTER_THRESHOLD` = 0.55 |
 | `dream_max_pending` | `DREAM_MAX_PENDING` = 200 |
+| `llm_session_timeout` | none: the session clock is gone (its default was already `0`, off). A saved non-zero value is logged once at start-up; to bound a long turn, give its goal a time budget |
 
 ## Upgrading to 3.5.1
 
