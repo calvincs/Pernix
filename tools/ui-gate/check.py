@@ -1325,6 +1325,45 @@ def check_rows(browser):
     ctx.close()
 
 
+def steer_refused(browser):
+    """m1: a refused worker steer prints a plain line in the parent's transcript.
+
+    The seeded instance runs no turns, so the event is fired through a stand-in
+    EventSource that hands the page's own listeners a frame, exactly as the
+    real stream would.
+    """
+    ctx = browser.new_context(viewport={"width": 1280, "height": 800}, color_scheme="dark")
+    ctx.add_init_script(
+        "window.__es = []; window.EventSource = class { constructor(u){ this.url=u; this.readyState=1;"
+        " this.l={}; window.__es.push(this); } addEventListener(t,f){ (this.l[t]=this.l[t]||[]).push(f); }"
+        " removeEventListener(){} close(){ this.readyState=2; } };"
+    )
+    pg = ctx.new_page()
+    pg.on("console", console_sink("steer"))
+    pg.on("pageerror", lambda e: console_errors.append(f"[steer] pageerror: {e}"))
+    goto_home(pg)
+    time.sleep(1.5)
+    open_session(pg, PARENT, False)
+    fire = """([sid, data]) => { const es = window.__es.filter(e => e.url.includes('/api/sessions/' + sid + '/events'));
+        const src = es[es.length - 1]; if (!src) return false;
+        (src.l['worker.steer_rejected'] || []).forEach(f => f({data: JSON.stringify(data)})); return true; }"""
+    ok1 = pg.evaluate(fire, [PARENT, {"worker_id": "w-gate-1", "reason": "queue_full", "status": "rejected"}])
+    ok2 = pg.evaluate(fire, [PARENT, {"worker_id": "w-gate-2", "reason": "RuntimeError: boom", "status": "rejected"}])
+    time.sleep(0.3)
+    body = pg.evaluate("() => (document.getElementById('messages-inner')||{}).textContent || ''")
+    pg.screenshot(path=f"{shots}/{tag}-steer-refused.png")
+    check(
+        "steer",
+        "a refused worker steer prints a plain line, raw reason as the fallback",
+        ok1
+        and ok2
+        and "was refused: the worker has too many queued messages." in body
+        and "was refused: RuntimeError: boom." in body,
+        {"fired": [ok1, ok2], "tail": body[-240:]},
+    )
+    ctx.close()
+
+
 def timeline_lane(browser, light=False):
     """m2: the Lane tab draws the seeded turns, and the Story reads the newest.
 
@@ -2874,6 +2913,10 @@ with sync_playwright() as p:
         check_rows(browser)
     except Exception as e:
         check("check-rows", "check rows pass completed", False, f"{e}\n{traceback.format_exc()[-400:]}")
+    try:
+        steer_refused(browser)
+    except Exception as e:
+        check("steer", "steer pass completed", False, f"{e}\n{traceback.format_exc()[-400:]}")
     try:
         state_map_colours(browser)
     except Exception as e:

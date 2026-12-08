@@ -3451,6 +3451,22 @@ let _workerTicker = null;
 
 /** The readable name of a worker: whatever the event carried, else the strip's
  *  own record, else the session list, else a short id. */
+// Why a steer was refused, in plain words. The codes are the admission
+// reasons sessions/manager.py gives (steer() and prompt()); anything else,
+// such as an exception text, prints as it came.
+const STEER_REFUSAL_TEXT = {
+    shutting_down: 'the server is shutting down',
+    cancelling: 'the worker is being cancelled',
+    queue_full: 'the worker has too many queued messages',
+    empty_message: 'the message was empty',
+    no_agent_runner: 'this server cannot run the worker',
+};
+
+function steerRefusalText(reason) {
+    if (!reason) return 'no reason given';
+    return STEER_REFUSAL_TEXT[reason] || String(reason);
+}
+
 function _workerLabel(workerId, eventTitle) {
     if (eventTitle) return eventTitle;
     const known = _activeWorkers.get(workerId) || _recentDeadWorkers.get(workerId);
@@ -4878,6 +4894,14 @@ function handleEvent(event) {
         // The card is silent to a screen reader; this line is not.
         _announceSystem(`Worker done: ${doneLabel} — ${doneReason}`);
         _renderWorkerStrip();
+    }
+
+    else if (type === 'worker.steer_rejected') {
+        // A message this session sent a worker was refused; the agent gets
+        // the same news as a system row. worker.steered (delivered) stays
+        // quiet: the worker's own transcript shows the message.
+        const who = _workerLabel(event.worker_id);
+        appendMessage('system', `Steering ${who} was refused: ${steerRefusalText(event.reason)}.`);
     }
 
     else if (type === 'worker.failed') {
