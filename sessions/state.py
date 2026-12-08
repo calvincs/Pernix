@@ -313,6 +313,10 @@ class AgentSession:
     # Watched workers that finished since the last resume message was built.
     # The resume manifest lists these (plus any unread worker) in full.
     _finished_watch_ids: set = field(default_factory=set)
+    # Wall-clock time (time.time()) each id entered _finished_watch_ids. The
+    # resume manifest compares it with the row's result_consumed_at, so a
+    # worker read after it finished is not listed again.
+    _finished_watch_at: dict = field(default_factory=dict)
 
     # Subprocesses tools are currently blocked on (bash, RLM children), keyed
     # by an opaque handle. A single slot used to live here, but two concurrent
