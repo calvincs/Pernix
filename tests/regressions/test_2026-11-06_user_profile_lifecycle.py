@@ -77,7 +77,7 @@ def test_a_new_fact_is_written_to_user_profile(store, monkeypatch):
 
 def test_daily_cap_bounds_automatic_writes(store, monkeypatch):
     monkeypatch.setattr("config.settings.embedding_model", "")
-    monkeypatch.setattr("config.settings.profile_daily_cap", 2)
+    monkeypatch.setattr("core.memory.profile.PROFILE_DAILY_CAP", 2)
     results = [
         profile.save_fact(
             store, f"Distinct user fact number {i} about tooling choice {i * 7}", source="reflect", tags="u"

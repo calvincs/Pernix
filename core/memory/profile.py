@@ -12,9 +12,9 @@ This module gives the profile a lifecycle:
   * save_fact — the one write path for automatic profile facts. A clear
     correction of a stored fact replaces it (add_or_supersede_entry); a fact
     that means the same as a stored one (embedding cosine >= the gate) is
-    skipped; at most `profile_daily_cap` automatic facts are written per day.
+    skipped; at most `PROFILE_DAILY_CAP` automatic facts are written per day.
   * consolidate_step — a bounded snooze pass. It takes one cluster of
-    near-duplicate profile entries (cosine >= `profile_cluster_cosine`),
+    near-duplicate profile entries (cosine >= `PROFILE_CLUSTER_COSINE`),
     asks the background model to merge them into fewer self-contained facts
     (newest wins on conflict), writes the result to user.profile and archives
     the originals. Archiving keeps them in the file as the undo record.
@@ -32,6 +32,12 @@ from config import settings
 logger = logging.getLogger("pernix.memory.profile")
 
 _DAY = 86400
+# Automatic profile facts written per 24 h (snooze).
+PROFILE_DAILY_CAP = 15
+# Skip a new fact this close (cosine) to a stored one.
+PROFILE_GATE_COSINE = 0.92
+# Near-duplicate profile facts at or above this cosine are merged by snooze.
+PROFILE_CLUSTER_COSINE = 0.89
 
 _PERSON_RE = re.compile(r"\b(?:the user|user's|users?|they|their|them|he|she|his|her)\b", re.IGNORECASE)
 # Subjectless or named-subject facts: "Prefers …", "Uses …", "<Name> prefers …".
@@ -137,10 +143,10 @@ def save_fact(store, content: str, *, source: str, tags: str, weight: str = "nor
     if why:
         return f"Skipped: {why}"
     try:
-        if _written_today(store) >= max(0, int(settings.profile_daily_cap)):
+        if _written_today(store) >= max(0, int(PROFILE_DAILY_CAP)):
             return "Skipped: daily profile cap reached"
         cos = _nearest_profile(store, content)
-        if cos >= float(settings.profile_gate_cosine):
+        if cos >= float(PROFILE_GATE_COSINE):
             return f"Skipped: same fact already stored (cosine {cos:.2f})"
         return store.add_or_supersede_entry(
             content, file_name="user.profile", entry_type="profile", tags=tags, weight=weight, source=source
@@ -211,7 +217,7 @@ async def consolidate_step(store, db=None, is_cancelled=lambda: False) -> int:
     def _cluster():
         conn = store._connect()
         try:
-            return find_cluster(conn, threshold=float(settings.profile_cluster_cosine))
+            return find_cluster(conn, threshold=float(PROFILE_CLUSTER_COSINE))
         finally:
             conn.close()
 

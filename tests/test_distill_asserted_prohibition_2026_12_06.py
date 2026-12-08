@@ -122,7 +122,7 @@ async def test_tool_verified_is_untouched(mock_llm_client, store):
 def test_cap_setting_off_keeps_weight(monkeypatch):
     from core.memory.distill import _apply_prohibition_cap, _Chunk
 
-    monkeypatch.setattr("config.settings.distill_cap_asserted_prohibitions", False, raising=False)
+    monkeypatch.setattr("core.memory.distill.CAP_ASSERTED_PROHIBITIONS", False)
     entry = {"content": "never do X", "weight": "high", "source_msgs": [2]}
     tags = _apply_prohibition_cap("never do X", "agent-asserted", entry, _Chunk("", 2, set(), True))
     assert entry["weight"] == "high" and tags == "agent-asserted"

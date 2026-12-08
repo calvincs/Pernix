@@ -262,6 +262,9 @@ def _is_worker_line(rendered: str) -> bool:
 
 # An agent claim that something is forbidden. Stored at high weight before the
 # turn is graded, a refusal reads to later turns as a standing rule.
+# Cap an agent-asserted prohibition at normal weight (False turns the cap off).
+CAP_ASSERTED_PROHIBITIONS = True
+
 _PROHIBITION_RE = re.compile(
     r"\b(?:never|must\s+not|do\s+not|don'?t|refus\w*|declin\w*|prohibit\w*|forbidden|not\s+allowed|policy|gate)\b",
     re.IGNORECASE,
@@ -284,7 +287,7 @@ def _apply_prohibition_cap(content: str, tags: str, entry: dict, chunk: _Chunk) 
 
     Only lowers weight, never drops the entry. A prohibition that cites the
     user's own message keeps its weight: that one is the user's rule."""
-    if not getattr(settings, "distill_cap_asserted_prohibitions", True):
+    if not CAP_ASSERTED_PROHIBITIONS:
         return tags
     if "agent-asserted" not in tags.split(","):
         return tags
