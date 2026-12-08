@@ -21,10 +21,20 @@ import httpx
 from config import settings
 from core.llm import reasoning as reasoning_mod
 from core.llm.errors import FailoverError, FailoverReason
-from core.llm.semaphore import PRIORITY_BACKGROUND, PRIORITY_ORCHESTRATOR, PRIORITY_WORKER
+from core.llm.semaphore import (
+    PRIORITY_BACKGROUND,
+    PRIORITY_ORCHESTRATOR,
+    PRIORITY_WORKER,
+    LLMConcurrencyError,
+    wait_for_active,
+)
 from core.llm.types import TokenUsage
 from core.scout.report import ScoutReport, SessionBrief
 from db import models as db
+
+# A scout queued this long for a local slot gives up and returns the
+# deterministic report. scout_timeout counts model time only.
+_SCOUT_MAX_SLOT_WAIT_S = 600
 
 logger = logging.getLogger("pernix.scout")
 
@@ -1270,7 +1280,9 @@ async def _run_scout_core(
     for attempt in range(1, max_attempts + 1):
         start = time.monotonic()
         try:
-            report = await asyncio.wait_for(
+            # The timeout counts model time only: time queued for a local
+            # slot is excluded, and a long queue ends in LLMSlotWaitTimeout.
+            report = await wait_for_active(
                 _run_scout_llm(
                     message,
                     brief,
@@ -1280,15 +1292,15 @@ async def _run_scout_core(
                     session_priority=sched_priority,
                     prior_verdict_block=prior_verdict_block,
                 ),
-                timeout=settings.scout_timeout,
+                settings.scout_timeout,
+                max_slot_wait=_SCOUT_MAX_SLOT_WAIT_S,
             )
             report.scout_latency_ms = int((time.monotonic() - start) * 1000)
             report = _validate_report(report, session_id, message)
 
             # Empty-approach retry: the primary model returned a parseable but
             # uselessly empty plan, or bottomed out into the deterministic
-            # fallback. Give it one more shot before falling through to the
-            # dedicated fallback model. Skipped on cached bypass turns
+            # fallback. Give it one more shot. Skipped on cached bypass turns
             # (handled above) and when disabled by setting.
             if (
                 not empty_approach_retried
@@ -1305,9 +1317,7 @@ async def _run_scout_core(
                 await asyncio.sleep(1)
                 continue
 
-            # A fallback report is a degraded artifact, not a scout result:
-            # keep it as the floor but let the dedicated fallback model try
-            # for a real plan first.
+            # A fallback report is a degraded artifact, not a scout result.
             if report.from_fallback:
                 logger.warning(
                     "Scout produced only a fallback report for session %s after %d attempt(s)",
@@ -1329,6 +1339,13 @@ async def _run_scout_core(
             )
             return report
 
+        except LLMConcurrencyError as e:
+            # Queued for a local slot too long (or the session's LLM budget
+            # is gone). Another model is never tried: the harness does not
+            # switch models on its own. Return the deterministic report.
+            logger.warning("Scout gave up waiting for a local slot for session %s: %s", session_id, e)
+            last_error = e
+            return await asyncio.to_thread(_build_fallback_report, message, brief, reason="slot_wait")
         except asyncio.TimeoutError:
             logger.warning(
                 "Scout timed out after %ds for session %s (attempt %d/%d) — skipping remaining primary retries",
@@ -1338,9 +1355,9 @@ async def _run_scout_core(
                 max_attempts,
             )
             last_error = TimeoutError(f"Scout timed out after {settings.scout_timeout}s")
-            # A full-budget wall-clock timeout means the model isn't going to
+            # A full timeout of model time means the model isn't going to
             # respond — retrying the same hung endpoint just burns another
-            # scout_timeout per attempt. Escalate straight to the fallback model.
+            # scout_timeout per attempt.
             break
         except Exception as e:
             last_error = e
@@ -1355,49 +1372,8 @@ async def _run_scout_core(
                 continue
             break
 
-    # Fallback model — one last try on the unified settings.fallback_model
-    # (Settings → Models → Fallback Model) before returning the deterministic
-    # stub. Same knob as the main agent's rate-limit failover so operators
-    # configure it in one place.
-    fallback_model = (settings.fallback_model or "").strip()
-    primary_model = (settings.background_model or "").strip()
-    if fallback_model and fallback_model != primary_model:
-        logger.info(
-            "Scout exhausted primary attempts for session %s — trying fallback_model=%s (last error: %s)",
-            session_id,
-            fallback_model,
-            last_error,
-        )
-        start = time.monotonic()
-        try:
-            report = await asyncio.wait_for(
-                _run_scout_llm(
-                    message,
-                    brief,
-                    emit=emit,
-                    model_override=fallback_model,
-                    session_id=session_id,
-                    session_created_at=sched_created_at,
-                    session_priority=sched_priority,
-                    prior_verdict_block=prior_verdict_block,
-                ),
-                timeout=settings.scout_timeout,
-            )
-            report.scout_latency_ms = int((time.monotonic() - start) * 1000)
-            report = _validate_report(report, session_id, message)
-            if report.from_fallback:
-                # Fallback model bottomed out too — keep its deterministic
-                # report and stop pretending scout ran.
-                logger.warning("Scout fallback model produced no usable plan for session %s", session_id)
-                degraded_report = report
-            else:
-                logger.info(
-                    "Scout fallback model succeeded for session %s in %dms", session_id, report.scout_latency_ms
-                )
-                return report
-        except Exception as e:
-            logger.warning("Scout fallback model also failed for session %s: %r", session_id, e)
-
+    # No other model is tried (2026-12-07): the harness never switches
+    # models on its own, so an exhausted scout returns the deterministic report.
     logger.warning(
         "Scout exhausted all attempts for session %s, using fallback (%s)",
         session_id,
