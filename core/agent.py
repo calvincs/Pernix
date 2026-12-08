@@ -1185,7 +1185,14 @@ class _ToolCallGate:
         self._rejected: list[dict] = []
         self._wrapped: dict[str, dict] = {}  # call id -> original use_tool call
 
-    async def admit(self, calls: list[dict], active_tools: list[str]) -> tuple[list[dict], dict[str, list[str]]]:
+    async def admit(
+        self,
+        calls: list[dict],
+        active_tools: list[str],
+        *,
+        finish_reason: str | None = None,
+        model: str = "",
+    ) -> tuple[list[dict], dict[str, list[str]]]:
         """Return (executable calls, correction notes keyed by tool_call id).
 
         Each executable entry is {"tc": <raw call>, "parsed_args": <dict>}.
@@ -1197,6 +1204,10 @@ class _ToolCallGate:
 
         Refusals are queued, not written: the caller persists the assistant row
         (`proposed_calls`) first, then calls `flush_rejections()`.
+
+        `finish_reason` is the stream's: "length" means the output cap cut the
+        reply, so an unparseable argument string is a truncated call, not bad
+        JSON, and the model is told to write smaller parts instead of retrying.
         """
         self._notes: dict[str, list[str]] = {}
         self._proposed = list(calls)
@@ -1206,7 +1217,7 @@ class _ToolCallGate:
         unique = await self._dedup(calls)
         unique = await self._semantic_dedup(unique)
         valid = await self._correct_names(unique, active_tools)
-        return await self._parse_and_validate(valid), self._notes
+        return await self._parse_and_validate(valid, finish_reason=finish_reason, model=model), self._notes
 
     @property
     def proposed_calls(self) -> list[dict]:
@@ -1430,7 +1441,9 @@ class _ToolCallGate:
             valid.append(tc)
         return valid
 
-    async def _parse_and_validate(self, calls: list[dict]) -> list[dict]:
+    async def _parse_and_validate(
+        self, calls: list[dict], *, finish_reason: str | None = None, model: str = ""
+    ) -> list[dict]:
         """C3 (JSON arguments parse) + H4 (required parameters present)."""
         parsed_calls: list[dict] = []
         for tc in calls:
@@ -1439,6 +1452,22 @@ class _ToolCallGate:
                 try:
                     parsed_args = json.loads(raw_args) if raw_args else {}
                 except (json.JSONDecodeError, ValueError) as e:
+                    if finish_reason == "length":
+                        logger.warning(
+                            "output_limit_tool_call: tool=%s model=%s arg_len=%d", tc["name"], model, len(raw_args)
+                        )
+                        await self._reject(
+                            tc,
+                            transcript_msg=(
+                                "Error: the model's output limit was reached while it was writing the "
+                                f"arguments for '{tc['name']}', so the call was cut off and did not run. "
+                                "Do not retry the same call. Write the content in smaller parts: several "
+                                "smaller file_write or file_edit calls, or a shorter argument."
+                            ),
+                            event_msg="Error: output limit reached mid tool call",
+                            event_args={},
+                        )
+                        continue
                     logger.warning("Malformed tool arguments for '%s': %s", tc["name"], e)
                     await self._reject(
                         tc,
@@ -2774,7 +2803,9 @@ async def run_agent(
             break
 
         # Filter, correct and validate before anything executes.
-        parsed_calls, notes_by_id = await gate.admit(collected_tool_calls, active_tools)
+        parsed_calls, notes_by_id = await gate.admit(
+            collected_tool_calls, active_tools, finish_reason=_stream_finish_reason, model=_stream_current_model
+        )
 
         # Save the assistant message with EVERY proposed call — admitted and
         # refused. Listing only the admitted ones orphaned each rejection's
