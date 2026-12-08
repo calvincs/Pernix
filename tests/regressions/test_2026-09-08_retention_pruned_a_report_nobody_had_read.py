@@ -57,9 +57,9 @@ def _backdate(sid: str, days: float) -> None:
 
 @pytest.fixture
 def windows(monkeypatch):
-    monkeypatch.setattr("config.settings.worker_session_retention_days", 30)
-    monkeypatch.setattr("config.settings.worker_abandoned_after_days", 180)
-    monkeypatch.setattr("config.settings.worker_result_manifest_retention_days", 365)
+    monkeypatch.setattr("core.retention.WORKER_SESSION_RETENTION_DAYS", 30)
+    monkeypatch.setattr("core.retention.WORKER_ABANDONED_AFTER_DAYS", 180)
+    monkeypatch.setattr("core.retention.WORKER_RESULT_MANIFEST_RETENTION_DAYS", 365)
 
 
 @pytest.fixture

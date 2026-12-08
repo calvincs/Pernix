@@ -221,6 +221,12 @@ def _worker_result_manifest(worker_id: str, workspace: Path) -> dict:
 # state says more about a row nobody settled than about work in progress.
 # A constant on purpose: it is a bound on a hold, not a knob.
 WORKER_PARENT_HOLD_CAP_DAYS = 7
+# A worker's transcript is prunable once it has been idle this long and is at
+# rest; past the abandoned horizon it is prunable even if its result was never
+# read. Saved result manifests expire on their own, longer window.
+WORKER_SESSION_RETENTION_DAYS = 30
+WORKER_ABANDONED_AFTER_DAYS = 180
+WORKER_RESULT_MANIFEST_RETENTION_DAYS = 365
 
 
 async def prune_worker_sessions(retention_days: int | None = None) -> int:
@@ -241,8 +247,8 @@ async def prune_worker_sessions(retention_days: int | None = None) -> int:
     A parent that is still in use holds its workers, for at most
     ``WORKER_PARENT_HOLD_CAP_DAYS`` past the window.
     """
-    days = max(int((retention_days if retention_days is not None else settings.worker_session_retention_days) or 0), 1)
-    horizon = max(int(getattr(settings, "worker_abandoned_after_days", 180) or 0), days)
+    days = max(int((retention_days if retention_days is not None else WORKER_SESSION_RETENTION_DAYS) or 0), 1)
+    horizon = max(int(WORKER_ABANDONED_AFTER_DAYS or 0), days)
     now = datetime.now(timezone.utc)
     cutoff = (now - timedelta(days=days)).isoformat()
     horizon_cutoff = (now - timedelta(days=horizon)).isoformat()
@@ -304,7 +310,7 @@ def prune_worker_manifests(retention_days: int | None = None) -> int:
     the last record of what the work produced. Tying them to one number is
     what made "prune the transcript" mean "lose the finding".
     """
-    days = max(int(retention_days if retention_days is not None else settings.worker_result_manifest_retention_days), 1)
+    days = max(int(retention_days if retention_days is not None else WORKER_RESULT_MANIFEST_RETENTION_DAYS), 1)
     cutoff = (datetime.now(timezone.utc) - timedelta(days=days)).isoformat()
     try:
         deleted = db.delete_worker_manifests_before(cutoff)
