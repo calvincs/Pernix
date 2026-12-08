@@ -2826,7 +2826,10 @@ def turn_end_bound(session_id: str, root_msg_id: int) -> str | None:
     The turn-metrics end bound. Injected user-role rows (steer corrections,
     worker and sibling messages, harness notes, the resume row) arrive
     inside the turn, so they do not end it; the same rule as the reasoning
-    echo floor. None means the turn is still the newest one.
+    echo floor. A row still waiting in the queue (delivery_status "pending")
+    has not started a turn, so it does not end this one either: it was
+    saved when the user typed it, mid-turn. None means the turn is still the
+    newest one.
     """
     with connect_sessions() as conn:
         row = conn.execute(
@@ -2836,6 +2839,8 @@ def turn_end_bound(session_id: str, root_msg_id: int) -> str | None:
                      THEN json_extract(metadata, '$.injected') END, 0) = 0
                  AND COALESCE(CASE WHEN json_valid(metadata)
                      THEN json_extract(metadata, '$.delivery_kind') END, '') != 'correction'
+                 AND COALESCE(CASE WHEN json_valid(metadata)
+                     THEN json_extract(metadata, '$.delivery_status') END, '') != 'pending'
                ORDER BY id LIMIT 1""",
             (session_id, int(root_msg_id)),
         ).fetchone()
