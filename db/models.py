@@ -710,15 +710,19 @@ def detach_space_sessions(space_id: str) -> int:
         return cur.rowcount
 
 
-def any_space_session_mid_turn(space_id: str) -> bool:
-    """True when ANY session of the space is processing a turn — the shared
-    space kernel must not be evicted or reaped while a member is mid-turn.
-    Mirrors the single-session check (state_v2 == 'processing') in
-    KernelRegistry._session_mid_turn."""
+def any_space_session_mid_turn(space_id: str, rest_states: tuple[str, ...] = ("idle_ready",)) -> bool:
+    """True when ANY session of the space is in none of `rest_states` (by
+    default: any state but idle_ready) — the shared space kernel must not be
+    evicted or reaped while a member has a turn in progress. Mirrors the
+    single-session check in KernelRegistry._session_mid_turn; a NULL state
+    counts as idle_ready."""
+    rest = tuple(rest_states) or ("idle_ready",)
+    marks = ",".join("?" * len(rest))
     with connect_sessions() as conn:
         row = conn.execute(
-            "SELECT 1 FROM sessions WHERE space_id = ? AND state_v2 = 'processing' LIMIT 1",
-            (space_id,),
+            "SELECT 1 FROM sessions WHERE space_id = ? "
+            f"AND COALESCE(state_v2, 'idle_ready') NOT IN ({marks}) LIMIT 1",
+            (space_id, *rest),
         ).fetchone()
         return row is not None
 

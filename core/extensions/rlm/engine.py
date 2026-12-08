@@ -62,8 +62,24 @@ HEARTBEAT_INTERVAL_SECONDS = 10.0
 
 # How far queue time for a local slot can stretch a run: the clock credits
 # back every second a root or sub call spent queued, up to budget * factor
-# on top of the budget. Beyond that the run times out however it was spent.
+# on top of the budget, and never more than _SLOT_CREDIT_MAX_S. Beyond that
+# the run times out however it was spent. With a 3,600 s clock the worst
+# case is two hours.
 _SLOT_CREDIT_FACTOR = 2.0
+_SLOT_CREDIT_MAX_S = 3600.0
+
+
+def slot_credit_cap(budget: float) -> float:
+    """Most queue time a run with this budget can have credited back."""
+    budget = max(0.0, float(budget))
+    return min(budget * _SLOT_CREDIT_FACTOR, _SLOT_CREDIT_MAX_S)
+
+
+def hard_ceiling_seconds(budget: float) -> float:
+    """The longest a run with this budget can last: budget plus the capped
+    queue credit. The engine's hard deadline, the tool's dispatch timeout
+    and the tool description all use this one figure."""
+    return float(budget) + slot_credit_cap(budget)
 
 
 class RunClock:
@@ -73,7 +89,7 @@ class RunClock:
     LLM slot is not model time: the tool glue tracks each call's
     SlotWaitMeter here while it runs (live queue time extends the deadline at
     once) and credits the wait when the call ends. The deadline never passes
-    hard_deadline() = start + budget * (1 + _SLOT_CREDIT_FACTOR).
+    hard_deadline() = start + hard_ceiling_seconds(budget).
     Shared by nested engines and read from several threads.
 
     Calls that queue at the same time are credited once: the credit is the
@@ -114,7 +130,7 @@ class RunClock:
             return self._fixed
         with self._lock:
             start = self._start if self._start is not None else time.monotonic()
-        return start + self.budget * (1 + _SLOT_CREDIT_FACTOR)
+        return start + hard_ceiling_seconds(self.budget)
 
     @property
     def credit(self) -> float:
@@ -153,7 +169,7 @@ class RunClock:
                 default=0.0,
             )
             soft = self._start + self.budget + self._credit + self._union.total() + live
-            hard = self._start + self.budget * (1 + _SLOT_CREDIT_FACTOR)
+            hard = self._start + hard_ceiling_seconds(self.budget)
         return min(soft, hard)
 
     def remaining(self) -> float:
@@ -289,7 +305,7 @@ class RLMEngine:
             child.start()
             if self._on_child_spawn is not None and child.popen is not None:
                 self._on_child_spawn(child.popen)
-            child.load_context(self.staged)
+            child.load_context(self.staged, hard_deadline=clock.hard_deadline())
             result = self._loop(child, broker, clock, start)
         except RLMTimeout as e:
             result = self._salvage("timeout", e, start)
@@ -304,7 +320,7 @@ class RLMEngine:
             # _check_cancel. That is a user cancel, not an engine failure —
             # reporting it as "failed" buried an 88-iteration run's real
             # ending (field case 2ccb9af9).
-            result = self._salvage(_status_for_run_error(self._cancel_check), e, start)
+            result = self._salvage(_status_for_run_error(self._cancel_check, self._clock_expired()), e, start)
         finally:
             if self._heartbeat_stop is not None:
                 self._heartbeat_stop.set()
@@ -350,7 +366,7 @@ class RLMEngine:
                 budget_notified = True
                 self._trace({"type": "notice", "notice": "budget_exhausted", "iteration": i})
 
-            messages.append(build_turn_prompt(i, self.caps.max_iterations))
+            messages.append(build_turn_prompt(i))
             response = self._call_root(messages, remaining)
             iterations = self._iterations = i + 1
             if response and response.strip():
@@ -459,10 +475,24 @@ class RLMEngine:
                 partial_answer=self._best_partial,
             ) from e
         except Exception as e:
+            # A call that failed after the run clock ran out was cut by the
+            # clock (a cancelled future, a dropped stream): a timeout, not a
+            # failure, so the rate of clock endings stays visible.
+            if self._clock_expired():
+                raise RLMTimeout(
+                    f"run wall clock expired during a root model call: {type(e).__name__}: {e}",
+                    partial_answer=self._best_partial,
+                ) from e
             raise RLMRunError(
                 f"root model call failed: {type(e).__name__}: {e}",
                 partial_answer=self._best_partial,
             ) from e
+
+    def _clock_expired(self) -> bool:
+        try:
+            return self.deadline is not None and self.deadline.remaining() <= 0
+        except Exception:
+            return False
 
     def _check_cancel(self) -> None:
         if self._cancel_check is not None and self._cancel_check():
@@ -620,12 +650,13 @@ class RLMEngine:
         raise RuntimeError("RLMEngine.run() must not be called on the event loop — use a tool executor thread")
 
 
-def _status_for_run_error(cancel_check) -> str:
+def _status_for_run_error(cancel_check, clock_expired: bool = False) -> str:
     """Terminal status for an RLMRunError: a run that died while its session
-    was being cancelled ended because of the cancel, not on its own."""
+    was being cancelled ended because of the cancel, not on its own; one
+    that died after its run clock ran out ended at the clock."""
     try:
         if cancel_check is not None and cancel_check():
             return "cancelled"
     except Exception:
         pass
-    return "failed"
+    return "timeout" if clock_expired else "failed"

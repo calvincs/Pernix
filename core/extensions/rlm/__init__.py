@@ -24,9 +24,10 @@ from datetime import datetime
 from pathlib import Path
 
 from config import settings
+from core.extensions.rlm import engine as _engine
 from core.extensions.rlm import runs
 from core.extensions.rlm.child_env import MAX_SOURCE_BYTES, SOURCE_WARN_BYTES, stage_context
-from core.extensions.rlm.engine import _SLOT_CREDIT_FACTOR, RLMEngine, RunClock
+from core.extensions.rlm.engine import RLMEngine, RunClock
 from core.extensions.rlm.types import RLMBudgetExhausted, RLMCaps, RLMRunError, RLMRunResult
 from core.tools.registry import ToolRegistry
 from db import models as db
@@ -62,11 +63,21 @@ _GUARD_SLACK = 30.0
 # Run endings that count as a tool failure (OUTCOME_KEY=True).
 _ERROR_STATUSES = frozenset({"timeout", "failed", "budget_exhausted"})
 
+# Root REPL turns per run. A backstop, not a working limit: the run clock and
+# the sub-call budget end real runs long before this.
+RLM_MAX_ITERATIONS = 500
+
+# Sub-calls one run keeps in flight: the sub-call provider's slot capacity,
+# never more than this. More would only queue on the same slots. When the
+# capacity cannot be read the run uses the fallback.
+RLM_SUBCALL_CONCURRENCY_MAX = 4
+_SUBCALL_CONCURRENCY_FALLBACK = 3
+
 # How often a tool thread re-checks a model call it is waiting on.
 _CHAT_POLL_S = 1.0
 
 # Parallel rlm_process runs per session. Each run can queue
-# rlm_max_concurrent_subcalls calls on the shared local slots, so runs
+# its sub-call concurrency worth of calls on the shared local slots, so runs
 # started side by side mostly wait on each other. A worker gets one.
 _MAX_PARALLEL_RUNS = 2
 _MAX_PARALLEL_RUNS_WORKER = 1
@@ -139,20 +150,26 @@ def _session_identity(context: dict | None):
 
 
 def _run_timeout(session, sid: str) -> float:
-    """Wall clock for one run. A worker gets the lower worker cap: its
-    parent sits waiting for it the whole time."""
-    timeout = float(settings.rlm_timeout_seconds)
-    stype = getattr(session, "session_type", None)
-    if stype is None and sid:
-        try:
-            stype = (db.get_session(sid) or {}).get("session_type")
-        except Exception:
-            stype = None
-    if stype == "worker":
-        cap = float(getattr(settings, "rlm_worker_timeout_seconds", 0) or 0)
-        if cap > 0:
-            timeout = min(timeout, cap)
-    return timeout
+    """Wall clock for one run: the one run clock, the same for every
+    session. A worker's parent waits on it, but a worker gets no lower cap:
+    a cut run only meant the work was redone (the queue credit is bounded
+    instead; see RunClock)."""
+    return float(settings.rlm_timeout_seconds)
+
+
+def _subcall_concurrency(client, model: str) -> int:
+    """In-flight sub-calls for a run: the slot capacity of the provider that
+    serves `model`, capped at RLM_SUBCALL_CONCURRENCY_MAX; the fallback on
+    any lookup error."""
+    try:
+        router = client.router
+        capacity = int(router.get_semaphore(router.get_provider(model)).capacity)
+        if capacity < 1:
+            raise ValueError(f"capacity {capacity}")
+    except Exception as e:
+        logger.debug("rlm_process: sub-call capacity lookup failed, using %d: %s", _SUBCALL_CONCURRENCY_FALLBACK, e)
+        return _SUBCALL_CONCURRENCY_FALLBACK
+    return min(capacity, RLM_SUBCALL_CONCURRENCY_MAX)
 
 
 def _resolve_sources(source) -> tuple[str | None, list[Path], str]:
@@ -695,7 +712,7 @@ def _rlm_process(task: str, source, model: str, continue_from: str, _context: di
     # with an answer the agent can act on instead of retrying.
     if sid:
         # Up to the run's hard ceiling: queue time is credited back to it.
-        needed = run_timeout * (1 + _SLOT_CREDIT_FACTOR) + _BUDGET_GRACE
+        needed = _engine.hard_ceiling_seconds(run_timeout) + _BUDGET_GRACE
         try:
             ensure_session_budget(sid, needed + _GUARD_SLACK)
             remaining = session_seconds_remaining(sid)
@@ -735,9 +752,9 @@ def _rlm_process(task: str, source, model: str, continue_from: str, _context: di
         return f"Error: could not create RLM run dir: {e}"
 
     caps = RLMCaps(
-        max_iterations=settings.rlm_max_iterations,
+        max_iterations=RLM_MAX_ITERATIONS,
         max_subcalls=settings.rlm_max_subcalls,
-        max_concurrent_subcalls=settings.rlm_max_concurrent_subcalls,
+        max_concurrent_subcalls=_subcall_concurrency(client, sub_model),
         timeout_seconds=run_timeout,
         max_depth=settings.rlm_max_depth,
     )
@@ -897,6 +914,24 @@ def _rlm_process(task: str, source, model: str, continue_from: str, _context: di
     return truncated, meta
 
 
+def _dispatch_timeout() -> int:
+    """The executor's limit for one rlm_process call: the run's hard
+    ceiling plus grace, from the live setting."""
+    return int(_engine.hard_ceiling_seconds(settings.rlm_timeout_seconds)) + _DISPATCH_GRACE
+
+
+def _registered_timeout():
+    """A callable when the registry resolves timeouts at dispatch time
+    (LIVE_TIMEOUTS), so a live change of rlm_timeout_seconds reaches the
+    dispatcher; today's integer otherwise. Shim until the registry change
+    lands everywhere."""
+    from core.tools import registry as registry_module
+
+    if getattr(registry_module, "LIVE_TIMEOUTS", False):
+        return _dispatch_timeout
+    return _dispatch_timeout()
+
+
 def register(reg: ToolRegistry) -> None:
     """Register the agent-facing tool. Hard off-switch: nothing when disabled."""
     if not settings.rlm_enabled:
@@ -917,10 +952,9 @@ def register(reg: ToolRegistry) -> None:
             "HOW: stage big content as workspace file(s) first (file_write / fetched pages / transcripts), "
             "then call with source=path or source=[path, ...]; a single non-path string is treated as "
             "inline text. `task` is the question to answer about the source. Runs take minutes (caps: "
-            f"{settings.rlm_max_iterations} turns, {settings.rlm_max_subcalls} sub-calls, "
-            f"{settings.rlm_timeout_seconds}s, or "
-            f"{min(settings.rlm_timeout_seconds, settings.rlm_worker_timeout_seconds or settings.rlm_timeout_seconds)}s "
-            "when called from a worker, counted as model time: time queued for a busy model is not counted) "
+            f"{RLM_MAX_ITERATIONS} turns, {settings.rlm_max_subcalls} sub-calls, "
+            f"{settings.rlm_timeout_seconds}s counted as model time: time queued for a busy model is not "
+            f"counted, up to {_engine.hard_ceiling_seconds(settings.rlm_timeout_seconds):.0f}s in all) "
             "and return one answer plus a trace in workspace rlm/<run_id>/. "
             "The optional `model` overrides the sub-call model for this run. If a run ends partial "
             "(timeout/caps), its durable outputs are saved — call again with continue_from=<run_id>, the "
@@ -960,7 +994,7 @@ def register(reg: ToolRegistry) -> None:
         category="analysis",
         tags=["rlm", "long-context", "recursive", "summarize", "corpus", "transcript"],
         # The run clock credits slot-queue time up to the hard ceiling.
-        timeout=settings.rlm_timeout_seconds * (1 + _SLOT_CREDIT_FACTOR) + _DISPATCH_GRACE,
+        timeout=_registered_timeout(),
         long_poll=True,
         parallel_safe=False,
         safety_level="caution",

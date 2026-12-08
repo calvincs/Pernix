@@ -104,4 +104,7 @@ def test_settings_bounds_accept_deep_work_values():
     from api.routers.health import _SETTING_BOUNDS
 
     assert _SETTING_BOUNDS["max_tool_rounds"][1] >= 500
-    assert _SETTING_BOUNDS["rlm_max_iterations"][1] >= 500
+    # The RLM iteration cap is a constant since 2026-12-08.
+    from core.extensions import rlm
+
+    assert rlm.RLM_MAX_ITERATIONS >= 500

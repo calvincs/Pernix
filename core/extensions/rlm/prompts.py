@@ -35,7 +35,7 @@ DEFAULT_MAX_CONCURRENT_SUBCALLS = 3
 
 def build_orchestrator_addendum(max_concurrent_subcalls: int = DEFAULT_MAX_CONCURRENT_SUBCALLS) -> str:
     """Orchestration guidance, parameterized by the run's real concurrency cap
-    (settings.rlm_max_concurrent_subcalls) so the fan-out advice matches what
+    (derived from the sub-call provider's slots) so the fan-out advice matches what
     the broker will actually do with a batch."""
     concurrency = max(1, int(max_concurrent_subcalls))
     return "\n\n".join(
@@ -126,8 +126,10 @@ def build_system_messages(
     ]
 
 
-def build_turn_prompt(iteration: int, max_iterations: int) -> dict[str, str]:
-    body = f"Turn {iteration + 1}/{max_iterations}:"
+def build_turn_prompt(iteration: int) -> dict[str, str]:
+    # No "of N": the iteration cap is a far backstop, and a denominator read
+    # as a schedule to fill.
+    body = f"Turn {iteration + 1}:"
     if iteration == 0:
         body = (
             "You have not interacted with the REPL environment or seen your prompt / context "
