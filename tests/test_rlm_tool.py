@@ -189,7 +189,7 @@ def test_register_is_hard_gated(monkeypatch):
     # of credit (2026-12-08); the dispatch timeout sits 60 s past that.
     from core.extensions.rlm.engine import hard_ceiling_seconds
 
-    assert tool.timeout == int(hard_ceiling_seconds(settings.rlm_timeout_seconds)) + 60
+    assert tool.current_timeout() == int(hard_ceiling_seconds(settings.rlm_timeout_seconds)) + 60
 
 
 def test_rlm_process_end_to_end_with_stubbed_engine(monkeypatch, mock_llm_client):

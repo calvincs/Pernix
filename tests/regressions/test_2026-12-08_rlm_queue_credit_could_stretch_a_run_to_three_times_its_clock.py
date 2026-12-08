@@ -51,5 +51,5 @@ def test_dispatch_timeout_and_description_use_the_same_ceiling(monkeypatch):
     reg = ToolRegistry()
     register(reg)
     tool = reg.get("rlm_process")
-    assert tool.timeout == 7200 + 60
+    assert tool.current_timeout() == 7200 + 60
     assert "up to 7200s in all" in tool.description
