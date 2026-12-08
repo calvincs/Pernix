@@ -56,7 +56,7 @@ tool thread (long-poll pool)                 child process (sandboxed)
 - **Broker** (`broker.py`) — serves the child's sub-LLM requests over a unix
   socket in the run dir. Every budget decision is parent-side: sub-call count
   (`rlm_max_subcalls`, one ledger shared across recursion depths), concurrency
-  (`rlm_max_concurrent_subcalls`), model allowlist, recursion depth. Child
+  (derived per run, below), model allowlist, recursion depth. Child
   frames are data, never trusted.
 - **Recursion** — at `rlm_max_depth` ≥ 2, `rlm_query()` runs a nested engine
   (own child, `sub/<id>` run dir, shared ledger and deadline) on the broker
@@ -66,7 +66,12 @@ tool thread (long-poll pool)                 child process (sandboxed)
 ### The concurrency limiter is genuinely shared
 
 `SubcallLimiter` (`broker.py`) is a single `threading.Semaphore` bounded by
-`rlm_max_concurrent_subcalls` (default 3). It is minted once by the **root**
+the run's sub-call concurrency. That figure is derived at run start, not
+set: the slot capacity of the provider that serves the sub-call model,
+capped at `RLM_SUBCALL_CONCURRENCY_MAX` (4), or 3 when the capacity cannot
+be read (`_subcall_concurrency` in `__init__.py`). More would only queue on
+the same slots. The same figure sizes each broker's pool and the fan-out
+advice in the root prompt. It is minted once by the **root**
 engine and handed down to every nested engine and every depth's broker, so
 peak in-flight sub-calls across the whole run tree is the cap. It used to be
 per-depth, which made real peak concurrency `max_concurrent ** max_depth`.
@@ -94,12 +99,35 @@ literal text.
 ## Kill discipline
 
 Every blocking wait is bounded by the run deadline, kept by a shared
-`RunClock` (`engine.py`). The budget (`rlm_timeout_seconds`, or the lower
-worker cap) is model time: time a root or sub call spends queued for a local
-LLM slot is credited back to the clock, live while the call waits and in
-full when it ends, up to a hard ceiling of budget x (1 + `_SLOT_CREDIT_FACTOR`
-= 2.0). The session-budget pre-flight and the executor dispatch timeout are
-sized to that ceiling. A session may have one `rlm_process` run in flight
+`RunClock` (`engine.py`). There is one run clock, `rlm_timeout_seconds`, the
+same for every session (a worker's run no longer gets a lower cap). It is
+model time: time a root or sub call spends queued for a local LLM slot is
+credited back to the clock, live while the call waits and in full when it
+ends. The credit is capped at min(budget x `_SLOT_CREDIT_FACTOR` (2.0),
+`_SLOT_CREDIT_MAX_S` (3,600 s)), so the hard ceiling is budget + that credit:
+a 900 s run can last 2,700 s, a 3,600 s run two hours, the worst case.
+`hard_ceiling_seconds()` is the one place that figure is worked out; the
+engine's hard deadline, the session-budget pre-flight, the executor dispatch
+timeout and the tool description all use it. When the tool registry
+resolves timeouts at dispatch time (`LIVE_TIMEOUTS`), `rlm_process`
+registers a callable, so a live change of the clock reaches the dispatcher
+without a restart.
+
+The child's sub-call stubs (`llm_query`, `rlm_query` and their batched
+forms) wait on the parent for the time left to the hard deadline plus 60 s:
+the parent sends the deadline with `load_context` as seconds from now. Without
+it they fall back to the longest possible run plus slack. So a long nested
+run is never abandoned by its own stub.
+
+A run that ends at the clock is recorded as `timeout`, including when the
+root model call was cut by the clock and raised something other than a
+timeout error; `failed` is kept for real failures with time left.
+
+Root REPL turns are capped by the constant `RLM_MAX_ITERATIONS` (500), a
+backstop the clock and the sub-call budget reach first; the turn prompt says
+"Turn i:" with no denominator, so the root does not pace itself to a cap.
+
+A session may have one `rlm_process` run in flight
 (worker) or two (other sessions); a further call is refused at once with the
 executor's refusal marker, before anything is staged.
 
