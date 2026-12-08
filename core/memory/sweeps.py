@@ -339,6 +339,12 @@ CONSOLIDATION_SKIP_DAYS = 7
 # sweep step past a cluster the provider just refused instead of ending the
 # cycle having done nothing.
 _MAX_CLUSTER_ATTEMPTS = 3
+# High-confidence reroutes (no LLM) per snooze cycle.
+REROUTE_HIGH_CAP = 50
+# Files the compaction rung handles per snooze cycle.
+COMPACT_FILES_PER_CYCLE = 25
+# Health notice when live user-profile entries pass this count.
+PROFILE_ALERT_ENTRIES = 2500
 
 
 def _cluster_key(cluster: list[str]) -> str:
@@ -796,7 +802,7 @@ async def reroute_misplaced_entries(
     rerouted = 0
 
     # ── Pass 1: high-confidence reroutes (no LLM), capped per cycle ──
-    for item in high_conf[: max(1, int(settings.memory_reroute_high_cap))]:
+    for item in high_conf[: max(1, int(REROUTE_HIGH_CAP))]:
         if is_cancelled():
             break
         entry = item["entry"]
@@ -1072,7 +1078,7 @@ async def enrich_tags(store, is_cancelled: Callable[[], bool], *, max_entries: i
 async def compact_memory_files(store, db, is_cancelled: Callable[[], bool]) -> int:
     """Drop tombstones whose body is live elsewhere (core.memory.compact).
 
-    Bounded: up to `memory_compact_files_per_cycle` files whose mtime changed
+    Bounded: up to `COMPACT_FILES_PER_CYCLE` files whose mtime changed
     since their last compaction, largest first. Also seeds the move ledger
     once from the @merged_from/@merged_at hops already in the files.
     Returns sections dropped.
@@ -1106,7 +1112,7 @@ async def compact_memory_files(store, db, is_cancelled: Callable[[], bool]) -> i
             if seen.get(md_path.stem) != int(st.st_mtime):
                 rows.append((st.st_size, md_path.stem))
         rows.sort(reverse=True)
-        return [n for _, n in rows[: max(1, int(settings.memory_compact_files_per_cycle))]]
+        return [n for _, n in rows[: max(1, int(COMPACT_FILES_PER_CYCLE))]]
 
     # Lessons nobody needed for 90 days (no-op until 90 days after the
     # lessons ledger started on this box).
@@ -1179,7 +1185,7 @@ def _notify_churn(health: dict) -> None:
         reasons.append("large or tombstone-heavy files: " + ", ".join(health["bloated_files"][:5]))
     if (health.get("moves_24h") or 0) > 1000:
         reasons.append(f"{health['moves_24h']} entry moves in 24 h")
-    if (health.get("profile_entries") or 0) > int(settings.profile_alert_entries):
+    if (health.get("profile_entries") or 0) > int(PROFILE_ALERT_ENTRIES):
         reasons.append(f"{health['profile_entries']} user-profile entries")
     if (health.get("bodies_at_breaker") or 0) > 100:
         reasons.append(f"{health['bodies_at_breaker']} entries frozen by the move breaker")
