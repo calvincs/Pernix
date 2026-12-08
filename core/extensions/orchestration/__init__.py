@@ -976,7 +976,7 @@ def _turn_progress(wid: str, worker_obj) -> list[str]:
 
 
 def _rlm_run_progress(wid: str) -> str:
-    """"rlm_process run <id>: iteration k, n sub-calls" for the session's
+    """ "rlm_process run <id>: iteration k, n sub-calls" for the session's
     newest running RLM run, or ""."""
     try:
         for run in db.list_rlm_runs(session_id=wid, limit=5):
