@@ -30,9 +30,9 @@ Rules the callers rely on:
 
 `link` is a small dict the client turns into an "open" button:
   {"kind": "session", "id": <session_id>}   or   {"kind": "tab", "tab": "skills"|"dream"|"jobs"|"mcp"|"settings"|"spaces"}
-("learning" — the retired adaptive layer's tab — still appears on rows written
-before 3.2; the client opens the Self-tuning group for it. "canary" appears
-on rows written before the canary suite was removed.)
+("learning" and "canary" still appear on rows written before the adaptive
+layer and the canary suite were removed; the client has no target for either,
+so its plain "Open" button just opens the Explorer.)
 """
 
 from __future__ import annotations
