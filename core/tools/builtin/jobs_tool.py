@@ -899,6 +899,48 @@ def kill_for_sessions(session_ids: list[str]) -> int:
     return stopped
 
 
+def stop_jobs_of_deleted(session_ids: list[str]) -> int:
+    """The job step of every session delete: stop each session's jobs (rows
+    written `killed`). Logs one line per session that had jobs, without the
+    id for an incognito one. Returns how many jobs had processes signalled.
+    Never raises."""
+    from db import models as db
+
+    stopped = 0
+    for sid in session_ids:
+        jobs, signalled = _stop_session_jobs(sid)
+        stopped += signalled
+        if not jobs:
+            continue
+        try:
+            private = bool(db.incognito_root_of(sid))
+        except Exception:
+            private = True
+        who = "an incognito session" if private else f"session {sid[:12]}"
+        logger.info("Deleted %s had %d job(s): %d stopped", who, len(jobs), signalled)
+    return stopped
+
+
+def delete_session_and_jobs(session_id: str) -> None:
+    """Delete a session row the way the full delete treats its jobs: the
+    jobs of the session and of every session below it are stopped first,
+    then the row goes (db.delete_session cascades to the workers).
+
+    For callers that delete a row directly, outside the session manager.
+    Blocking (signalling waits up to a few seconds): call it from a worker
+    thread, never on the event loop. The job step never raises; the row is
+    deleted even when it fails, and a failure of the delete itself raises
+    as db.delete_session does."""
+    from db import models as db
+
+    try:
+        family = list(dict.fromkeys([session_id, *db.descendant_ids(session_id)]))
+        stop_jobs_of_deleted(family)
+    except Exception as e:
+        logger.warning("Job cleanup failed during session delete: %s", type(e).__name__)
+    db.delete_session(session_id)
+
+
 def register(reg) -> None:
     if not settings.jobs_enabled:
         return

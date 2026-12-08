@@ -23,6 +23,7 @@ from pathlib import Path
 
 from config import settings
 from core.pools import run_background
+from core.tools.builtin.jobs_tool import delete_session_and_jobs
 from db import models as db
 
 logger = logging.getLogger("pernix.retention")
@@ -106,9 +107,18 @@ def prune_cron(
         _digest_pruned("cron", [_session_digest_line(r) for r in doomed])
     except Exception as e:
         logger.warning("Cron prune digest failed (prune continues): %s", e)
+    # Each session through the job-aware delete: a cron run's turn can leave
+    # a job running. Same criteria as db.prune_cron_sessions.
+    sessions = 0
+    for row in db.list_cron_sessions_before(session_max_age_days):
+        try:
+            delete_session_and_jobs(row["id"])
+            sessions += 1
+        except Exception as e:
+            logger.warning("Cron prune: could not delete session %s: %s", row["id"][:12], e)
     return {
         "runs": db.prune_cron_runs(max_age_days=max_age_days, keep_per_job=keep_per_job),
-        "sessions": db.prune_cron_sessions(max_age_days=session_max_age_days),
+        "sessions": sessions,
         "state_log": db.prune_state_log(
             max_age_days=state_log_max_age_days, keep_per_session=state_log_keep_per_session
         ),
@@ -287,7 +297,9 @@ async def prune_worker_sessions(retention_days: int | None = None) -> int:
             continue
 
         try:
-            await asyncio.to_thread(db.delete_session, sid)
+            # A worker runs tools, so it (or a sub-worker the cascade takes
+            # with it) can own a job that is still running.
+            await asyncio.to_thread(delete_session_and_jobs, sid)
             pruned += 1
         except Exception as e:
             logger.warning("Retention: could not delete worker session %s: %s", sid, e)
@@ -512,7 +524,8 @@ async def prune_rlm_runs(retention_days: int | None = None) -> int:
             # manager._purge_rlm_artifacts, which handles the other direction
             # (session deleted first).
             if run.get("ui_session_id"):
-                db.delete_session(run["ui_session_id"])
+                # Off the loop: the helper's job step may wait on signals.
+                await asyncio.to_thread(delete_session_and_jobs, run["ui_session_id"])
             deleted += 1
         except Exception as e:
             logger.warning("Snooze RLM cleanup: error deleting run %s: %s", run_id, e)
