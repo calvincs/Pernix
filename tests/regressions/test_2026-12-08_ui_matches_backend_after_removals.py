@@ -179,3 +179,15 @@ def test_browser_timeout_has_no_client_bounds():
     st = _src("static/js/components/modals/settings.js")
     line = next(ln for ln in st.splitlines() if "key: 'browser_timeout'" in ln)
     assert "min:" not in line and "max:" not in line
+
+
+# U14: the UI gate seeds flagged and unchecked rows in the stored shape and
+# asserts their cards; its comments no longer wait for a backend that exists.
+def test_ui_gate_seeds_and_asserts_the_check_verdicts():
+    seed = _src("tools/ui-gate/seed.py")
+    assert "from core.worker_checks import checks_row" in seed
+    assert '"checked": True' in seed and '"checked": False' in seed
+    gate = _src("tools/ui-gate/check.py")
+    assert "def check_rows(browser)" in gate and "check_rows(browser)" in gate.split("def check_rows")[1]
+    assert "check: flagged" in gate and "check: unchecked" in gate
+    assert "trust-loop backend" not in gate

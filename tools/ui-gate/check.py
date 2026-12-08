@@ -51,13 +51,11 @@ results = []  # (viewport, name, ok, detail, level)
 console_errors = []
 
 
-# The route that legitimately 404s until the trust-loop backend (W2)
-# merges: the client asks ONCE per page load whether this server can store a
-# message rating. Chromium logs a
-# fetch that comes back 404 as a console error, so an unfiltered gate would
-# fail on the exact degradation path the client is written to handle — the
-# one message_feedback() below asserts. Once the routes exist nothing matches
-# this and the allowance costs nothing.
+# The rating routes exist (api/routers/sessions.py), but feedback_absent()
+# makes them 404 on purpose to drive the older-server path: the client asks
+# ONCE per page load whether this server can store a message rating, and
+# Chromium logs a fetch that comes back 404 as a console error. Without this
+# allowance that pass would fail on the exact degradation path it asserts.
 PENDING_ROUTES = ("/feedback",)
 
 # Their settings siblings: rows registered here in the browser whose keys the
@@ -918,19 +916,24 @@ LANE_TICKS = [3, 1, 3]  # tool calls per turn — one tick each
 LANE_ERROR_TICKS = [1, 0, 1]
 
 
-def timeline_sid():
+def timeline_sid(title=TIMELINE_TITLE):
     path = os.path.join(os.getcwd(), "data", "sessions.db")
     if not os.path.exists(path):
         return ""
     conn = sqlite3.connect(path, timeout=10)
     try:
-        row = conn.execute("SELECT id FROM sessions WHERE title = ? LIMIT 1", (TIMELINE_TITLE,)).fetchone()
+        row = conn.execute("SELECT id FROM sessions WHERE title = ? LIMIT 1", (title,)).fetchone()
         return row[0] if row else ""
     finally:
         conn.close()
 
 
 TIMELINE = timeline_sid()
+
+# seed.py's check-results session: worker-check rows in the shape
+# core/worker_checks.checks_row stores, and old rows older builds left.
+CHECKS_TITLE = "Check results and old rows"
+CHECKS = timeline_sid(CHECKS_TITLE)
 
 
 def open_timeline(pg, tab=None):
@@ -1197,6 +1200,92 @@ def lane_geometry(lane):
     if lane["errTicks"] != LANE_ERROR_TICKS:
         bad.append(f"error ticks {lane['errTicks']} not {LANE_ERROR_TICKS}")
     return bad
+
+
+CHECK_CARDS_JS = r"""() => {
+  const inner = document.getElementById('messages-inner');
+  const cards = [...(inner ? inner.querySelectorAll('.reflect-activity') : [])].map(c => ({
+      chip: ((c.querySelector('.reflect-badge')||{}).className || ''),
+      head: ((c.querySelector('.reflect-header')||{}).textContent || '').trim(),
+      collapsed: c.classList.contains('scout-collapsed'),
+      body: ((c.querySelector('.scout-body')||{}).textContent || ''),
+  }));
+  const chipColour = (cls) => { const e = inner && inner.querySelector('.reflect-badge.' + cls);
+                                return e ? getComputedStyle(e).backgroundColor : ''; };
+  return {cards, flaggedBg: chipColour('reflect-flagged'), uncheckedBg: chipColour('reflect-unchecked'),
+          text: inner ? inner.textContent : ''};
+}"""
+
+STORY_JS = r"""() => ({
+  story: (document.getElementById('timeline-story')||{}).textContent || '',
+  chips: [...document.querySelectorAll('#timeline-story .tl-verify-head .tl-chip')].map(c => [c.className, c.textContent.trim()]),
+})"""
+
+
+def _select_lane_turn(pg, turn):
+    pg.evaluate(f"() => document.querySelector('#timeline-lane .tl-lane-row[data-turn=\"{turn}\"]')?.click()")
+    time.sleep(0.4)
+    return pg.evaluate(STORY_JS)
+
+
+def check_rows(browser):
+    """m1: the worker checks' verdicts read as checks, in the transcript and
+    in the State timeline's Verify card."""
+    if not CHECKS:
+        check("check-rows", "check-results session seeded", False, f"no session titled {CHECKS_TITLE!r}")
+        return
+    ctx = browser.new_context(viewport={"width": 1280, "height": 900}, color_scheme="dark")
+    pg = ctx.new_page()
+    pg.on("console", console_sink("check-rows"))
+    pg.on("pageerror", lambda e: console_errors.append(f"[check-rows] pageerror: {e}"))
+    goto_home(pg)
+    time.sleep(1.6)
+    open_session(pg, CHECKS, False)
+    pg.wait_for_selector("#messages-inner .reflect-activity", timeout=10000)
+    cards = pg.evaluate(CHECK_CARDS_JS)
+    pg.screenshot(path=f"{shots}/{tag}-check-rows.png")
+    fl = next((c for c in cards["cards"] if "reflect-flagged" in c["chip"]), None)
+    un = next((c for c in cards["cards"] if "reflect-unchecked" in c["chip"]), None)
+    check(
+        "check-rows",
+        "transcript: a flagged check card is open, styled, and names the missing file",
+        bool(fl)
+        and fl["head"].endswith("check: flagged")
+        and not fl["collapsed"]
+        and "report.md" in fl["body"]
+        and cards["flaggedBg"] not in ("", "rgba(0, 0, 0, 0)"),
+        {"card": fl, "bg": cards["flaggedBg"]},
+    )
+    check(
+        "check-rows",
+        "transcript: an unchecked card is folded and styled",
+        bool(un)
+        and un["head"].endswith("check: unchecked")
+        and un["collapsed"]
+        and cards["uncheckedBg"] not in ("", "rgba(0, 0, 0, 0)"),
+        {"card": un, "bg": cards["uncheckedBg"]},
+    )
+    check("check-rows", "transcript: no card speaks as the old grader", "reflect —" not in cards["text"], "")
+
+    pg.click("#state-badge")
+    time.sleep(0.6)
+    pg.wait_for_selector("#timeline-lane .tl-lane-row", timeout=15000)
+    s1 = _select_lane_turn(pg, 1)
+    s2 = _select_lane_turn(pg, 2)
+    pg.screenshot(path=f"{shots}/{tag}-check-rows-story.png")
+    check(
+        "check-rows",
+        "Verify card: check 1 carries the flagged chip in the fail style",
+        "check 1" in s1["story"] and any("tl-chip-fail" in c and t == "flagged" for c, t in s1["chips"]),
+        s1["chips"],
+    )
+    check(
+        "check-rows",
+        "Verify card: an unchecked turn shows the unchecked chip",
+        any(t == "unchecked" for _, t in s2["chips"]),
+        s2["chips"],
+    )
+    ctx.close()
 
 
 def timeline_lane(browser, light=False):
@@ -2087,12 +2176,12 @@ def space_suggestions_flow(browser):
 # ---------------------------------------------------------------------------
 # The thumbs on an assistant answer
 # ---------------------------------------------------------------------------
-# The rating routes arrive with the trust-loop backend (W2), so
-# these passes supply the routes themselves with page.route(). That is not a
-# workaround: stubbing is the only way to drive the whole loop — a stored
+# These passes supply the rating routes themselves with page.route(), though
+# the server has them. That is not a workaround: stubbing is the only way to
+# drive the whole loop — a stored
 # rating, a toggle, an undo, an optional note — deterministically, without a
-# turn actually running. The un-stubbed half (this server has neither route)
-# is asserted by feedback_absent() at the end, because "the controls are
+# turn actually running. The older-server half (neither route answers) is
+# asserted by feedback_absent() at the end, which 404s them on purpose, because "the controls are
 # simply not there" is what the client promises on an older server.
 
 ACTIONS_JS = r"""() => {
@@ -2744,6 +2833,10 @@ with sync_playwright() as p:
             check("desktop", "desktop baseline present", False, "run with tag=baseline first")
     except Exception as e:
         check("desktop", "desktop pass completed", False, str(e))
+    try:
+        check_rows(browser)
+    except Exception as e:
+        check("check-rows", "check rows pass completed", False, f"{e}\n{traceback.format_exc()[-400:]}")
     try:
         state_map_colours(browser)
     except Exception as e:
