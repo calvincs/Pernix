@@ -21,6 +21,7 @@ import httpx
 from config import settings
 from core.llm import reasoning as reasoning_mod
 from core.llm.errors import FailoverError, FailoverReason
+from core.llm.router import no_backup
 from core.llm.semaphore import (
     PRIORITY_BACKGROUND,
     PRIORITY_ORCHESTRATOR,
@@ -1683,7 +1684,9 @@ async def _run_scout_llm(
         # Scout is background work for the model: it takes the background
         # reasoning effort. At the default effort a reasoning model thought for
         # 4-8K tokens before a report of under 1K.
-        with reasoning_mod.background_work():
+        # no_backup: a provider error or timeout on the scout's model is
+        # never retried on the Backup model by the router.
+        with reasoning_mod.background_work(), no_backup():
             response = await client.chat(
                 messages=messages,
                 model=model,
@@ -1931,7 +1934,7 @@ async def _correct_missed_submit(
             }
         )
     try:
-        with reasoning_mod.background_work():
+        with reasoning_mod.background_work(), no_backup():
             retry = await client.chat(
                 messages=follow_up,
                 model=model,

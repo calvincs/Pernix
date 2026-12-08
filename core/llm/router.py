@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
+import contextvars
 import logging
 import time
 
@@ -23,6 +25,22 @@ logger = logging.getLogger("pernix.llm.router")
 # normalize_for_openrouter() applied to compiled messages. Ollama is more
 # permissive and gets the raw compile output.
 OPENAI_FORMAT_PROVIDERS = frozenset({"openrouter", "openai"})
+
+# One-shot calls made inside no_backup() never fail over to the Backup model:
+# the provider's own classified error is raised instead. The scout runs under
+# it (the scout never calls another model, whatever the primary did).
+_no_backup: contextvars.ContextVar[bool] = contextvars.ContextVar("pernix_no_backup", default=False)
+
+
+@contextlib.contextmanager
+def no_backup():
+    """Within this block ProviderRouter.chat never retries on settings.fallback_model."""
+    token = _no_backup.set(True)
+    try:
+        yield
+    finally:
+        _no_backup.reset(token)
+
 
 # --- Local outage window ------------------------------------------------------
 # A self-hosted model server that restarts (a model reload takes about a
@@ -304,6 +322,8 @@ class ProviderRouter:
         a tool-carrying request: answering it with text the caller cannot tell
         from a finished answer is worse than surfacing the primary's error.
         """
+        if _no_backup.get():
+            return False
         backup = settings.fallback_model
         if not backup or not self._fallback_eligible(provider):
             return False
