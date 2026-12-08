@@ -165,15 +165,8 @@ def test_dream_stall_checks_are_log_tier():
 
 
 def _seed_review_items():
-    # Leftover canary and adaptive proposal rows no longer count (both queues
-    # were retired in 3.2; the table stays as history).
-    with connect_sessions() as conn:
-        for producer, payload in (("canary_propose", {"canary": {"name": "c1"}}), ("dream", [{"action": "create"}])):
-            conn.execute(
-                "INSERT INTO adaptive_proposals (producer, payload_json, status, created_at) "
-                "VALUES (?, ?, 'pending', '2026-09-01T00:00:00+00:00')",
-                (producer, json.dumps(payload)),
-            )
+    # The canary and adaptive proposal queues were retired in 3.2 and their
+    # table was dropped by migration v54; only skill proposals count.
     low = db.add_skill_proposal("s", "Notes", "p", "add a line", 0.3)
     big = db.add_skill_proposal("s", "Notes", "p", "x" * 5000, 0.9)
     db.add_skill_proposal("s", "Notes", "p", "add a line", 0.9)  # auto-applies: not counted

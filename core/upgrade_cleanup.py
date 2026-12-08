@@ -15,6 +15,8 @@ What it removes, and nothing else:
                                     (<data>/eval/ too, when that leaves it empty)
   <workspace>/dreams/DREAM-*.md     the periodic dream reports
                                     (the folder too, when that leaves it empty)
+  <data>/adaptive/                  the retired adaptive layer's rendered
+                                    rule file and its retirement export
 
 Every path is fixed under the data folder or the workspace. A symlink at
 one of them is unlinked, never followed. The step is idempotent, logs each
@@ -102,6 +104,7 @@ def remove_leftovers(data_root: Path | str | None = None, workspace: Path | str 
         _remove_tree(data / "eval" / "grader", "grader hold-out fixtures", removed)
         _remove_dir_if_empty(data / "eval", "empty eval folder", removed)
         _remove_dream_reports(work / "dreams", removed)
+        _remove_tree(data / "adaptive", "retired adaptive layer files", removed)
     except Exception as e:
         logger.warning("Upgrade cleanup failed: %s", e)
     return removed

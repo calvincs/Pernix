@@ -30,6 +30,8 @@ def tree(tmp_path):
     (work / "dreams").mkdir(parents=True)
     (work / "dreams" / "DREAM-2026-11-01.md").write_text("report")
     (work / "dreams" / "DREAM-2026-11-08.md").write_text("report")
+    (data / "adaptive").mkdir()
+    (data / "adaptive" / "ADAPTIVE.md").write_text("rules")
     # Things that must survive.
     (data / "skills" / "a-skill").mkdir(parents=True)
     (data / "skills" / "a-skill" / "SKILL.md").write_text("skill")
@@ -48,13 +50,14 @@ def test_it_removes_the_leftovers_and_nothing_else(tree, caplog):
     assert not (work / ".canary-serve").exists()
     assert not (data / "eval").exists()
     assert not (work / "dreams").exists()
+    assert not (data / "adaptive").exists()
     assert (data / "skills" / "a-skill" / "SKILL.md").read_text() == "skill"
     assert (data / "settings.json").exists()
     assert (work / "project" / "notes.md").read_text() == "mine"
 
-    assert len(removed) == 6
+    assert len(removed) == 7
     logged = [r.getMessage() for r in caplog.records]
-    assert sum(m.startswith("Upgrade cleanup: removed") for m in logged) == 6
+    assert sum(m.startswith("Upgrade cleanup: removed") for m in logged) == 7
     assert any("canaries" in m for m in logged)
 
 

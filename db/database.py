@@ -1479,6 +1479,19 @@ MIGRATIONS: list[tuple[int, str, list[str]]] = [
                   OR key LIKE 'dream_replays:%'""",
         ],
     ),
+    (
+        54,
+        "drop the tables of the retired adaptive layer",
+        [
+            # The layer was retired in 3.2 and its rows were kept as history.
+            # The export script was their last reader and is gone, so the
+            # tables go too. Their indexes go with them.
+            "DROP TABLE IF EXISTS adaptive_events",
+            "DROP TABLE IF EXISTS adaptive_proposals",
+            "DROP TABLE IF EXISTS adaptive_batches",
+            "DROP TABLE IF EXISTS adaptive_entries",
+        ],
+    ),
 ]
 
 

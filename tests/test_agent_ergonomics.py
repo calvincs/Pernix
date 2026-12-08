@@ -18,19 +18,6 @@ def _iso(days_ago: float = 0.0) -> str:
     return (datetime.now(timezone.utc) - timedelta(days=days_ago)).isoformat()
 
 
-def _adaptive_entry(entry_id: str, kind: str, source: str, content: str) -> None:
-    """A leftover adaptive_entries row (the table outlived the layer in 3.2)."""
-    from db.database import connect_sessions
-
-    stamp = _iso(10)
-    with connect_sessions() as conn:
-        conn.execute(
-            "INSERT INTO adaptive_entries (id, kind, scope, title, content, risk, version, status, source, "
-            "created_at, updated_at) VALUES (?, ?, 'global', ?, ?, 'low', 1, 'active', ?, ?, ?)",
-            (entry_id, kind, entry_id, content, source, stamp, stamp),
-        )
-
-
 # ---------------------------------------------------------------------------
 # Turn-boundary ledger (Tier 1)
 # ---------------------------------------------------------------------------
@@ -160,15 +147,13 @@ def test_remember_supersede_routes_to_update(monkeypatch):
 # ---------------------------------------------------------------------------
 
 
-def test_federated_sections_skip_retired_adaptive_entries():
-    """The adaptive layer is retired (3.2): its rows stay as history but are
-    no longer a federated store, so a matching entry must not surface."""
+def test_federated_sections_have_no_adaptive_store():
+    """The adaptive layer is retired (3.2) and its tables are dropped (v54):
+    nothing adaptive is federated, and no hits is an empty string."""
     from core.tools.builtin.memory_tools import _federated_sections
 
-    _adaptive_entry("yt-hint", "routing_hint", "refine", "Prefer youtube captions before whisper transcription.")
     out = _federated_sections("youtube captions workflow")
     assert "[adaptive/" not in out
-    assert "yt-hint" not in out
     # No hits → empty string, not a header over nothing.
     assert _federated_sections("zqxwv nonexistent") == ""
 
