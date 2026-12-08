@@ -31,8 +31,9 @@ def test_the_state_machine_has_one_retry_edge():
     retry_edges = {
         reason for (state, reason), to in sv2.TRANSITIONS.items() if state == S.FINALIZING and to == S.SCOUTING
     }
-    assert retry_edges == {"reflect-retry"}
-    assert sv2._RETRY_REASONS == frozenset({"reflect-retry"})
+    # check-retry, plus its pre-3.5.2 name for old state-log rows.
+    assert retry_edges == {"check-retry", "reflect-retry"}
+    assert sv2._RETRY_REASONS == frozenset({"check-retry", "reflect-retry"})
 
 
 def test_the_manager_and_the_client_carry_no_eval_retry_path():

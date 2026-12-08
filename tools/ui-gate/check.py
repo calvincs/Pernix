@@ -910,7 +910,7 @@ TIMELINE_TITLE = "State timeline — three turns"
 # share of that turn's own elapsed_ms. Every row is normalised to itself, so
 # these are the percentages of the row's bar, not of anything global.
 LANE_SHAPE = [
-    ("1", [10, 30, 5, 10, 40, 5]),  # a reflect retry: the arc runs twice
+    ("1", [10, 30, 5, 10, 40, 5]),  # a check retry: the arc runs twice
     ("2", [10, 25, 20, 40, 5]),  # a compaction round trip in the middle
     ("3", [10, 70, 20]),  # plain, and the one whose Story is asserted
 ]

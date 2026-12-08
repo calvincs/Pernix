@@ -519,7 +519,7 @@ async def _apply_check_retry(session_id: str, session: dict, session_obj, check_
     if turn.retry_count >= max_retries:
         logger.info("Checks failing for %s but retry cap reached (%d)", session_id, turn.retry_count)
         if emit:
-            emit({"type": "reflect.exhausted", "attempts": turn.retry_count, "max": max_retries, "last_result": ""})
+            emit({"type": "check.exhausted", "attempts": turn.retry_count, "max": max_retries, "last_result": ""})
         return
     if turn.retry_count >= 2:
         started = None
@@ -533,7 +533,7 @@ async def _apply_check_retry(session_id: str, session: dict, session_obj, check_
         if repeat:
             logger.warning("Retry circuit breaker for %s after %d attempts: %s", session_id, turn.retry_count, repeat)
             if emit:
-                emit({"type": "reflect.circuit_breaker", "attempts": turn.retry_count, "signature": repeat})
+                emit({"type": "check.circuit_breaker", "attempts": turn.retry_count, "signature": repeat})
             try:
                 await asyncio.to_thread(
                     db.add_message,

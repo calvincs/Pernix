@@ -212,7 +212,7 @@ def _build_retry_directive(session) -> str:
 
 
 # The states whose exit routes through _map_termination_to_v2_reason: the
-# loop-complete finally in _run_agent_safe and the reflect-retry finally both
+# loop-complete finally in _run_agent_safe and the check-retry finally both
 # use this tuple. It is a module constant so the regression test can multiply
 # it by the mapping below and assert every resulting (state, reason) pair is
 # declared in sv2.TRANSITIONS — an undeclared pair is rejected silently and
@@ -3397,7 +3397,7 @@ class SessionManager:
         session.error = None  # Clear previous error for fresh retry
         try:
             # FINALIZING → SCOUTING (new retry_index for the state log)
-            if not _go(session, sv2.SessionStateV2.SCOUTING, "reflect-retry"):
+            if not _go(session, sv2.SessionStateV2.SCOUTING, "check-retry"):
                 return  # no retry run; the caller's loop sees FINALIZING again
 
             await self._run_scout_and_process(session, message, is_retry=True)

@@ -73,6 +73,8 @@ Generated from `core/notices.py`. *Session types* lists where a category's tier 
 | `system.embeddings_switched`, `system.embeddings_recovered` | log | |
 | `system.tavily_key`, `system.tavily_limit`, `system.memory_oversized`, `system.push_rejected` | bell | |
 
+A failing check that runs out of retries is not a notification: it arrives as the SSE event `check.exhausted` or `check.circuit_breaker` and shows in the conversation. Their names before 3.5.2, `reflect.exhausted` and `reflect.circuit_breaker`, are still accepted until 3.5.3; no tier override was ever keyed by them.
+
 ## For contributors
 
 Never call `db.add_notification` — call `core.notices.notify(category, title, body, …)` and, when the cause goes away, `core.notices.resolve(category, subject)`. A new kind of notification is a new entry in `CATEGORIES` with one tier; a test fails if a call site names an unregistered category or writes to the table directly. `notify()` never raises and never calls a model, and only the interrupt tier reaches the event bus, so a notice can never cause another notice.

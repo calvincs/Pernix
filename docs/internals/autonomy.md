@@ -124,7 +124,7 @@ Retries come only from a failing worker check, capped per turn by
 in the post-turn hook ([turn close](reflect-and-snooze.md)) compares the last
 two attempts of this turn: both `retry`, same `failure_cause`, and reasoning
 text ≥ 0.7 similar. If they match, the next retry is *refused* —
-`reflect.circuit_breaker {attempts, signature}` is emitted and a notice row
+`check.circuit_breaker {attempts, signature}` is emitted and a notice row
 lands in the transcript. A loop that has failed identically twice will not
 become correct on the third identical attempt; it needs a different approach
 or a human. The retry counter resets on every genuine user turn.

@@ -465,7 +465,7 @@ async def stream_with_failover(
                 elif event.type == StreamEventType.DONE:
                     # The provider's finish_reason lets the caller detect
                     # max_tokens truncation and continue in-turn instead of
-                    # paying for a full reflect-retry.
+                    # paying for a full check-retry.
                     finish_reason = event.finish_reason
 
         except asyncio.CancelledError:

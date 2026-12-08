@@ -431,7 +431,7 @@ tl_log(
     1,
     "finalizing",
     "scouting",
-    "reflect-retry",
+    "check-retry",
     t1 + 45 * SEC,
     elapsed_ms=5 * SEC,
     retry_index=1,

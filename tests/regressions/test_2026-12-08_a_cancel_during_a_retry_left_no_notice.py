@@ -46,7 +46,7 @@ def _retrying(mgr, monkeypatch, **create):
     session.turn.retry_requested = True
 
     async def cancelled_retry(session, message, system_prompt):
-        sv2.transition(session, S.SCOUTING, "reflect-retry")
+        sv2.transition(session, S.SCOUTING, "check-retry")
         sv2.transition(session, S.CANCELLING, "cancel-requested", termination_reason=sv2.TerminationReason.CANCELLED)
         raise asyncio.CancelledError
 

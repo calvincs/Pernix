@@ -224,5 +224,5 @@ async def test_a_failing_gate_requests_one_retry_without_a_model(mock_llm_client
     obj.turn.retry_requested = False
     await _apply_check_retry(sid, db.get_session(sid), obj, [failing], emit=events.append)
     assert obj.turn.retry_requested is False
-    assert [e["type"] for e in events] == ["reflect.retry", "reflect.exhausted"]
+    assert [e["type"] for e in events] == ["reflect.retry", "check.exhausted"]
     assert mock_llm_client.call_count == 0

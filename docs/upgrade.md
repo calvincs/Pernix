@@ -236,6 +236,14 @@ its first start on the new version.
   off); the next save writes the new names. A settings POST that uses an old
   name is saved under the new one. The old names are read until **3.5.3**,
   which removes the alias.
+- **Retry reason and events.** The state-log reason for a check retry is
+  now `check-retry` (was `reflect-retry`), and the SSE events
+  `reflect.exhausted` and `reflect.circuit_breaker` are now
+  `check.exhausted` and `check.circuit_breaker`. The server writes and sends
+  only the new names; the state machine, the State timeline and the browser
+  still accept the old ones, so older rows and records render. `GET
+  /api/sessions/{id}/turns` sends `retry_count` and, until 3.5.3, the old
+  `reflect_count`. The old names go in **3.5.3**.
 
 ### Settings removed: limits that became constants
 

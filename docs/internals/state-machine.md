@@ -56,7 +56,7 @@ PAUSE_REQUESTED  → CANCELLING        reason=cancel-during-pause
 PAUSED           → PROCESSING        reason=resume
 PAUSED           → CANCELLING        reason=cancel-during-pause
 CANCELLING       → IDLE_READY        reason=cancel-complete|cancel-timeout
-FINALIZING       → SCOUTING          reason=reflect-retry  (same turn_id, retry_index++)
+FINALIZING       → SCOUTING          reason=check-retry    (same turn_id, retry_index++; reflect-retry before 3.5.2)
 FINALIZING       → IDLE_READY        reason=turn-complete|finalize-error
 AWAITING_USER    → SCOUTING          reason=answer-received    (new turn_id, parent_turn_id=prev)
 AWAITING_USER    → CANCELLING        reason=cancel-requested
@@ -91,7 +91,7 @@ ERROR, returns `False`), and returns the bool; a refusal is also logged at
 WARNING as "the step after it is skipped". Sites whose next step depends on the
 move branch on `False` and leave the session in its real state: turn start (no
 scout, no agent, no finalize), `scout-done` (no agent run; still SCOUTING means
-the write failed, so the turn fails through `scout-error`), `reflect-retry` (no
+the write failed, so the turn fails through `scout-error`), `check-retry` (no
 retry run), `workers-still-pending` (no park stamp; the turn closes through
 `turn-complete`), pause and resume (the pause gate is put back and the control
 returns `rejected`), and the cancel endpoint's AWAITING_USER path (no
@@ -119,7 +119,7 @@ Accepted transitions update `sessions.state_v2` and append the log in the same t
 Table: `session_state_log` (append-only). Columns: `session_id, turn_id, parent_turn_id, retry_index, compaction_count, from_state, to_state, reason, termination_reason, reflect_count, timestamp_ms, elapsed_ms` (`reflect_count` holds the turn's check-retry count; Python reads it as `retry_count`, and the column keeps its old name. Plus `eval_count`, a retired column nothing writes or reads).
 
 - `turn_id` increments on `prompt-arrived`, `answer-received` and `workers-complete`. An answer turn gets `parent_turn_id = <previous turn_id>` so the UI can group multi-round dialogs.
-- `retry_index` increments on `reflect-retry`; all rows in a retry share the same `turn_id`.
+- `retry_index` increments on `check-retry` (and on `reflect-retry`, its name before 3.5.2: an old row still validates and renders, until 3.5.3); all rows in a retry share the same `turn_id`.
 - `compaction_count` increments each time PROCESSING → COMPACTING happens within a retry.
 - Retention: `retention.prune_cron()` (`core/retention.py:84-109`) prunes rows older than 30 days while keeping the most recent 500 per session, so the last turn of every session stays inspectable regardless of age. Snooze's Activity 7 (`cron_cleanup`) and maintenance's 24h fallback own the cadence; the sweep itself lives in `core/retention.py`, not `core/snooze.py`.
 
@@ -131,7 +131,7 @@ Table: `session_state_log` (append-only). Columns: `session_id, turn_id, parent_
 
 Existing payload-detail events (`scout.start`, `stream.token`, `tool.call.*`, `context.compacting`, `reflect.*`, `turn.complete`, `worker.started`) remain and continue to fire. Later additions on the same stream:
 
-- `reflect.circuit_breaker {attempts, signature}` (`sessions/hooks.py`, `_apply_check_retry`) — a check retry was refused because the last two attempts failed identically.
+- `check.circuit_breaker {attempts, signature}` (named `reflect.circuit_breaker` before 3.5.2; the client accepts both) (`sessions/hooks.py`, `_apply_check_retry`) — a check retry was refused because the last two attempts failed identically.
 - `goal.budget_exceeded {reason}` (`core/agent.py:1858`) — the in-turn budget checkpoint tripped mid-round; the loop breaks with `termination_reason="budget_exhausted"`.
 - `goal.continuation {goal_id, ordinal, budget}` (`sessions/manager.py:767`) — an auto-continuation turn was enqueued for the active goal.
 - `context.view_pruned {stubbed}` (`core/context/compiler.py:1407`) — budget-gated view pruning stubbed N oversized tool results out of the compiled view.

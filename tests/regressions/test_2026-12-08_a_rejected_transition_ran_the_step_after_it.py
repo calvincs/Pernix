@@ -171,7 +171,7 @@ async def test_a_refused_retry_runs_no_scout(manager, monkeypatch):
     )
     pipeline = AsyncMock()
     monkeypatch.setattr(manager, "_run_scout_and_process", pipeline)
-    _refuse(monkeypatch, "reflect-retry")
+    _refuse(monkeypatch, "check-retry")
 
     await manager._run_agent_retry(session, "hi", "")
 

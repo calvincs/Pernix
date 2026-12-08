@@ -80,7 +80,7 @@ def test_reflect_retry_increments_retry_index_same_turn(session):
         termination_reason=sv2.TerminationReason.COMPLETE,
     )
     # Reflect says retry — FINALIZING → SCOUTING within the same user turn
-    sv2.transition(session, sv2.SessionStateV2.SCOUTING, "reflect-retry")
+    sv2.transition(session, sv2.SessionStateV2.SCOUTING, "check-retry")
     sv2.transition(session, sv2.SessionStateV2.PROCESSING, "scout-done")
     sv2.transition(
         session,
@@ -94,7 +94,7 @@ def test_reflect_retry_increments_retry_index_same_turn(session):
     # All rows share turn_id=1; retry_index goes 0 during first attempt,
     # 1 during the retry.
     assert {r["turn_id"] for r in rows} == {1}
-    retry_row = [r for r in rows if r["reason"] == "reflect-retry"][0]
+    retry_row = [r for r in rows if r["reason"] == "check-retry"][0]
     assert retry_row["retry_index"] == 1
     # All subsequent rows in the same retry keep retry_index=1
     after_retry = [r for r in rows if r["id"] > retry_row["id"]]

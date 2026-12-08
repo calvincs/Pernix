@@ -151,7 +151,7 @@ def three_turns():
             }
         ),
     )
-    _log(sid, 1, "finalizing", "scouting", "reflect-retry", d, retry_index=1, retry_count=1)
+    _log(sid, 1, "finalizing", "scouting", "check-retry", d, retry_index=1, retry_count=1)
     _msg(
         sid,
         "scout",

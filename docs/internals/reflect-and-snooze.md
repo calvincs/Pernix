@@ -53,9 +53,9 @@ A message queued behind the turn does not cancel the record. The hooks run in a 
 
 The only automatic retry is a failing worker check (`_apply_check_retry`). The failure text is appended to the turn's retry directive and the turn re-runs. A queued user message takes priority: the retry is dropped, a notice in the transcript says so, and the post-mortem still records the failed check. `AWAITING_USER` and errored turns get no retry.
 
-Retries are capped per turn by `check_max_retries` (default 2) and, for worker sessions, `check_max_retries_worker` (default 2). Before 3.5.2 they were named `reflect_max_retries` and `reflect_max_retries_worker`; a saved old name is still read until 3.5.3. At the cap Pernix emits `reflect.exhausted`.
+Retries are capped per turn by `check_max_retries` (default 2) and, for worker sessions, `check_max_retries_worker` (default 2). Before 3.5.2 they were named `reflect_max_retries` and `reflect_max_retries_worker`; a saved old name is still read until 3.5.3. At the cap Pernix emits `check.exhausted` (named `reflect.exhausted` before 3.5.2; the client still accepts the old name).
 
-**Circuit breaker.** From the second retry on, the last two post-mortems of this turn are compared. If both are `retry` with the same `failure_cause` and reasoning at least 0.7 similar (`difflib.SequenceMatcher`), the next retry is not run: Pernix emits `reflect.circuit_breaker {attempts, signature}` and writes a `notice` row into the transcript. A third identical attempt would repeat the failure, not correct it.
+**Circuit breaker.** From the second retry on, the last two post-mortems of this turn are compared. If both are `retry` with the same `failure_cause` and reasoning at least 0.7 similar (`difflib.SequenceMatcher`), the next retry is not run: Pernix emits `check.circuit_breaker {attempts, signature}` and writes a `notice` row into the transcript. A third identical attempt would repeat the failure, not correct it.
 
 ### Lessons
 
@@ -182,7 +182,7 @@ This is the slow feedback loop. You won't see it move the needle on a single tur
 
 ## Observability
 
-- **Retries** are emitted as `reflect.retry`, `reflect.exhausted` and `reflect.circuit_breaker` SSE events. The UI's **State timeline** shows them inline with the turn.
+- **Retries** are emitted as `reflect.retry`, `check.exhausted` and `check.circuit_breaker` SSE events (the last two were `reflect.exhausted` and `reflect.circuit_breaker` before 3.5.2; the client accepts both until 3.5.3). The UI's **State timeline** shows them inline with the turn.
 - **Snooze cycle output** is logged to `data/logs/pernix.log`. Each cycle records what it ran and how long it took.
 - **`POST /api/memory/maintenance`** runs the memory-index health check and returns the result inline.
 

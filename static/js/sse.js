@@ -83,7 +83,9 @@ const EVENT_TYPES = [
     // Browse (visible web-tool activity)
     'browse.start', 'browse.done',
     // Deterministic retries (worker checks)
-    'reflect.retry', 'reflect.exhausted', 'reflect.circuit_breaker',
+    'reflect.retry', 'check.exhausted', 'check.circuit_breaker',
+    // Old names of the two above (before 3.5.2), still accepted.
+    'reflect.exhausted', 'reflect.circuit_breaker',
     // Snooze (idle-time consolidation)
     'snooze.start', 'snooze.activity', 'snooze.done',
     // Model switches (mid-turn override + scout-routed pill)

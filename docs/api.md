@@ -518,10 +518,11 @@ Every event includes `seq` (sequence number), `session_id`, and `timestamp`. The
 | Event | Description |
 |---|---|
 | `reflect.retry` | A failing worker check started a retry. Fields: `attempt`, `max`, `reasoning`. |
-| `reflect.exhausted` | The retry cap (`check_max_retries`, or `check_max_retries_worker`) was reached. Fields: `attempts`, `max`. |
-| `reflect.circuit_breaker` | A further retry was refused because the last two attempts failed identically. Fields: `attempts`, `signature`. |
+| `check.exhausted` | The retry cap (`check_max_retries`, or `check_max_retries_worker`) was reached. Fields: `attempts`, `max`. |
+| `check.circuit_breaker` | A further retry was refused because the last two attempts failed identically. Fields: `attempts`, `signature`. |
+| `reflect.exhausted`, `reflect.circuit_breaker` | Names of the two events above before 3.5.2. The server no longer sends them; the client still accepts them (a replayed or older record) until 3.5.3. |
 
-The event names keep their `reflect.` prefix; no model grades the turn. `reflect.start`, `reflect.done`, `reflect.skipped`, `reflect.escalate`, `reflect.budget_exhausted` and the deferred-grade events are no longer emitted.
+`reflect.retry` keeps its old prefix; no model grades the turn. `reflect.start`, `reflect.done`, `reflect.skipped`, `reflect.escalate`, `reflect.budget_exhausted` and the deferred-grade events are no longer emitted.
 
 #### Goals
 | Event | Description |
