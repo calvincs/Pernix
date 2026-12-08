@@ -61,7 +61,7 @@ async def test_defaults_match_the_settings_dataclass():
 
 
 async def test_record_shape_is_uniform():
-    keys = {"key", "type", "default", "min", "max", "step", "unit", "restart", "locked", "risk", "hint"}
+    keys = {"key", "type", "default", "min", "max", "step", "unit", "restart", "restart_kind", "locked", "risk", "hint"}
     fields = (await _schema())["fields"]
     assert fields, "schema published nothing"
     for key, rec in fields.items():

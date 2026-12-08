@@ -400,7 +400,36 @@ def _coerce_setting(key: str, raw, current):
     return value
 
 
-_RESTART_FIELDS = {"network_enabled", "ssl_mode", "ssl_cert_path", "ssl_key_path", "cors_origins"}
+# The one list of settings a save cannot apply to the running process, and
+# what reads them once: "server" (bind, TLS, CORS, executor pools, read when
+# the server starts), "router" (the per-provider schedulers, built with the
+# LLM router; rebuilding it mid-turn would drop every session's slot state)
+# or "tools" (a tool registers at startup or not at all). The schema
+# publishes the kind as restart_kind; docs/configuration.md must mark the
+# same keys (tests/regressions/test_2026-12-08_restart_badges_drifted...).
+_RESTART_KINDS: dict[str, str] = {
+    "network_enabled": "server",
+    "ssl_mode": "server",
+    "ssl_cert_path": "server",
+    "ssl_key_path": "server",
+    "cors_origins": "server",
+    "tool_executor_workers": "server",
+    "background_executor_workers": "server",
+    "llm_max_concurrent": "router",
+    "openai_max_concurrent": "router",
+    "openrouter_max_concurrent": "router",
+    "goals_enabled": "tools",
+    "jobs_enabled": "tools",
+    "terminal_enabled": "tools",
+    "rlm_enabled": "tools",
+    "session_kernel_enabled": "tools",
+    "browser_enabled": "tools",
+    "web_search_enabled": "tools",
+}
+_RESTART_FIELDS = set(_RESTART_KINDS)
+
+# The keys whose change can break the HTTPS listener: checked on save.
+_TLS_FIELDS = {"network_enabled", "ssl_mode", "ssl_cert_path", "ssl_key_path"}
 
 # Settings a provider copies when the LLM router is built. Changing one
 # rebuilds the router (and refills its model registry). The per-provider
@@ -505,7 +534,8 @@ async def get_settings_schema():
     """Per-field type, default, and the bounds the settings API enforces.
 
     Shape, per key: ``{key, type, default, min, max, step, unit, restart,
-    locked, risk, hint}``. ``risk`` and ``hint`` are always null here — they
+    restart_kind, locked, risk, hint}``. ``restart_kind`` is "", "server",
+    "router" or "tools" (see _RESTART_KINDS). ``risk`` and ``hint`` are always null here — they
     are the client's copy to own; the field is present so the merged record
     the UI builds has one shape.
     """
@@ -543,9 +573,9 @@ async def get_settings_schema():
             "max": hi,
             "step": step,
             "unit": _setting_unit(f.name, kind, lo, hi),
-            # The server only *reports* restart_required for the network group;
-            # every other startup-read field wears its badge in the client.
+            # restart_required on save and this flag come from the same list.
             "restart": f.name in _RESTART_FIELDS,
+            "restart_kind": _RESTART_KINDS.get(f.name, ""),
             "locked": f.name in _LOCKED_FIELDS,
             "risk": None,
             "hint": None,
@@ -632,7 +662,7 @@ async def update_settings(body: dict):
     restart_required = bool(_RESTART_FIELDS & set(updated))
 
     # Validate SSL config when network is being enabled
-    if restart_required and settings.network_enabled:
+    if _TLS_FIELDS & set(updated) and settings.network_enabled:
         from core.certs import validate_ssl_config
 
         errors = validate_ssl_config(settings.ssl_mode, settings.ssl_cert_path, settings.ssl_key_path)
