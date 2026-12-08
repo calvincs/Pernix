@@ -118,6 +118,14 @@ _WEB_TOOLS = frozenset({"browse_web", "http_get", "search_web"})
 # of c021aa9b0c79 kept repeating whatever the notice said.
 LOOP_BREAK_AT = 3
 
+# Hard ceiling on the rounds one turn may spend, counted across every renewed
+# window (`_rounds_spent`, not the window index). `max_tool_rounds` is only a
+# checkpoint: a healthy window renews for as long as `_round_renewal_refusal`
+# finds nothing against it, so this is what stops a loop the stuck detector
+# cannot see (calls that differ every round). Read at call time so tests can
+# patch it.
+MAX_ROUNDS_PER_TURN = 5000
+
 # A bash command that waits is a poll. Its answer can stay the same for a while
 # without the agent being stuck.
 _BASH_WAIT_RE = re.compile(r"\b(?:sleep|wait|watch|timeout)\b")
@@ -2146,14 +2154,12 @@ async def run_agent(
     _reasoning_cap_tokens: list[int] = []
     _reasoning_low_next = False
 
-    # Round-cap continuation (ARC-3 sweep finding #2): the 100-round ceiling
-    # became the binding constraint on deep work — agents burn cognition
-    # budgeting rounds and abandon debuggable paths near the cap. A turn that
-    # exhausts its rounds while healthy (tools ran, no error, no stuck spiral)
-    # gets settings.round_cap_auto_continue fresh budgets, mirroring the
-    # length-truncation continuation above.
+    # Round checkpoint (ARC-3 sweep finding #2, then the 2026-12-08 limits
+    # pass): `max_tool_rounds` is a checkpoint, not a ceiling. A window that
+    # ran tools renews whenever `_round_renewal_refusal` passes (no stop, no
+    # error, no stuck spiral, no queued user message, goal budget left). There
+    # is no count of renewals; MAX_ROUNDS_PER_TURN bounds the turn instead.
     _round_cap_continues = 0
-    _authorized_renewals = max(0, int(getattr(settings, "round_cap_auto_continue", 0) or 0))
     # True only for the round the harness itself took the tools away on. The
     # model answering in prose there is obeying an instruction, not reporting
     # that the task is finished, so that round's tool-less reply must never be
@@ -2226,7 +2232,7 @@ async def run_agent(
     # budget checkpoint cadence along with the window.
     tool_round = 0
     _rounds_spent = 0
-    while tool_round < settings.max_tool_rounds:
+    while tool_round < settings.max_tool_rounds and _rounds_spent < MAX_ROUNDS_PER_TURN:
         # --- Pre-round checks ---
         _gate_action = await _pre_round_gate(session, session_id, _rounds_spent)
         if _gate_action == "return":
@@ -2244,9 +2250,12 @@ async def run_agent(
         # ended at 50 with round_cap_auto_continue untouched (measured: 6 LLM
         # calls, 0 renewals, termination_reason="complete").
         if tool_round >= settings.max_tool_rounds - 1 and _window_did_tool_calls:
-            _renewals_left = _authorized_renewals - _round_cap_continues
-            _refusal = None if _renewals_left > 0 else "no renewal authorized"
-            if _refusal is None:
+            # The hard ceiling is counted against every round the turn has
+            # spent; the round at MAX_ROUNDS_PER_TURN - 1 is the turn's own
+            # tools-disabled synthesis round, so no window opens past it.
+            if _rounds_spent >= MAX_ROUNDS_PER_TURN - 1:
+                _refusal = f"per-turn round ceiling reached ({MAX_ROUNDS_PER_TURN})"
+            else:
                 _refusal = await _round_renewal_refusal(session, session_id, stuck)
             if _refusal is None:
                 _round_cap_continues += 1
@@ -2254,7 +2263,6 @@ async def run_agent(
                     session,
                     session_id,
                     granted=_round_cap_continues,
-                    authorized=_authorized_renewals,
                     rounds_spent=_rounds_spent,
                 )
                 tool_round = 0
@@ -2309,7 +2317,8 @@ async def run_agent(
             tool_round,
             context_budget=effective_budget,
             context_tokens=_last_context_tokens,
-            renewals_remaining=max(0, _authorized_renewals - _round_cap_continues),
+            rounds_spent=_rounds_spent,
+            renewable=True,
         )
         # Read before the compile, not after: a combine landing while the
         # compiler is reading rows may or may not make it into this payload, and
@@ -2440,7 +2449,7 @@ async def run_agent(
         # the prose it produces is an instruction being obeyed, not a report
         # that the work is done.
         stream_tools = payload.tools
-        _forced_synthesis = tool_round == settings.max_tool_rounds - 1
+        _forced_synthesis = tool_round == settings.max_tool_rounds - 1 or _rounds_spent >= MAX_ROUNDS_PER_TURN - 1
         _loop_break_round = stuck.force_text
         stuck.force_text = False
         if _forced_synthesis or _loop_break_round:
@@ -3159,18 +3168,19 @@ async def _grant_round_renewal(
     session_id: str,
     *,
     granted: int,
-    authorized: int,
     rounds_spent: int,
 ) -> None:
     """Open a fresh round window and tell the model what it actually has left."""
     logger.info(
-        "Session %s: round window spent after %d round(s) — renewing %d/%d (%d fresh rounds)",
+        "Session %s: round checkpoint after %d round(s) — renewal %d (%d fresh rounds)",
         session_id,
         rounds_spent,
         granted,
-        authorized,
         settings.max_tool_rounds,
     )
+    # Each granted renewal authorizes one more clock window (the old meaning
+    # of "authorized" for the session clock, which wave 2 removes).
+    authorized = granted
     # A renewed window of rounds is worth nothing on a spent clock. The old
     # call was base-relative (extend_session_budget), so the second and third
     # renewal each granted exactly 0 seconds; this one is measured from now
@@ -3190,14 +3200,13 @@ async def _grant_round_renewal(
                 )
     except Exception as _ext_err:
         logger.debug("Round-cap continuation budget renewal failed: %s", _ext_err)
-    left = max(0, authorized - granted)
-    # The old copy said "No further continuations follow this one" whatever
-    # the configured allowance was, so an agent with three renewals left was
-    # told to wrap up on the first.
+    # No renewal count any more: the window renews at every checkpoint while
+    # tool work progresses, up to the per-turn ceiling.
+    total_left = max(0, MAX_ROUNDS_PER_TURN - rounds_spent)
     tail = (
-        f"{left} further renewal(s) can follow it."
-        if left
-        else "This is the LAST renewal — when these rounds run out the next round is text-only synthesis with no tools."
+        f"The window renews again at the next checkpoint while tool work keeps progressing; "
+        f"{rounds_spent} rounds spent this turn, {total_left} left before the per-turn "
+        f"limit of {MAX_ROUNDS_PER_TURN}."
     )
     # The budget-cut notice names goal_create too, but only after the turn
     # has ended, when no tool call can follow it. A renewal is the one point
@@ -3214,10 +3223,9 @@ async def _grant_round_renewal(
         db.add_message,
         session_id,
         "system",
-        f"[round budget renewed ({granted}/{authorized}) — {settings.max_tool_rounds} "
-        f"fresh tool rounds, granted because tool work is still progressing. Use "
-        f"them to FINISH: complete the task or wrap up honestly with verified "
-        f"state. {tail}{goal_hint}]",
+        f"[round budget renewed (checkpoint {granted}) — {settings.max_tool_rounds} "
+        f"fresh tool rounds, granted because tool work is still progressing. Keep "
+        f"working toward a finished task with verified state. {tail}{goal_hint}]",
     )
     session.emit_event(
         {
@@ -3225,6 +3233,7 @@ async def _grant_round_renewal(
             "granted": granted,
             "authorized": authorized,
             "rounds": settings.max_tool_rounds,
+            "rounds_spent": rounds_spent,
         }
     )
     session.touch()
@@ -4494,7 +4503,8 @@ def _build_resource_status(
     tool_round: int = 0,
     context_budget: int | None = None,
     context_tokens: int | None = None,
-    renewals_remaining: int = 0,
+    rounds_spent: int = 0,
+    renewable: bool = False,
 ) -> str:
     """Build resource status for system prompt.
 
@@ -4508,11 +4518,12 @@ def _build_resource_status(
     lifetime spend is a plain informational count, and tool rounds are
     named as the only binding limit.
 
-    `tool_round` indexes the current round WINDOW; `renewals_remaining` is how
-    many more windows the harness is still authorized to open. While that is
-    non-zero the window is not the binding limit and the last-round copy would
-    be a lie — the renewal happens before the tools-disabled round is entered,
-    so an agent told to wrap up would be wrapping up for nothing.
+    `tool_round` indexes the current round WINDOW; `rounds_spent` counts the
+    turn's rounds across every window. With `renewable` set (the agent loop),
+    the window is a checkpoint the harness renews while tool work progresses,
+    so the last-round copy appears only when the per-turn ceiling
+    MAX_ROUNDS_PER_TURN is the nearer limit — an agent told to wrap up at a
+    checkpoint would be wrapping up for nothing.
     """
     usage = db.get_session_usage(session_id)
     total_tokens = usage.get("total", 0)
@@ -4525,29 +4536,29 @@ def _build_resource_status(
         )
     else:
         window = f"Context window: {budget:,} tokens (compacts automatically when full)"
-    remaining = settings.max_tool_rounds - tool_round
-    renewals = max(0, int(renewals_remaining or 0))
-    if renewals:
-        limit_note = (
-            f"in this window, {renewals} automatic renewal(s) of {settings.max_tool_rounds} rounds still authorized"
-        )
-    else:
-        limit_note = "the only binding limit"
-    base = (
+    window_left = settings.max_tool_rounds - tool_round
+    hard_left = max(0, MAX_ROUNDS_PER_TURN - max(0, int(rounds_spent or 0)))
+    spend = (
         f"[RESOURCE STATUS] {window} | "
         f"Session spend so far: {total_tokens:,} tokens over {calls} LLM call(s) "
         f"(informational only — not a limit) | "
-        f"Tool rounds remaining: {remaining}/{settings.max_tool_rounds} ({limit_note})"
     )
-    if renewals:
-        if remaining <= 2:
+    if renewable and hard_left > window_left:
+        base = spend + (
+            f"Tool rounds until the next checkpoint: {window_left}/{settings.max_tool_rounds} "
+            f"(the window renews there while tool work progresses) | "
+            f"Rounds spent this turn: {rounds_spent} of {MAX_ROUNDS_PER_TURN} (the binding limit)"
+        )
+        if window_left <= 2:
             base += (
-                "\nThis round window is nearly spent, but the harness will renew "
-                f"it ({renewals} renewal(s) left) as long as tool work keeps "
-                "making progress. Keep going — do not wrap up — and keep any "
-                "finished deliverable written to disk as you go."
+                "\nThis round window is nearly spent, but the harness renews it "
+                "as long as tool work keeps making progress. Keep going — do not "
+                "wrap up — and keep any finished deliverable written to disk as you go."
             )
-    elif remaining == 1:
+        return base
+    remaining = min(window_left, hard_left)
+    base = spend + f"Tool rounds remaining: {remaining}/{settings.max_tool_rounds} (the only binding limit)"
+    if remaining == 1:
         base += (
             "\nLAST ROUND (tools disabled): summarize what you finished and "
             "explicitly state what is unfinished. Do not attempt tool calls."

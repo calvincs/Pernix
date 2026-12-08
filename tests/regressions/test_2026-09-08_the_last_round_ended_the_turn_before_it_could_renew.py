@@ -136,7 +136,7 @@ async def _drive(
     monkeypatch,
     *,
     rounds: int,
-    renewals: int,
+    ceiling: int,
     client_cls=ToolHungryClient,
     on_call=None,
     session_type: str = "normal",
@@ -145,7 +145,12 @@ async def _drive(
     from db import models as db
 
     monkeypatch.setattr("config.settings.max_tool_rounds", rounds)
-    monkeypatch.setattr("config.settings.round_cap_auto_continue", renewals)
+    # 2026-12-08: the window renews without a count; the per-turn constant
+    # is what ends a turn that never stops calling tools.
+    monkeypatch.setattr("core.agent.MAX_ROUNDS_PER_TURN", ceiling)
+    # The clock renewal only runs with a session clock set; pin one so the
+    # result does not depend on the installed settings file.
+    monkeypatch.setattr("config.settings.llm_session_timeout", 600)
     extends: list[tuple[str, float, float]] = []
     monkeypatch.setattr(
         "core.llm.client.renew_phase_budget",
@@ -184,11 +189,11 @@ def _renewal_notices(run) -> list[str]:
 
 
 async def test_the_renewal_lands_before_the_tools_disappear(monkeypatch):
-    """One authorized renewal, and it is spent while tools are still offered.
+    """A renewal is spent while tools are still offered.
 
     Unfixed, this run was 4 calls ending in `complete` with zero renewals.
     """
-    run = await _drive(monkeypatch, rounds=4, renewals=1)
+    run = await _drive(monkeypatch, rounds=4, ceiling=7)
 
     # Window 1 spends rounds 0-2 on tools; round 3 would have been the
     # tools-disabled round, so the renewal is taken there instead and window 2
@@ -205,8 +210,8 @@ async def test_the_renewal_lands_before_the_tools_disappear(monkeypatch):
 
     notices = _renewal_notices(run)
     assert len(notices) == 1
-    assert "(1/1)" in notices[0]
-    assert "LAST renewal" in notices[0]
+    assert "checkpoint 1" in notices[0]
+    assert "LAST renewal" not in notices[0]
 
     # The forced prose answer is persisted, and the wall it hit is typed.
     assert run.session.termination_reason == "round_ceiling"
@@ -215,8 +220,9 @@ async def test_the_renewal_lands_before_the_tools_disappear(monkeypatch):
 
 
 async def test_zero_renewals_still_ends_as_a_ceiling_not_a_completion(monkeypatch):
-    """The un-renewable case is where the mislabelling was most expensive."""
-    run = await _drive(monkeypatch, rounds=4, renewals=0)
+    """The un-renewable case is where the mislabelling was most expensive.
+    The per-turn ceiling equal to the window leaves no room for a renewal."""
+    run = await _drive(monkeypatch, rounds=4, ceiling=4)
 
     assert run.fake.tools_offered == [True, True, True, False]
     assert run.fake.n == 4
@@ -228,9 +234,9 @@ async def test_zero_renewals_still_ends_as_a_ceiling_not_a_completion(monkeypatc
     assert run.session.termination_reason == "round_ceiling"
 
 
-async def test_every_authorized_renewal_opens_a_full_window(monkeypatch):
-    """Three renewals, three extensions, and the copy counts down honestly."""
-    run = await _drive(monkeypatch, rounds=3, renewals=3)
+async def test_every_renewal_opens_a_full_window(monkeypatch):
+    """Three renewals, three extensions, and the copy never says "LAST"."""
+    run = await _drive(monkeypatch, rounds=3, ceiling=9)
 
     # 2 tool rounds per window, three renewals, then a final window that runs
     # its two tool rounds and its tools-disabled round.
@@ -240,10 +246,11 @@ async def test_every_authorized_renewal_opens_a_full_window(monkeypatch):
     assert run.fake.extends_seen[-1] == 3
 
     notices = _renewal_notices(run)
-    assert [n.count("/3") for n in notices] == [1, 1, 1]
-    assert "(1/3)" in notices[0] and "2 further renewal(s)" in notices[0]
-    assert "(2/3)" in notices[1] and "1 further renewal(s)" in notices[1]
-    assert "(3/3)" in notices[2] and "LAST renewal" in notices[2]
+    assert len(notices) == 3
+    for i, n in enumerate(notices, start=1):
+        assert f"checkpoint {i}" in n
+        assert "LAST renewal" not in n
+    assert "2 rounds spent this turn, 7 left" in notices[0]
     assert run.session.termination_reason == "round_ceiling"
 
 
@@ -257,7 +264,7 @@ async def test_a_window_that_ran_no_tools_buys_no_renewal(monkeypatch):
     run = await _drive(
         monkeypatch,
         rounds=2,
-        renewals=1,
+        ceiling=50,
         client_cls=SilentClient,
     )
 
@@ -272,7 +279,7 @@ async def test_a_window_that_ran_no_tools_buys_no_renewal(monkeypatch):
 async def test_a_window_of_length_continuations_buys_no_renewal(monkeypatch):
     """Reaching the terminal round without executing a single tool call is
     not progress, however many LLM calls it took to get there."""
-    run = await _drive(monkeypatch, rounds=2, renewals=1, client_cls=RamblingClient)
+    run = await _drive(monkeypatch, rounds=2, ceiling=50, client_cls=RamblingClient)
 
     assert run.tool_rows == []
     assert run.extends == []
@@ -288,7 +295,7 @@ async def test_cancellation_at_the_window_boundary_takes_no_renewal(monkeypatch)
         if n == 2:
             session.cancel_requested = True
 
-    run = await _drive(monkeypatch, rounds=3, renewals=1, on_call=_cancel_on_last_tool_round)
+    run = await _drive(monkeypatch, rounds=3, ceiling=50, on_call=_cancel_on_last_tool_round)
 
     assert run.fake.tools_offered == [True, True]
     assert run.extends == []
@@ -342,7 +349,7 @@ async def test_a_late_correction_on_the_final_round_still_gets_its_pass(monkeypa
         if tools is None and session.turn.user_row_version == 0:
             session.turn.user_row_version = 1
 
-    run = await _drive(monkeypatch, rounds=2, renewals=0, on_call=_amend_during_the_forced_answer)
+    run = await _drive(monkeypatch, rounds=2, ceiling=2, on_call=_amend_during_the_forced_answer)
 
     assert run.fake.tools_offered == [True, False, False]  # the reread costs no round
     assert any("the user edited the message you were answering" in t for t in run.system_texts)
@@ -358,7 +365,7 @@ async def test_a_round_exhausted_worker_does_not_look_finished(monkeypatch):
     """A worker that ran out of rounds reached its parent with no INCOMPLETE
     header at all, because `complete` is not one of the reasons that earns
     one. The header and reflect's ceiling-loop guard both key on the string."""
-    run = await _drive(monkeypatch, rounds=3, renewals=0, session_type="worker")
+    run = await _drive(monkeypatch, rounds=3, ceiling=3, session_type="worker")
     reason = run.session.termination_reason
     assert reason == "round_ceiling"
 
@@ -380,44 +387,43 @@ async def test_a_round_exhausted_worker_does_not_look_finished(monkeypatch):
 # ---------------------------------------------------------------------------
 
 
-def test_the_status_does_not_call_the_last_round_last_while_renewals_remain(monkeypatch):
+def test_the_status_does_not_call_the_last_round_last_at_a_checkpoint(monkeypatch):
     from db import models as db
 
     monkeypatch.setattr("config.settings.max_tool_rounds", 10)
     sid = db.create_session(title="status")
 
-    spent = _build_resource_status(sid, None, tool_round=9, renewals_remaining=2)
+    spent = _build_resource_status(sid, None, tool_round=9, rounds_spent=29, renewable=True)
     assert "LAST ROUND" not in spent
-    assert "2 automatic renewal(s)" in spent
+    assert "next checkpoint: 1/10" in spent
+    assert "Rounds spent this turn: 29 of 5000" in spent
     assert "do not wrap up" in spent
 
-    final = _build_resource_status(sid, None, tool_round=9, renewals_remaining=0)
+    final = _build_resource_status(sid, None, tool_round=9, renewable=False)
     assert "LAST ROUND (tools disabled)" in final
     assert "the only binding limit" in final
 
+    # Near the per-turn ceiling the ceiling is what binds, mid-window or not.
+    monkeypatch.setattr("core.agent.MAX_ROUNDS_PER_TURN", 31)
+    near = _build_resource_status(sid, None, tool_round=3, rounds_spent=30, renewable=True)
+    assert "LAST ROUND (tools disabled)" in near
 
-@pytest.mark.parametrize("left", [0, 2])
-async def test_the_grant_copy_describes_the_real_remaining_allowance(left, monkeypatch):
-    """It always said "No further continuations follow this one" — an agent
-    with two renewals left was told to wrap up on the first."""
+
+async def test_the_grant_copy_has_no_last_renewal(monkeypatch):
+    """It used to count renewals down to a "LAST renewal"; there is no count now."""
     from core import agent as _agent
 
     written: list[str] = []
+    events: list[dict] = []
     monkeypatch.setattr("db.models.add_message", lambda sid, role, content, **kw: written.append(content))
-    monkeypatch.setattr("core.llm.client.extend_session_budget", lambda sid, secs: 0.0)
     monkeypatch.setattr("config.settings.max_tool_rounds", 40)
+    session = AgentSession(session_id="s1")
+    monkeypatch.setattr(session, "emit_event", events.append)
 
-    await _agent._grant_round_renewal(
-        AgentSession(session_id="s1"),
-        "s1",
-        granted=1,
-        authorized=1 + left,
-        rounds_spent=39,
-    )
+    await _agent._grant_round_renewal(session, "s1", granted=1, rounds_spent=39)
     text = written[-1]
     assert "40 fresh tool rounds" in text
-    if left:
-        assert f"{left} further renewal(s) can follow it." in text
-        assert "LAST renewal" not in text
-    else:
-        assert "LAST renewal" in text
+    assert "LAST renewal" not in text
+    assert "39 rounds spent this turn" in text
+    assert events[-1]["type"] == "turn.round_renewal"
+    assert events[-1]["rounds_spent"] == 39

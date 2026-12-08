@@ -91,10 +91,12 @@ def test_questions_survive_answering_as_audit_rows():
     assert row["answer"] == "left" and row["answered_at"]
 
 
-def test_round_cap_continuation_setting_exists():
-    from config import settings
+def test_round_cap_continuation_has_a_hard_per_turn_ceiling():
+    """2026-12-08: the window renews without a count; the per-turn constant
+    in core.agent is what bounds a turn."""
+    from core import agent
 
-    assert settings.round_cap_auto_continue >= 1
+    assert agent.MAX_ROUNDS_PER_TURN == 5000
 
 
 def test_settings_bounds_accept_deep_work_values():
