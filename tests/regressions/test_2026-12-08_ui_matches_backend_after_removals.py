@@ -163,3 +163,11 @@ def test_rlm_caps_are_amber_not_red():
     line = fn[fn.rfind("\n", 0, i) : i]
     for status in ("iteration_cap", "timeout", "budget_exhausted"):
         assert f"'{status}'" in line, status
+
+
+# U12: the retired adaptive layer left selectors that match nothing.
+def test_no_adaptive_selectors_left_in_the_css():
+    for p in (ROOT / "static/css").glob("*.css"):
+        assert ".adaptive-" not in p.read_text("utf-8"), p.name
+    for p in (ROOT / "static/js").rglob("*.js"):
+        assert "adaptive-btn" not in p.read_text("utf-8"), p.name
