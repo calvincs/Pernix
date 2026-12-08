@@ -105,6 +105,10 @@ _REDACTED_FIELDS = {
     "ssl_cert_path",
     "ssl_key_path",
     "auth_token",
+    # The Web Push signing key: whoever holds it can send pushes as this
+    # server. core/push.py reads the attribute; the browser needs only the
+    # public key.
+    "vapid_private_key",
 }
 
 _LOCKED_FIELDS = {
