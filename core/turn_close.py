@@ -269,6 +269,16 @@ def write_post_mortem(
                     _last_leg = max(int(_metrics_root), int(turn_user_msg_id or 0))
                     _t1 = db.turn_end_bound(session_id, _last_leg) or ""
                     _usage = db.session_token_usage_since(session_id, _t0, until_iso=_t1, until_exclusive=True)
+                    _tokens = int(_usage.get("total") or 0)
+                    _calls = int(_usage.get("calls") or 0)
+                    # A user turn that interjected while the task was parked
+                    # on its workers has its own row. Its model calls fall
+                    # inside this window and are not this task's.
+                    if _last_leg != int(_metrics_root):
+                        for _a, _b in db.interjection_windows(session_id, int(_metrics_root), _last_leg):
+                            _mid = db.session_token_usage_since(session_id, _a, until_iso=_b, until_exclusive=True)
+                            _tokens -= int(_mid.get("total") or 0)
+                            _calls -= int(_mid.get("calls") or 0)
                     _started = datetime.fromisoformat(_t0)
                     if _started.tzinfo is None:
                         _started = _started.replace(tzinfo=timezone.utc)
@@ -280,8 +290,8 @@ def write_post_mortem(
                         _ended = datetime.now(timezone.utc)
                     _wall_ms = int((_ended - _started).total_seconds() * 1000)
                     payload["turn_metrics"] = {
-                        "tokens": int(_usage.get("total") or 0),
-                        "llm_calls": int(_usage.get("calls") or 0),
+                        "tokens": max(_tokens, 0),
+                        "llm_calls": max(_calls, 0),
                         "wall_ms": max(_wall_ms, 0),
                     }
             except Exception as me:

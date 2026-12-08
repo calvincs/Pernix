@@ -2847,6 +2847,56 @@ def turn_end_bound(session_id: str, root_msg_id: int) -> str | None:
     return str(row[0]) if row and row[0] else None
 
 
+def mark_message_interjection(session_id: str, message_id: int) -> None:
+    """Stamp a user row as the start of an interjection turn.
+
+    An interjection runs while the session's task is parked on its workers.
+    The mark is what lets the parked task's record leave that turn's usage
+    out (interjection_windows)."""
+    with connect_sessions() as conn:
+        conn.execute(
+            "UPDATE messages SET metadata = json_set(CASE WHEN json_valid(metadata) THEN metadata ELSE '{}' END, "
+            "'$.interjection', json('true')) WHERE session_id = ? AND id = ? AND role = 'user'",
+            (session_id, int(message_id)),
+        )
+
+
+def interjection_windows(session_id: str, root_msg_id: int, last_leg_msg_id: int) -> list[tuple[str, str]]:
+    """(start, end) stamps of the interjection turns inside a multi-leg task.
+
+    Between the row that opened the task and the row of its last leg, each
+    run of interjection turns starts at its first marked row and ends at the
+    next row that starts a leg of the task (a resume, a timeout note, an
+    answer). Injected rows belong to whichever turn was running."""
+    with connect_sessions() as conn:
+        rows = conn.execute(
+            """SELECT id, created_at, metadata FROM messages
+               WHERE session_id = ? AND role = 'user' AND id > ? AND id <= ? ORDER BY id""",
+            (session_id, int(root_msg_id), int(last_leg_msg_id)),
+        ).fetchall()
+    windows: list[tuple[str, str]] = []
+    start: str | None = None
+    for r in rows:
+        try:
+            meta = json.loads(r["metadata"] or "{}") or {}
+        except (TypeError, ValueError):
+            meta = {}
+        if not isinstance(meta, dict):
+            meta = {}
+        if meta.get("interjection"):
+            if start is None:
+                start = str(r["created_at"] or "")
+            continue
+        if meta.get("injected") or meta.get("delivery_kind") == "correction":
+            continue
+        if meta.get("delivery_status") == "pending":
+            continue  # still queued: it has started no turn
+        if start:
+            windows.append((start, str(r["created_at"] or "")))
+        start = None
+    return [(a, b) for a, b in windows if a and b]
+
+
 def turn_agent_model(session_id: str, turn_user_msg_id: int) -> str | None:
     """The model that wrote the turn opened by `turn_user_msg_id`.
 

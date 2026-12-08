@@ -2674,6 +2674,15 @@ class SessionManager:
 
             if session.current_turn_user_msg_id is not None and not _is_worker_timeout(PendingMessage(message or "")):
                 session.last_user_turn_started_at = time.monotonic()
+            if interjection and session.current_turn_user_msg_id is not None:
+                # Marked on the row, so the parked task's record can leave
+                # this turn's model calls out of its own window.
+                try:
+                    await asyncio.to_thread(
+                        db.mark_message_interjection, session.session_id, session.current_turn_user_msg_id
+                    )
+                except Exception as _e:
+                    logger.warning("interjection mark failed for %s: %s", session.session_id[:12], _e)
             sv2.transition(session, sv2.SessionStateV2.SCOUTING, start_reason)
             await self._run_scout_and_process(
                 session,
