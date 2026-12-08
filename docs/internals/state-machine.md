@@ -173,6 +173,14 @@ Sessions/manager.py `reap_idle_sessions()`:
 | AWAITING_USER | Never reap for inactivity. Force IDLE_READY only if the question row is gone and `idle > max_idle` |
 | AWAITING_WORKERS | Auto-resumes when watched workers settle. Empty watch-set: force IDLE_READY (reaper-unstick) at `idle ≥ max_idle` (1800s). Non-empty watch-set: force IDLE_READY (worker-timeout) when no watched worker has progressed for `2×max_idle` (3600s; a live subprocess or a queued LLM slot counts as progress), or when the park reaches `min(24 h, 4×2×max_idle)`. The watch set is kept, and a synthetic note lists the finished and still-running workers; when a user message is already queued the note is injected into that turn instead. A user message to a parked parent starts an interjection turn at once (`prompt-arrived`); it parks again (`workers-still-pending`) if watched workers are still running when it ends |
 
+**Interjections on a parked parent.** A message a person sends to a session in AWAITING_WORKERS runs at once as its own turn (`prompt-arrived`), and the session parks again afterwards if watched workers still run (`workers-still-pending`). Rules that hold around it:
+
+- Only a person's message interjects. A scheduled job, a worker's notification or a goal continuation that is queued while the parent is parked stays queued, in order, and runs after the workers' resume (`_runs_while_parked`).
+- The wait ceiling counts from the original park. `_awaiting_workers_since` is set by the turn that parks, kept through an interjection and its re-park, and cleared when a turn continues the task.
+- A worker that a purge removed from the watch set as already settled (the re-park check, the reaper, a sibling's callback) leaves a short claim behind; its own completion callback then asks for no second resume.
+- The worker-timeout note is delivered inside a turn that is already running, as an injected harness row. It runs as a turn of its own only when nothing else is in flight or queued.
+- The interjection's user row carries `interjection: true` in its metadata. The parked task's `turn_metrics` subtract the model calls between that row and the row that starts the task's next leg.
+
 ### 0.8 API / observability
 
 - `GET /api/sessions/{id}/status` — now includes `state` (new 10-value enum, defined in `sessions/state_v2.py:SessionStateV2`), `compat_status` (legacy 3-value for CLI compat), `turn_id`, `retry_index`, `termination_reason`, and `capabilities`.
