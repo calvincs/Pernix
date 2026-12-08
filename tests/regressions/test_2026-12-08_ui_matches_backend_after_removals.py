@@ -52,3 +52,20 @@ def test_retry_status_names_the_check():
     assert "Reflect:" not in app and "reflect: retry" not in app
     assert "`Check: retry #${event.attempt}" in app
     assert "`check: retry #${event.attempt}`" in app
+
+
+def _branch(app: str, start: str, end: str) -> str:
+    i = app.index(start)
+    return app[i : app.index(end, i)]
+
+
+# U4: the check.* lines use the fields the emitters send (no reasoning).
+def test_check_exhausted_and_breaker_lines_use_sent_fields():
+    app = _src("static/js/app.js")
+    ex = _branch(app, "type === 'check.exhausted'", "type === 'check.circuit_breaker'")
+    cb = _branch(app, "type === 'check.circuit_breaker'", "type === 'model.divider'")
+    assert "event.reasoning" not in ex and "event.reasoning" not in cb
+    assert "Check retries: stopped" in ex and "event.max" in ex
+    assert "reflect asked" not in cb
+    hooks = _src("sessions/hooks.py")
+    assert '"type": "check.exhausted", "attempts"' in hooks and '"max": max_retries' in hooks

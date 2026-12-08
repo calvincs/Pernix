@@ -5035,19 +5035,21 @@ function handleEvent(event) {
     // record can still carry.
     else if (type === 'check.exhausted' || type === 'reflect.exhausted') {
         _dropEmptyStreamingBubble();
-        appendMessage('system', `Check retries: max retries reached. ${event.reasoning || ''}`);
+        // The emitter sends attempts and max; an older record may lack them.
+        const spent = event.attempts != null && event.max != null ? ` after ${event.attempts}/${event.max}` : '';
+        appendMessage('system', `Check retries: stopped${spent}.`);
         updateStatus('');
         state.streaming = false;
         _showSendButton();
     }
     else if (type === 'check.circuit_breaker' || type === 'reflect.circuit_breaker') {
-        // Cross-retry breaker: reflect asked for another retry, but the last
-        // two attempts failed identically. Retrying is refused rather than
+        // Cross-retry breaker: a check failed again, but the last two
+        // attempts failed identically. Retrying is refused rather than
         // burning the remaining budget on the same failure.
         _dropEmptyStreamingBubble();
         appendMessage('system',
             `Check retries stopped \u2014 the same failure repeated across `
-            + `${event.attempts || '?'} attempt(s). ${event.reasoning || ''}`);
+            + `${event.attempts || '?'} attempt(s).`);
         updateStatus('');
         state.streaming = false;
         _showSendButton();
