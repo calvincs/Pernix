@@ -17,9 +17,14 @@ PRIORITY_ORCHESTRATOR = 0  # session_type "normal" or "cron" — the coordinatin
 PRIORITY_WORKER = 1  # session_type "worker" — sub-agents spawned by orchestrator
 PRIORITY_BACKGROUND = 2  # snooze, distill, reflect, scout, compaction — best-effort
 
-# A waiter queued this long is compared one priority level higher (never
-# above orchestrator), so a steady worker load cannot starve background work.
+# A waiter is compared one priority level higher for every _AGING_PROMOTE_S it
+# has been queued. One that has aged past the top level (a background waiter
+# after three periods, a worker after two, an orchestrator after one) is
+# overdue: overdue waiters are served before everything else, oldest first.
+# That bounds every wait to its periods plus the calls already running, so
+# sessions that keep the slots saturated cannot starve background work.
 _AGING_PROMOTE_S = 300.0
+_PRIORITY_OVERDUE = -1
 # Bound on the least-recently-served map.
 _LAST_SERVED_MAX = 4096
 
@@ -141,8 +146,9 @@ class SessionAwareLLMScheduler:
 
     Scheduling rules, applied at grant time to the live waiters:
     - Priority first, across all sessions: orchestrator (0) beats workers (1)
-      which beat background tasks (2). A waiter queued longer than
-      _AGING_PROMOTE_S is compared one level higher (floor: orchestrator).
+      which beat background tasks (2). A waiter is compared one level higher
+      for every _AGING_PROMOTE_S it has queued; once it has aged past the top
+      level it is overdue and is served next, oldest overdue waiter first.
     - Within a priority level: the session served least recently goes first,
       so equal sessions take turns. Sessions never served go first, oldest
       session first; then insertion order.
@@ -284,9 +290,11 @@ class SessionAwareLLMScheduler:
             self._last_served.popitem(last=False)
 
     def _rank(self, item: _WaitItem, now: float) -> tuple:
-        prio = item.priority
-        if now - item.enqueued_at >= _AGING_PROMOTE_S:
-            prio = max(PRIORITY_ORCHESTRATOR, prio - 1)
+        steps = int(max(0.0, now - item.enqueued_at) // _AGING_PROMOTE_S)
+        if steps > item.priority:
+            # Overdue: first come, first served, ahead of every other waiter.
+            return (_PRIORITY_OVERDUE, item.enqueued_at, 0.0, item.seq)
+        prio = max(PRIORITY_ORCHESTRATOR, item.priority - steps)
         return (prio, self._last_served.get(item.session_id, 0.0), item.session_created_at, item.seq)
 
     def _wake_next_or_free(self) -> None:
