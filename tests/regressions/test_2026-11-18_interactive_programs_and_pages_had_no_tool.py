@@ -212,7 +212,7 @@ def test_the_shell_policy_follows_the_command_into_the_terminal(term, monkeypatc
 
 
 def test_per_session_cap_is_enforced(term, monkeypatch):
-    monkeypatch.setattr("config.settings.terminal_max_per_session", 1)
+    monkeypatch.setattr(terminal_tool, "TERMINAL_MAX_PER_SESSION", 1)
     term(action="open", command="sleep 60", wait_seconds=0.5)
     assert "already open" in term(action="open", command="sleep 60", wait_seconds=0.5)
 
@@ -250,7 +250,7 @@ def test_deleting_the_session_ends_its_terminals(term):
 
 
 def test_an_idle_terminal_is_closed_by_its_own_clock(term, monkeypatch):
-    monkeypatch.setattr("config.settings.terminal_idle_timeout_s", 1)
+    monkeypatch.setattr(terminal_tool, "TERMINAL_IDLE_TIMEOUT_S", 1)
     opened = term(action="open", command="sleep 600", wait_seconds=0.5)
     pid = int(opened.split("running pid ")[1].split()[0])
     deadline = time.time() + 10
@@ -259,7 +259,7 @@ def test_an_idle_terminal_is_closed_by_its_own_clock(term, monkeypatch):
     assert not _alive(pid)
     with terminal_tool._registry_lock:
         t = next(iter(terminal_tool._terminals.values()))
-    assert "without a tool call" in t.end_reason
+    assert "no tool call and no output" in t.end_reason
 
 
 # --- wiring -----------------------------------------------------------------
