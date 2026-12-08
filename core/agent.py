@@ -17,6 +17,8 @@ import time
 from collections import deque
 from dataclasses import dataclass, field
 from dataclasses import replace as dc_replace
+from pathlib import Path
+from typing import Callable
 
 from config import settings
 from core.context.compaction import NOTHING_TO_SUMMARIZE, CompactionOutcome, compact_with_llm
@@ -159,6 +161,50 @@ def _is_poll_call(tc: dict, registry) -> bool:
     return tool_def is not None and not getattr(tool_def, "idempotent", True)
 
 
+# Signal 12 counts a file only from this size up: the "~100K chars" rule the
+# scout gives for rlm_process. Smaller files are cheap to read whole.
+_GRIND_MIN_BYTES = 200_000
+
+
+def _workspace_roots(session) -> list[Path]:
+    """The session's space home, then the shared (or overridden) workspace."""
+    from core.tools import paths as _paths
+
+    roots: list[Path] = []
+    home = getattr(session, "workspace_home", None)
+    if home and not getattr(session, "workspace_override", None):
+        roots.append(Path(home))
+    try:
+        override = getattr(session, "workspace_override", None)
+        roots.append(Path(override) if override else Path(settings.workspace_dir))
+    except (TypeError, ValueError):
+        pass
+    return roots
+
+
+def _resolve_in_roots(path: str, roots: list[Path]) -> Path | None:
+    """`path` as an existing regular file inside one of `roots`, else None.
+
+    Relative paths are joined to each root in order; an absolute path must
+    already sit inside a root. Never raises.
+    """
+    try:
+        if not path or not isinstance(path, str):
+            return None
+        raw = Path(path).expanduser()
+        for root in roots:
+            try:
+                base = root.resolve()
+                cand = (raw if raw.is_absolute() else base / raw).resolve()
+                if cand.is_relative_to(base) and cand.is_file():
+                    return cand
+            except (OSError, ValueError, RuntimeError):
+                continue
+    except (OSError, ValueError, RuntimeError, TypeError):
+        return None
+    return None
+
+
 @dataclass
 class StuckDetector:
     """Multi-signal stuck state detection (10 signals).
@@ -221,9 +267,89 @@ class StuckDetector:
     # The call this round that matched an earlier one (signal 2 or 3), for
     # the notice to name. Reset by every evaluate().
     matched_call: dict | None = None
+    # Signal 12 maps a model-supplied path to an existing regular file inside
+    # the session's workspace roots, or None. Unset means no path resolves, so
+    # the grind hint stays quiet rather than firing on directories or names.
+    resolve_path: Callable[[str], Path | None] | None = None
 
-    def evaluate(self, content: str, tool_calls: list[dict] | None, tool_failures: dict, registry) -> tuple[float, int]:
-        """Evaluate stuck signals. Returns (score 0-1, repeat_count)."""
+    def _grind_signal(self, tool_calls: list[dict]) -> None:
+        """Signal 12: the same LARGE file read in windows over and over.
+
+        Windowed reads evade every exact-args check because the offset changes
+        each call. Not a stuck score: the agent is making progress, just
+        expensively, so it queues a one-time rlm_process pointer. Only content
+        reads of one existing file of at least _GRIND_MIN_BYTES count:
+        directory greps, manifests and `grep -r` used to fire it (2026-12-07).
+        """
+        import shlex
+
+        resolve = self.resolve_path
+        if resolve is None:
+            return
+        for tc in tool_calls:
+            name = tc.get("name")
+            if name not in ("file_read", "grep", "bash"):
+                continue
+            try:
+                args = json.loads(tc.get("arguments") or "{}")
+            except (ValueError, TypeError):
+                continue
+            # JSON roots may be scalars, lists or null. This signal runs
+            # BEFORE admission, so leave a bad call to the gate.
+            if not isinstance(args, dict):
+                continue
+            if name == "bash":
+                # Agents read big files through bash too. Only whole-content
+                # readers count; a grep through bash is a search, not a read.
+                cmd = args.get("command") or ""
+                if not isinstance(cmd, str) or not re.search(r"\b(?:cat|sed|head|tail|less|awk)\b", cmd):
+                    continue
+                try:
+                    tokens = shlex.split(cmd)
+                except ValueError:
+                    tokens = cmd.split()
+                candidates = [t for t in tokens if t and not t.startswith("-") and ("." in t or "/" in t)]
+            else:
+                path = args.get("path") or args.get("file") or ""
+                candidates = [path] if isinstance(path, str) and path else []
+            for cand in candidates:
+                target = resolve(cand)
+                if target is None:
+                    continue
+                try:
+                    size = target.stat().st_size
+                except OSError:
+                    break
+                if size < _GRIND_MIN_BYTES:
+                    break
+                key = str(target)
+                self.file_read_counts[key] = self.file_read_counts.get(key, 0) + 1
+                if self.file_read_counts[key] >= 5 and getattr(settings, "rlm_enabled", False):
+                    self.behavioral_flags.add("rlm_hint")
+                    self.pending_hints.append(
+                        f"[harness hint] '{cand}' is {size // 1024} KB and you have read parts of it 5+ "
+                        "times this turn. For whole-file analysis (summarize, extract "
+                        "structure/mechanics, answer questions across all of it), "
+                        "one rlm_process call handles the entire file and returns "
+                        "the digest — usually cheaper than more windowed reads."
+                    )
+                    return
+                break
+
+    def evaluate(
+        self,
+        content: str,
+        tool_calls: list[dict] | None,
+        tool_failures: dict,
+        registry,
+        *,
+        allowed_tools: list[str] | None = None,
+    ) -> tuple[float, int]:
+        """Evaluate stuck signals. Returns (score 0-1, repeat_count).
+
+        `allowed_tools` is the turn's tool surface; Signal 12's rlm_process
+        hint is skipped when rlm_process is not on it.
+        """
         score = 0.0
         self.matched_call = None
 
@@ -327,54 +453,12 @@ class StuckDetector:
         # changes each call). Not a stuck score: the agent IS making
         # progress, just expensively. Queues a one-time rlm_process pointer
         # instead of a score bump.
-        if tool_calls:
-            import json as _json
-
-            for tc in tool_calls:
-                name = tc.get("name")
-                if name not in ("file_read", "grep", "bash"):
-                    continue
-                try:
-                    args = _json.loads(tc.get("arguments") or "{}")
-                except (ValueError, TypeError):
-                    continue
-                # JSON roots may be scalars, lists or null. This signal runs
-                # BEFORE admission, so it is the first code to touch whatever
-                # the model sent — and `.get()` on `null`/`42`/`[]` killed the
-                # turn with a raw AttributeError. Leave the bad call to the
-                # gate, which knows how to refuse it.
-                if not isinstance(args, dict):
-                    continue
-                if name == "bash":
-                    # Agents read big files through bash (cat/sed/grep/head),
-                    # which the tool-level counters never saw — the ARC sweep
-                    # found 21 sessions grinding sources this way with the
-                    # rlm hint unable to fire. Count the first path-looking
-                    # token in read-ish commands.
-                    import re as _re
-
-                    cmd = args.get("command") or ""
-                    if not _re.search(r"\b(?:cat|sed|grep|head|tail|less|awk)\b", cmd):
-                        continue
-                    m = _re.search(r"[\w./-]+\.(?:py|md|json|txt|log|csv)\b", cmd)
-                    path = m.group(0) if m else ""
-                else:
-                    path = args.get("path") or args.get("file") or ""
-                if not path:
-                    continue
-                self.file_read_counts[path] = self.file_read_counts.get(path, 0) + 1
-                if self.file_read_counts[path] == 5 and "rlm_hint" not in self.behavioral_flags:
-                    from config import settings as _settings
-
-                    if getattr(_settings, "rlm_enabled", False):
-                        self.behavioral_flags.add("rlm_hint")
-                        self.pending_hints.append(
-                            f"[harness hint] You have read/grepped '{path}' 5+ times "
-                            "this turn. For whole-file analysis (summarize, extract "
-                            "structure/mechanics, answer questions across all of it), "
-                            "one rlm_process call handles the entire file and returns "
-                            "the digest — usually cheaper than more windowed reads."
-                        )
+        if (
+            tool_calls
+            and "rlm_hint" not in self.behavioral_flags
+            and (allowed_tools is None or "rlm_process" in allowed_tools)
+        ):
+            self._grind_signal(tool_calls)
 
         # Signal 13: Hypothesis grind — a long unbroken streak of repl/bash
         # results that each falsify another candidate fit. ARC-2 field case
@@ -1992,7 +2076,8 @@ async def run_agent(
     _max_output: int = derive_max_output(effective_model)
 
     # Tool loop state
-    stuck = StuckDetector()
+    _roots = _workspace_roots(session)
+    stuck = StuckDetector(resolve_path=lambda p: _resolve_in_roots(p, _roots))
     tool_failures: dict[str, list[str]] = {}
     nudges_fired: set[str] = set()  # one harness nudge per pattern per turn
     gate = _ToolCallGate(
@@ -2770,7 +2855,9 @@ async def run_agent(
         # included, because each refusal's tool-role answer needs a parent.
 
         # Stuck detection
-        score, repeats = stuck.evaluate(collected_content, collected_tool_calls, tool_failures, registry)
+        score, repeats = stuck.evaluate(
+            collected_content, collected_tool_calls, tool_failures, registry, allowed_tools=active_tools
+        )
         # One-time capability pointers queued by the detector (Signal 12's
         # rlm_process hint). Informational, not stuck-flow: they must not
         # touch score/repeats or the nudge budget.
