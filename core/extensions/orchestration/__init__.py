@@ -426,28 +426,6 @@ def spawn_worker(
 
                 loop.call_soon_threadsafe(_add_watched_and_persist)
 
-            # Extend the orchestrator's LLM budget. The base llm_session_timeout
-            # is a wall-clock guard; for a parent that spawns workers and waits
-            # on them, the wall-clock is dominated by the children, not the
-            # parent's own LLM work. Without this, orchestrators built from
-            # spawn_worker + await_workers (cron jobs, agent-driven fan-out)
-            # hit LLMSessionTimeoutError mid-flight and the
-            # synthesis turn dies on the first scout/agent acquire — the
-            # bc6e9824/cdbf08c5/8b6345bf cron failures.
-            try:
-                from core.llm.client import extend_session_budget as _extend
-
-                base = float(settings.llm_session_timeout) if settings.llm_session_timeout > 0 else 0.0
-                if base > 0:
-                    # +1 for this spawn (worker_ids append is queued, not yet
-                    # visible) + 1 for the synthesis/reconciliation turn after
-                    # workers report back. Each unit = one base_timeout.
-                    worker_count = len(parent.worker_ids) + 1
-                    extension = min((worker_count + 1) * base, 24 * 3600.0)
-                    _extend(parent_id, extension)
-            except Exception as _ext_err:
-                logger.debug("spawn_worker: failed to extend parent budget: %s", _ext_err)
-
         async def _start():
             try:
                 await manager.prompt(worker_id, task_description)
@@ -2622,19 +2600,6 @@ def resume_worker(
         return outcome
     prior, _sep, _rest = outcome.partition("|")
     model_note, _sep2, report_path = _rest.partition("|")
-
-    # Budget parity with spawn_worker: a parent that revives a worker and then
-    # awaits it needs its LLM wall-clock extended past the child's runtime,
-    # or the synthesis turn dies on its first acquire.
-    if parent is not None:
-        try:
-            from core.llm.client import extend_session_budget as _extend
-
-            base = float(settings.llm_session_timeout) if settings.llm_session_timeout > 0 else 0.0
-            if base > 0:
-                _extend(parent_id, min(2 * base, 24 * 3600.0))
-        except Exception as _ext_err:
-            logger.debug("resume_worker: failed to extend parent budget: %s", _ext_err)
 
     resume_msg = (
         f"[resumed by resume_worker] Your previous run ended: {prior}.{model_note}\n"

@@ -47,7 +47,6 @@ const EVENT_TYPES = [
     // the replay it just performed was complete (see api/streaming.py).
     'stream.resume',
     'stream.fallback', 'stream.retry', 'stream.reset', 'stream.length_continuation',
-    'stream.budget_exhausted',
     // Tools / context / scout
     'tool.start', 'tool.call', 'tool.call.intercepted',
     'context.compacting', 'context.compacted', 'context.reset',

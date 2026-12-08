@@ -248,19 +248,9 @@ class ProviderRouter:
         self._openrouter = OpenRouterProvider()
         self._openai = OpenAIProvider()
         self.registry = ModelRegistry()
-        _timeout = float(settings.llm_session_timeout) if settings.llm_session_timeout > 0 else float("inf")
-        self._ollama_semaphore = SessionAwareLLMScheduler(
-            max_concurrent=settings.llm_max_concurrent,
-            session_timeout=_timeout,
-        )
-        self._openrouter_semaphore = SessionAwareLLMScheduler(
-            max_concurrent=settings.openrouter_max_concurrent,
-            session_timeout=_timeout,
-        )
-        self._openai_semaphore = SessionAwareLLMScheduler(
-            max_concurrent=settings.openai_max_concurrent,
-            session_timeout=_timeout,
-        )
+        self._ollama_semaphore = SessionAwareLLMScheduler(max_concurrent=settings.llm_max_concurrent)
+        self._openrouter_semaphore = SessionAwareLLMScheduler(max_concurrent=settings.openrouter_max_concurrent)
+        self._openai_semaphore = SessionAwareLLMScheduler(max_concurrent=settings.openai_max_concurrent)
         # Name-keyed maps are the canonical structure; the attributes above
         # remain as aliases for tests/diagnostics that reach in directly.
         self._providers = {

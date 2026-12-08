@@ -142,8 +142,6 @@ async def test_purge_forgets_last_served():
     await sem.acquire(session_id="x", session_created_at=1.0)
     sem.release()
     assert "x" in sem._last_served
-    sem.reset_session_budget("x")
-    assert "x" in sem._last_served
     sem.purge_session("x")
     assert "x" not in sem._last_served
 

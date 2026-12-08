@@ -3323,7 +3323,7 @@ function _cancelStreamPaint() {
 /**
  * Paint the accumulated answer into the open bubble and make it that bubble's
  * authoritative content. EVERY terminal path has to call this before it drops
- * _collected, and two did not: stream.error and stream.budget_exhausted ended
+ * _collected, and stream.error (with a budget handler since removed) ended
  * the turn with no final render at all.
  *
  * With a bounded cadence that would merely be a missing last frame. With the
@@ -5122,21 +5122,6 @@ function handleEvent(event) {
     else if (type === 'stream.length_continuation') {
         const max = event.max ? `/${event.max}` : '';
         updateStatus(`Continuing (length limit hit, ${event.attempt || '?'}${max})…`);
-    }
-
-    else if (type === 'stream.budget_exhausted') {
-        _closeThinkingRound();
-        // Same silent-loss shape as stream.error: the turn ends, so whatever
-        // streamed before the budget ran out has to be painted first.
-        _finalizeStreamingBubble();
-        _dropEmptyStreamingBubble();
-        appendMessage('system', `LLM budget exhausted: ${event.message || 'no further retries'}`);
-        updateStatus('');
-        _collected = '';
-        _streamingEl = null;
-        state.streaming = false;
-        _showSendButton();
-        _clearToolStatus();
     }
 
     else if (type === 'session.waiting_llm') {

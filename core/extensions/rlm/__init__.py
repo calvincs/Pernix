@@ -28,7 +28,7 @@ from core.extensions.rlm import engine as _engine
 from core.extensions.rlm import runs
 from core.extensions.rlm.child_env import MAX_SOURCE_BYTES, SOURCE_WARN_BYTES, stage_context
 from core.extensions.rlm.engine import RLMEngine, RunClock
-from core.extensions.rlm.types import RLMBudgetExhausted, RLMCaps, RLMRunError, RLMRunResult
+from core.extensions.rlm.types import RLMCaps, RLMRunError, RLMRunResult
 from core.tools.registry import ToolRegistry
 from db import models as db
 
@@ -48,17 +48,6 @@ def _run_dir_is_private(candidate: Path) -> bool:
 # Extra dispatch headroom so the engine's own deadline always fires first
 # (BASH_MAX_TIMEOUT/dispatch-grace precedent).
 _DISPATCH_GRACE = 60
-
-# Session-budget headroom on top of the run's wall clock: root/sub calls in
-# flight at the deadline, salvage synthesis, and result bookkeeping.
-_BUDGET_GRACE = 120.0
-
-# Extra slack granted (but not required) by the pre-run budget guard. The
-# session clock keeps running between ensure_session_budget's top-up and the
-# session_seconds_remaining re-measure, so an exact grant always re-measures
-# a fraction below `needed` and the guard refuses a run it just funded
-# (session c87e64f87fae: "~1920s left, but needs up to 1920s — refused").
-_GUARD_SLACK = 30.0
 
 # Run endings that count as a tool failure (OUTCOME_KEY=True).
 _ERROR_STATUSES = frozenset({"timeout", "failed", "budget_exhausted"})
@@ -592,8 +581,8 @@ def _rlm_process(task: str, source, model: str, continue_from: str, _context: di
     if not task or not task.strip():
         return "Error: task is required — what question should the RLM answer about the source?"
 
-    from core.llm.client import ensure_session_budget, get_llm_client, session_seconds_remaining
-    from core.llm.semaphore import LLMSessionTimeoutError, run_metered
+    from core.llm.client import get_llm_client
+    from core.llm.semaphore import run_metered
     from core.tools.executor import OUTCOME_KEY, REFUSAL_MARKER
     from core.tools.truncation import truncate_output
 
@@ -687,8 +676,6 @@ def _rlm_process(task: str, source, model: str, continue_from: str, _context: di
                         continue
                     future.cancel()  # release the coroutine (and its scheduler slot) on the loop
                     raise
-        except LLMSessionTimeoutError as e:
-            raise RLMBudgetExhausted(str(e)) from e
         finally:
             run_clock.untrack(meter)
 
@@ -700,34 +687,6 @@ def _rlm_process(task: str, source, model: str, continue_from: str, _context: di
 
     def cancel_check() -> bool:
         return bool(session and getattr(session, "cancel_requested", False))
-
-    # The run's wall clock is dominated by child/sub-call time, but every
-    # root and sub call bills to this session's LLM budget. Top the budget up
-    # so the run's FULL window is still on the clock however much of the turn
-    # is already spent — extend_session_budget grants headroom relative to the
-    # base timeout only, so for back-to-back runs in one turn the re-grant was
-    # a silent no-op and later runs died budget_exhausted mid-flight or at
-    # iteration 0 (session a45fa830cef9). If the top-up didn't take, refuse
-    # here — before staging context, spawning a child, or minting run rows —
-    # with an answer the agent can act on instead of retrying.
-    if sid:
-        # Up to the run's hard ceiling: queue time is credited back to it.
-        needed = _engine.hard_ceiling_seconds(run_timeout) + _BUDGET_GRACE
-        try:
-            ensure_session_budget(sid, needed + _GUARD_SLACK)
-            remaining = session_seconds_remaining(sid)
-        except Exception as e:
-            # Fail open: the budget guard is an availability protection, and a
-            # genuinely exhausted budget still errors on the first LLM call.
-            logger.debug("rlm_process: session budget check failed open: %s", e)
-            remaining = float("inf")
-        if remaining < needed:
-            return (
-                f"Error: this session has ~{remaining:.0f}s of LLM time budget left, but an RLM run "
-                f"needs up to {needed:.0f}s. The run was refused before staging anything. Do not call "
-                "rlm_process again this turn — it will fail the same way. Report the results you "
-                "already have (including partial answers from earlier runs) instead."
-            )
 
     # Handles for every child this run registers, released together in the
     # finally below. A run can spawn several children over its lifetime; each

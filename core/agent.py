@@ -3178,28 +3178,6 @@ async def _grant_round_renewal(
         granted,
         settings.max_tool_rounds,
     )
-    # Each granted renewal authorizes one more clock window (the old meaning
-    # of "authorized" for the session clock, which wave 2 removes).
-    authorized = granted
-    # A renewed window of rounds is worth nothing on a spent clock. The old
-    # call was base-relative (extend_session_budget), so the second and third
-    # renewal each granted exactly 0 seconds; this one is measured from now
-    # and bounded by what the turn was actually authorized to spend.
-    try:
-        from core.llm.client import phase_budget_ceiling, renew_phase_budget
-
-        base = float(settings.llm_session_timeout) if settings.llm_session_timeout > 0 else 0.0
-        if base > 0:
-            ceiling = phase_budget_ceiling(base, authorized, len(getattr(session, "worker_ids", ()) or ()))
-            headroom = renew_phase_budget(session_id, base, ceiling)
-            if headroom <= 0:
-                logger.warning(
-                    "Session %s: round renewal gets no headroom — cumulative budget ceiling of %.0fs reached",
-                    session_id,
-                    ceiling,
-                )
-    except Exception as _ext_err:
-        logger.debug("Round-cap continuation budget renewal failed: %s", _ext_err)
     # No renewal count any more: the window renews at every checkpoint while
     # tool work progresses, up to the per-turn ceiling.
     total_left = max(0, MAX_ROUNDS_PER_TURN - rounds_spent)
@@ -3231,7 +3209,7 @@ async def _grant_round_renewal(
         {
             "type": "turn.round_renewal",
             "granted": granted,
-            "authorized": authorized,
+            "authorized": granted,
             "rounds": settings.max_tool_rounds,
             "rounds_spent": rounds_spent,
         }
@@ -4151,18 +4129,7 @@ async def _end_turn_on_stream_error(
     partial_content: str,
     save_turn_msg,
 ) -> None:
-    """Terminate the turn after the retry/fallback ladder ran out of options.
-
-    SOFT-LAND for LLM budget exhaustion: when the per-session LLM time budget
-    (settings.llm_session_timeout, default 1800s) trips mid-turn, the agent has
-    typically already produced visible work in this turn (prior assistant
-    rounds, tool calls, files). Hard-erroring the turn means reflect runs
-    against a transcript that looks broken, even when the actual deliverable is
-    fine. Detect the LLMSessionTimeoutError specifically and route to a clean
-    termination (BUDGET_EXHAUSTED) so reflect grades the partial output as a
-    near-pass instead of "session crashed."
-    """
-    budget_exhausted = "exceeded the" in error and "LLM time limit" in error
+    """Terminate the turn after the retry/fallback ladder ran out of options."""
     if partial_content:
         mid = await save_turn_msg("assistant", partial_content, partial=1)
         session.emit_event(
@@ -4172,44 +4139,6 @@ async def _end_turn_on_stream_error(
                 "message_id": mid,
             }
         )
-    if budget_exhausted:
-        # Inject a system message documenting the soft-land so the reflect
-        # evidence shows it AND the user-visible transcript explains the
-        # truncation point. We do NOT set session.error here — that's reserved
-        # for genuine failures.
-        body = (
-            "Turn ended early: per-session LLM time budget exhausted. "
-            "Any content the agent produced before this point is the "
-            "best result available for this turn. Reflect should grade "
-            "the existing transcript on its merits."
-        )
-        # The harness can carry a long task across turn boundaries by itself,
-        # but only for a session with a live goal — and nothing ever says so.
-        # Three sessions spent a combined 22 hours on an explicit "work till
-        # it's completed and tested" build, took two budget cuts, and never
-        # wrote a single session_goals row (Agent Mesh build, 2026-09-08).
-        # Say it at the one moment it is actionable, and only when there is no
-        # goal already doing the job.
-        try:
-            _goal = await asyncio.to_thread(db.get_active_goal, session_id)
-        except Exception:
-            _goal = None
-        if not _goal:
-            body += (
-                " If this task is meant to run to completion across turns, call "
-                "goal_create(objective=..., continuation_budget=N) — the harness "
-                "then resumes the goal automatically after a budget cut or a round "
-                "ceiling instead of waiting for the user."
-            )
-        await asyncio.to_thread(db.add_message, session_id, "system", body)
-        logger.warning(
-            "LLM budget exhausted in session %s — soft-landing as BUDGET_EXHAUSTED instead of error: %s",
-            session_id,
-            error,
-        )
-        session.termination_reason = "budget_exhausted"
-        session.emit_event({"type": "stream.budget_exhausted", "message": error})
-        return
     logger.error("LLM stream error in session %s: %s", session_id, error)
     session.error = error
     session.termination_reason = "error"

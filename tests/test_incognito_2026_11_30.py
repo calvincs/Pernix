@@ -210,7 +210,7 @@ def test_the_system_records_no_notification_about_the_session(monkeypatch):
     sent: list = []
     monkeypatch.setattr(get_event_bus(), "emit", lambda event: sent.append(event))
 
-    assert notices.notify("sessions.timeout", "Timed out", TOKEN, session_id=sid) == ""
+    assert notices.notify("sessions.stream_error", "Stream error", TOKEN, session_id=sid) == ""
     with incognito.scope(sid):
         assert notices.notify("memory.oversized", "Big file", TOKEN) == ""
     assert _notification_count() == 0

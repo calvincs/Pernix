@@ -57,16 +57,6 @@ def _session(session_type: str) -> str:
 # --- timeout / stream error -------------------------------------------------
 
 
-@pytest.mark.parametrize("session_type,tier", [("normal", "interrupt"), ("cron", "bell"), ("worker", None)])
-def test_session_timeout_tier(wired, session_type, tier):
-    from sessions.manager import _broadcast_session_timeout_notification
-
-    sid = _session(session_type)
-    _broadcast_session_timeout_notification(SimpleNamespace(session_id=sid, session_type=session_type))
-    got = [(r["category"], r["tier"]) for r in _all_rows()]
-    assert got == ([] if tier is None else [("sessions.timeout", tier)])
-
-
 @pytest.mark.parametrize("session_type,tier", [("normal", "interrupt"), ("worker", None)])
 def test_stream_error_tier(wired, session_type, tier):
     from core.agent import _end_turn_on_stream_error

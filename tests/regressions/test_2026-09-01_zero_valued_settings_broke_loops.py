@@ -45,13 +45,6 @@ def test_legitimate_values_are_left_alone(tmp_path, monkeypatch):
     assert s.openai_max_concurrent == 8
 
 
-def test_llm_session_timeout_zero_still_means_unlimited(tmp_path, monkeypatch):
-    """0 is a documented sentinel here, not a broken value."""
-    s = _write(tmp_path, monkeypatch, {"llm_session_timeout": 0})
-    assert s.llm_session_timeout == 0
-    assert _SETTING_BOUNDS["llm_session_timeout"][0] == 0
-
-
 @pytest.mark.parametrize(
     "name",
     [

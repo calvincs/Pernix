@@ -74,9 +74,6 @@ CATEGORIES: dict[str, Category] = {
     "external.message": Category("bell", legacy_emit="push"),
     "external.message_urgent": Category("interrupt", legacy_urgency="high", legacy_emit="push"),
     # --- sessions: the turn stopped, or ended badly ------------------------
-    "sessions.timeout": Category(
-        "interrupt", {**_NOT_FOR_SYNTHETIC, "cron": "bell"}, legacy_urgency="high", legacy_emit="push"
-    ),
     "sessions.goal_budget": Category("interrupt", {"cron": "bell"}, legacy_urgency="high", legacy_emit="sse"),
     "sessions.stream_error": Category("interrupt", _NOT_FOR_SYNTHETIC, legacy_urgency="high"),
     # A session busy for more than a day (core/dream/long_sessions.py): still

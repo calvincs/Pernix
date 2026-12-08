@@ -59,7 +59,6 @@ async def _drive(monkeypatch, *, window: int, ceiling: int = 5000, tool_calls=No
 
     monkeypatch.setattr("config.settings.max_tool_rounds", window)
     monkeypatch.setattr("core.agent.MAX_ROUNDS_PER_TURN", ceiling)
-    monkeypatch.setattr("core.llm.client.renew_phase_budget", lambda sid, w, c=0.0: w)
 
     reg = ToolRegistry()
     reg.register(

@@ -60,107 +60,6 @@ def _all_semaphores(router) -> list:
     ]
 
 
-def session_seconds_remaining(session_id: str) -> float:
-    """Minimum remaining session-time budget across providers.
-
-    A session may have acquired slots from both Ollama and OpenRouter
-    schedulers (e.g. a model failover mid-turn). The constraining budget is
-    whichever scheduler started counting earliest — that's the one that will
-    fire LLMSessionTimeoutError first. Returns float('inf') if neither has
-    started counting yet.
-    """
-    router = _get_router()
-    remaining = [s.session_seconds_remaining(session_id) for s in _all_semaphores(router)]
-    return min(remaining) if remaining else float("inf")
-
-
-def extend_session_budget(session_id: str, additional_seconds: float) -> float:
-    """Grant a session more LLM budget across both providers.
-
-    Applied to both Ollama and OpenRouter schedulers because a session that
-    starts on one provider may failover to the other mid-turn. Returns the
-    new effective Ollama timeout (the typical primary) for diagnostics —
-    both schedulers receive the same extension.
-
-    Base-relative and therefore idempotent for a fixed argument: this is the
-    right primitive for a TOTAL cap that scales with the shape of the work
-    (spawn_worker asking for (workers+1) base timeouts, resume_worker asking
-    for two), and the wrong one for a fresh window measured from now. The
-    renewable-phase callers — goal continuation, round-budget renewal — use
-    renew_phase_budget instead; asking here for one base timeout after every
-    exhausted turn granted [1799s, 0s, 0s] across three cycles.
-    """
-    router = _get_router()
-    ollama_sem = getattr(router, "_ollama_semaphore", None)
-    result = 0.0
-    for sem in _all_semaphores(router):
-        val = sem.extend_session_budget(session_id, additional_seconds)
-        if sem is ollama_sem or result == 0.0:
-            result = val
-    return result
-
-
-def ensure_session_budget(session_id: str, min_remaining_seconds: float) -> float:
-    """Ensure at least `min_remaining_seconds` of LLM budget remain, per provider.
-
-    Unlike extend_session_budget (headroom relative to the base timeout —
-    a no-op when re-granted within one turn), this measures each scheduler's
-    elapsed clock and tops the cap up so the caller's full window is left.
-    Use it before starting a long-running LLM-billed job (rlm_process) that
-    may run back-to-back with earlier jobs in the same turn. Each scheduler
-    computes its own deficit because each tracks its own first-acquire clock.
-    Returns the new effective Ollama timeout for diagnostics.
-    """
-    router = _get_router()
-    ollama_sem = getattr(router, "_ollama_semaphore", None)
-    result = 0.0
-    for sem in _all_semaphores(router):
-        val = sem.ensure_session_budget(session_id, min_remaining_seconds)
-        if sem is ollama_sem or result == 0.0:
-            result = val
-    return result
-
-
-# The absolute wall-clock a single session may ever occupy, whatever it
-# renews. Same 24h clamp spawn_worker already applies to its own extension —
-# past a day, a session that still cannot finish is a task-shape problem, and
-# a renewal loop that ran unbounded would be indistinguishable from one.
-MAX_SESSION_WALL_CLOCK_S = 24 * 3600.0
-
-
-def phase_budget_ceiling(base_seconds: float, phases_authorized: int, worker_count: int = 0) -> float:
-    """The hard cumulative budget a renewable task is allowed to reach.
-
-    One base window for the phase running now, one for each renewal the user
-    authorized (a goal's continuation_budget, a turn's round_cap_auto_continue),
-    and one for each worker whose runtime the parent has to sit through — the
-    same accounting spawn_worker uses, because the parent's wall-clock is
-    dominated by children it is waiting on rather than by its own inference.
-
-    An active goal is not unlimited consent: this is the number that says so.
-    Returns inf for an unlimited (0) configured timeout so that setting keeps
-    meaning what it says.
-    """
-    if not base_seconds or base_seconds <= 0 or base_seconds == float("inf"):
-        return float("inf")
-    units = 1 + max(0, int(phases_authorized)) + max(0, int(worker_count))
-    return min(units * base_seconds, MAX_SESSION_WALL_CLOCK_S)
-
-
-def renew_phase_budget(session_id: str, window_seconds: float, ceiling_seconds: float = 0.0) -> float:
-    """Open a fresh phase window on every provider; return the headroom left.
-
-    Clock-relative (see SessionAwareLLMScheduler.renew_phase_budget) and
-    bounded by `ceiling_seconds`, so repeated renewals cannot become an
-    unlimited spending bypass. Returns the MINIMUM remaining headroom across
-    schedulers — the constraining one is whichever started counting first,
-    and it is the one that will raise LLMSessionTimeoutError.
-    """
-    router = _get_router()
-    granted = [sem.renew_phase_budget(session_id, window_seconds, ceiling_seconds) for sem in _all_semaphores(router)]
-    return min(granted) if granted else float("inf")
-
-
 def slot_wait_seconds(session_id: str) -> float:
     """Seconds the session's oldest queued LLM acquire has waited, or 0.0.
 
@@ -175,20 +74,6 @@ def slot_wait_seconds(session_id: str) -> float:
         return 0.0
     waits = [sem.waiting_seconds(session_id) for sem in sems if hasattr(sem, "waiting_seconds")]
     return max(waits) if waits else 0.0
-
-
-def reset_session_budget(session_id: str) -> None:
-    """Reset a session's wall-clock LLM budget tracking on every provider.
-
-    Called by SessionManager.prompt() at the start of a new user turn so
-    each turn gets a fresh llm_session_timeout window. Without this, the
-    cap accumulates from the session's first ever acquire and locks the
-    session out after the wall-clock total exceeds the cap — even if most
-    of that time was the user thinking, not the model running.
-    """
-    router = _get_router()
-    for sem in _all_semaphores(router):
-        sem.reset_session_budget(session_id)
 
 
 def sched_identity(session_id: str) -> tuple[float, int]:

@@ -1166,7 +1166,7 @@ async def compact_with_llm(
     # Call LLM. The agent loop synchronously awaits this call mid-turn, so it
     # must queue with the session's own scheduling identity — the default
     # background identity sorts last in the fair queue (priority inversion).
-    from core.llm.client import chat_with_backup, ensure_session_budget, sched_identity
+    from core.llm.client import chat_with_backup, sched_identity
 
     client = get_llm_client()
     # Criticality tier (audit P3): the summary becomes the session's
@@ -1189,10 +1189,6 @@ async def compact_with_llm(
             prompt = COMPACTION_UPDATE_PROMPT.format(existing_summary=summary, new_content=chunk.text)
         else:
             prompt = COMPACTION_PROMPT + "\n\nCONVERSATION:\n" + chunk.text
-        # Carrying the session_id subjects this call to the session's
-        # wall-clock budget; guarantee headroom so a budget-exhausted turn
-        # can still compact instead of dying with compaction_failed.
-        ensure_session_budget(session_id, 120)
         try:
             response = await chat_with_backup(
                 client,
