@@ -160,7 +160,7 @@ Common pattern: most sessions use a heavy model, but a "quick lookup" session us
 
 ## Failover semantics
 
-Automatic failover is a setting, `auto_backup_failover`, and it is **off by default** (Settings → Models, "Switch to the Backup Model Automatically When a Call Fails"). While it is off, none of the layers below runs: a failed call is retried on the model that was asked for, and if it still fails the turn shows the error. No other model is called. The scout stays on its own model in both positions. An explicit choice is not automatic failover and always works: `call_model(fallback_model=…)`, `switch_model`, a session's model override, a worker's model.
+Automatic failover is a setting, `auto_backup_failover`, and it is **off by default** (Settings → Providers & models → Model Roles, "Switch to the Backup Model Automatically When a Call Fails"). While it is off, none of the layers below runs: a failed call is retried on the model that was asked for, and if it still fails the turn shows the error. No other model is called. The scout stays on its own model in both positions. An explicit choice is not automatic failover and always works: `call_model(fallback_model=…)`, `switch_model`, a session's model override, a worker's model.
 
 With it on there are three layers, all of them landing on the Backup role.
 
