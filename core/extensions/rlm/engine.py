@@ -478,6 +478,9 @@ class RLMEngine:
             # A call that failed after the run clock ran out was cut by the
             # clock (a cancelled future, a dropped stream): a timeout, not a
             # failure, so the rate of clock endings stays visible.
+            # A user cancel wins: Stop pressed after the clock ran out is
+            # still a cancel.
+            self._check_cancel()
             if self._clock_expired():
                 raise RLMTimeout(
                     f"run wall clock expired during a root model call: {type(e).__name__}: {e}",
