@@ -973,7 +973,7 @@ MAP_STATES = [
 
 # The seeded arc, read back off the map as edges rather than as rows: three
 # turns, one of which retries (finalizing→scouting) and one of which compacts
-# (processing↔compacting). Seven of the 31 edges, and the other 24 stay faint.
+# (processing↔compacting). Seven of the 39 edges, and the other 32 stay faint.
 MAP_USED_EDGES = {
     "idle_ready||scouting": 3,
     "scouting||processing": 4,
@@ -1083,10 +1083,10 @@ def state_map_colours(browser):
             problems.append(f"states drawn {drawn}")
         if m["svgs"] != 1:
             problems.append(f"{m['svgs']} svgs in the map container")
-        # The 38 distinct (from, to) pairs of TRANSITIONS (2dee81b + the 09-14
-        # edges), of which the seeded arc took seven.
-        if len(m["edges"]) != 38:
-            problems.append(f"{len(m['edges'])} edges drawn, the table has 38")
+        # The 39 distinct (from, to) pairs of TRANSITIONS (2dee81b, the 09-14
+        # edges and the 12-07 re-park), of which the seeded arc took seven.
+        if len(m["edges"]) != 39:
+            problems.append(f"{len(m['edges'])} edges drawn, the table has 39")
         used = {k for k, v in m["edges"].items() if v["used"]}
         if used != set(MAP_USED_EDGES):
             problems.append(f"used edges {sorted(used)}")

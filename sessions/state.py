@@ -132,6 +132,12 @@ class TurnState:
     # last compiled is how that case is caught.
     user_row_version: int = 0
 
+    # --- Interjection ---
+    # True for a user turn that started while the session was parked on its
+    # workers. When it ends with watched workers still running, the session
+    # parks again (FINALIZING -> AWAITING_WORKERS, workers-still-pending).
+    interjection: bool = False
+
 
 def turn_state(session_obj) -> TurnState:
     """Read a session-like object's TurnState, tolerating objects that have none.
@@ -320,6 +326,9 @@ class AgentSession:
     # time.monotonic() when the reaper first saw this session parked in
     # AWAITING_WORKERS. Measures the worker-wait ceiling; None when not parked.
     _awaiting_workers_since: float | None = None
+    # time.monotonic() when the last turn rooted in a user row started. A
+    # queued worker-timeout note older than this was answered by that turn.
+    last_user_turn_started_at: float = 0.0
 
     # Subprocesses tools are currently blocked on (bash, RLM children), keyed
     # by an opaque handle. A single slot used to live here, but two concurrent

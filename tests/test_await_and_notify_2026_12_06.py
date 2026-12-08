@@ -367,7 +367,9 @@ async def test_a_user_message_is_not_folded_into_a_queued_worker_notification(mg
     parent_id = mgr.create_session(title="P")
     parent = mgr.get(parent_id)
     wid = _worker(mgr, parent_id)
-    _set_state(parent, sv2.S.AWAITING_WORKERS)
+    # Mid-turn: a person's message to a PARKED parent now runs at once as an
+    # interjection (2026-12-07), so the fold question only arises while busy.
+    _set_state(parent, sv2.S.PROCESSING)
     await _notify(wid, "half way")
     note_id = parent.pending_messages[0].msg_id
 
