@@ -119,9 +119,9 @@ startup, followed by a cleanup of files the removed features left behind (see
   that ran inside the canary cleanup now run on every snooze cycle.
 - **Worker transcripts and busy parents.** A parent that is mid-turn,
   paused, waiting or recently active keeps its workers' transcripts, for at
-  most 7 days past `worker_session_retention_days`. After that a worker is
-  judged on its own (at rest and read, or past
-  `worker_abandoned_after_days`). The cap is fixed, not a setting.
+  most 7 days past the 30-day transcript window. After that a worker is
+  judged on its own (at rest and read, or idle past 180 days). The cap is
+  fixed, not a setting.
 - **The eval-retry loop is gone.** Nothing had requested an eval retry
   since the feature judge was removed in 3.2. The turn loop, the turn state,
   the `eval-retry` state transition and the client handlers for the
@@ -226,6 +226,64 @@ its first start on the new version.
   `rlm_max_subcalls` 5000, `max_tool_rounds` 5000, `browser_timeout` 600,
   `scout_timeout` 600.
 - `GET /api/settings` no longer returns `vapid_private_key`.
+
+### Settings removed: limits that became constants
+
+43 settings are gone. Each was either a limit nobody tuned, now a
+constant in code with the same value unless noted, or a limit that no longer
+exists. The constants, their modules and what each one catches are listed in
+[internals/limits.md](internals/limits.md). A removed key still in
+`data/settings.json` is ignored on load and dropped from the file at the next
+save; a cached browser that posts one is ignored too. Nothing to do.
+
+The one value that changed for everyone: the per-session queue limit is now
+50 messages (the old `max_pending_messages` default was 10).
+
+| Removed setting | Now |
+|---|---|
+| `tool_timeout` | none: every tool has its own timeout; `bash` uses `shell_timeout` |
+| `round_cap_auto_continue` | none: a healthy turn renews at each `max_tool_rounds` checkpoint up to `MAX_ROUNDS_PER_TURN` (5,000) |
+| `max_pending_messages` | `MAX_PENDING_MESSAGES` = 50 (the old default was 10) |
+| `rlm_worker_timeout_seconds` | none: a worker's run uses `rlm_timeout_seconds` like any other |
+| `rlm_max_iterations` | `RLM_MAX_ITERATIONS` = 500 |
+| `rlm_max_concurrent_subcalls` | `RLM_SUBCALL_CONCURRENCY_MAX` = 4, lowered to the sub-call provider's slots |
+| `jobs_default_timeout_s` | `JOBS_DEFAULT_TIMEOUT_S` = 0 (no limit) |
+| `jobs_max_timeout_s` | `JOBS_MAX_TIMEOUT_S` = 604,800 s (a week) |
+| `jobs_status_max_wait_s` | `JOBS_STATUS_MAX_WAIT_S` = 600 s |
+| `terminal_max_per_session` | `TERMINAL_MAX_PER_SESSION` = 4 |
+| `terminal_idle_timeout_s` | `TERMINAL_IDLE_TIMEOUT_S` = 1,800 s; idle now means no call and no output |
+| `terminal_max_lifetime_s` | none: a terminal has no lifetime cap |
+| `kernel_max_concurrent` | derived: `max_concurrent_workers` + 2, at least 3 |
+| `kernel_idle_seconds` | `KERNEL_IDLE_SECONDS` = 1,500 s |
+| `kernel_snapshot_max_bytes` | `KERNEL_SNAPSHOT_MAX_BYTES` = 256 MiB |
+| `kernel_rss_warn_bytes` | `KERNEL_RSS_WARN_BYTES` = 4 GiB |
+| `kernel_snapshot_retention_days` | `KERNEL_SNAPSHOT_RETENTION_DAYS` = 30 |
+| `large_result_bind_threshold` | `LARGE_RESULT_BIND_THRESHOLD` = 20,000 chars |
+| `mcp_max_description_chars` | `MCP_MAX_DESCRIPTION_CHARS` = 1,024 |
+| `view_prune_step` | `VIEW_PRUNE_STEP` = 0.35 |
+| `thinking_shed_step` | `THINKING_SHED_STEP` = 0.35 |
+| `thinking_echo_keep_rows` | `THINKING_ECHO_KEEP_ROWS` = 12 |
+| `thinking_echo_max_chars` | `THINKING_ECHO_MAX_CHARS` = 120,000 |
+| `max_inline_attach_bytes` | `MAX_INLINE_ATTACH_BYTES` = 32 MiB |
+| `provider_quota_cooldown_s` | `PROVIDER_QUOTA_COOLDOWN_S` = 600 s |
+| `model_price_refresh_hours` | `MODEL_PRICE_REFRESH_HOURS` = 24 |
+| `browser_session_idle_s` | `SESSION_IDLE_S` = 900 s |
+| `worker_session_retention_days` | `WORKER_SESSION_RETENTION_DAYS` = 30 |
+| `worker_abandoned_after_days` | `WORKER_ABANDONED_AFTER_DAYS` = 180 |
+| `worker_result_manifest_retention_days` | `WORKER_RESULT_MANIFEST_RETENTION_DAYS` = 365 |
+| `memory_move_cooldown_days` | `MOVE_COOLDOWN_DAYS` = 7 |
+| `memory_move_breaker` | `MOVE_BREAKER` = 3 (per 30 days) |
+| `memory_reroute_high_cap` | `REROUTE_HIGH_CAP` = 50 |
+| `memory_compact_files_per_cycle` | `COMPACT_FILES_PER_CYCLE` = 25 |
+| `profile_alert_entries` | `PROFILE_ALERT_ENTRIES` = 2,500 |
+| `profile_daily_cap` | `PROFILE_DAILY_CAP` = 15 |
+| `profile_gate_cosine` | `PROFILE_GATE_COSINE` = 0.92 |
+| `profile_cluster_cosine` | `PROFILE_CLUSTER_COSINE` = 0.89 |
+| `distill_cap_asserted_prohibitions` | `CAP_ASSERTED_PROHIBITIONS` = on |
+| `snooze_dedup_interval_days` | `DEDUP_INTERVAL_DAYS` = 7 |
+| `snooze_consolidation_interval_hours` | `CONSOLIDATION_INTERVAL_HOURS` = 24 |
+| `snooze_consolidation_cluster_threshold` | `CLUSTER_THRESHOLD` = 0.55 |
+| `dream_max_pending` | `DREAM_MAX_PENDING` = 200 |
 
 ## Upgrading to 3.5.1
 

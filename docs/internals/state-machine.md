@@ -406,7 +406,7 @@ Not part of a normal turn, but part of the lifecycle:
 
 ### 2.1 The loop (`run_agent`, `core/agent.py:1133-1798`)
 
-Iterates while `tool_round < settings.max_tool_rounds` (default 50); when the cap is hit on a healthy turn (tools were called, no error, not stuck), `round_cap_auto_continue` (default 1) grants one fresh round budget before `round_ceiling`:
+Iterates in windows of `settings.max_tool_rounds` (default 500); when a window ends on a healthy turn (tools were called, no error, not stuck) a new window starts, up to `MAX_ROUNDS_PER_TURN` (5,000) rounds per turn, after which (or on an unhealthy turn) the loop ends with `round_ceiling`:
 
 1. **Pre-round gates** (`_pre_round_gate`, `agent.py:1834`) — check `session.cancel_requested`, await `session.pause_event` (for worker pause/resume)
 2. **Compile context** (`agent.py:1359-1371`) — `compile_context()` in `core/context/compiler.py` returns compacted messages + active tool schemas + scout-report section + resource header (rounds left, token budget). Compaction runs as a view transform; stored messages are never mutated.

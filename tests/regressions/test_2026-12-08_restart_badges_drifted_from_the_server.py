@@ -63,10 +63,6 @@ async def test_a_save_of_a_tool_switch_reports_a_restart(monkeypatch):
     assert resp.status_code == 200 and resp.json()["restart_required"] is True
 
 
-@pytest.mark.xfail(
-    reason="docs/configuration.md restart notes are fixed by stream S in wave 2; S removes this mark",
-    strict=False,
-)
 def test_the_docs_mark_exactly_the_restart_keys():
     from api.routers.health import _RESTART_KINDS
 

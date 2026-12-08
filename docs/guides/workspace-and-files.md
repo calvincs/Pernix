@@ -39,7 +39,7 @@ Four file tools are always loaded:
 | `file_edit` | In-place edit (string replace, regex, fuzzy whole-file merge) | Workspace and `/tmp` |
 | `view_image` | Look at an image file — routes it into the model's sight on the next round | Same read roots as `file_read`; needs a vision model to actually see the pixels; size-budgeted |
 
-Size caps prevent runaway tool calls: `file_write` and `file_edit` honor `max_file_write_size` (default 100 MB), `file_edit` additionally caps how much it reads back with `max_edit_read_size` (default 5 MB), `file_read` truncates output at its own limit, and `view_image` is budgeted by `max_inline_attach_bytes`.
+Size caps prevent runaway tool calls: `file_write` and `file_edit` honor `max_file_write_size` (default 100 MB), `file_edit` additionally caps how much it reads back with `max_edit_read_size` (default 5 MB), `file_read` truncates output at its own limit, and `view_image` is budgeted by a 32 MiB attachment ceiling (`MAX_INLINE_ATTACH_BYTES`).
 
 **Protected paths** — the agent cannot write or edit any of these:
 

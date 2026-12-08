@@ -82,7 +82,7 @@ The loop:
 2. Stream a response from the LLM
 3. If the response includes tool calls, execute them, append results to the conversation, and loop back to step 1
 4. If the response is a final text answer (no tool calls), the loop exits
-5. If the loop hits `max_tool_rounds` (default 50) while the turn is still healthy (tools were called, no error, not stuck), `round_cap_auto_continue` (default 1) grants a fresh round budget first; once continuations are spent, it terminates with a "round ceiling" reason. The ceiling is a backstop, not a budget — the real spend guards are the per-goal token/time budgets and the stuck detector
+5. If the loop reaches `max_tool_rounds` (default 500) while the turn is still healthy (tools were called, no error, not stuck), the round window renews and the turn goes on; an unhealthy turn, or any turn at the hard 5,000-round ceiling (`MAX_ROUNDS_PER_TURN`), terminates with a "round ceiling" reason. The ceiling is a backstop, not a budget — the real spend guards are the per-goal token/time budgets and the stuck detector
 
 While running, the loop emits SSE events: every token, every tool call, every tool result. The UI uses these to show real-time progress.
 
@@ -225,7 +225,7 @@ Two special cases:
 
 **Rapid-fire combining.** If you send a follow-up within 3 seconds of the previous one, Pernix folds it into the running turn's database row instead of starting a new turn. This avoids the "I sent two messages and got confused" problem when you're typing quickly.
 
-**Backpressure.** If the queue depth exceeds `max_pending_messages` (default 10), further submissions get rejected with a `session.queue_full` event.
+**Backpressure.** If the queue holds 50 messages (`MAX_PENDING_MESSAGES`, a constant), further submissions get rejected with a `session.queue_full` event.
 
 ---
 

@@ -14,10 +14,10 @@ from config import settings
 KEYS = {
     "paid_spend_alert_usd": (-0.01, 0, 25.5),
     "call_model_max_tokens": (0, 1, 200_000),
-    "thinking_shed_step": (0.95, 0, 0.9),
+    "compaction_threshold": (0.96, 0.1, 0.95),
     "steer_interrupt_stream_after_s": (601, 0, 600),
-    "model_price_refresh_hours": (8761, 0, 8760),
-    "view_prune_step": (-0.01, 0, 0.9),
+    "skill_proposal_auto_apply_after_hours": (169, 0, 168),
+    "context_critical_threshold": (0.49, 0.5, 0.99),
 }
 
 
@@ -36,10 +36,13 @@ def _restore(monkeypatch):
     monkeypatch.setattr(settings, "max_tool_rounds", settings.max_tool_rounds)
 
 
-def test_view_prune_step_has_a_default():
+def test_retired_context_steps_are_not_settings():
+    # view_prune_step and thinking_shed_step became constants in
+    # core/context/compiler.py (2026-12-08); the Settings fields are gone.
     from config import Settings
 
-    assert Settings().view_prune_step == 0.35
+    assert not hasattr(Settings(), "view_prune_step")
+    assert not hasattr(Settings(), "thinking_shed_step")
 
 
 @pytest.mark.parametrize("key", sorted(KEYS))
@@ -72,7 +75,7 @@ async def test_in_range_values_are_saved(key):
 async def test_non_numbers_are_refused(bad):
     async with _client() as client:
         resp = await client.post(
-            "/api/settings", content=_json({"thinking_shed_step": bad}), headers={"content-type": "application/json"}
+            "/api/settings", content=_json({"compaction_threshold": bad}), headers={"content-type": "application/json"}
         )
     assert resp.status_code == 400
 
@@ -88,8 +91,8 @@ async def test_schema_publishes_the_new_ranges():
     async with _client() as client:
         schema = (await client.get("/api/settings/schema")).json()
     fields = schema.get("fields", schema)
-    entry = fields["view_prune_step"]
-    assert entry["min"] == 0 and entry["max"] == 0.9
+    entry = fields["compaction_threshold"]
+    assert entry["min"] == 0.1 and entry["max"] == 0.95
 
 
 def _json(obj):

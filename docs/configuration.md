@@ -1,6 +1,10 @@
 # Configuration Reference
 
-Nearly all Pernix settings are persisted to `data/settings.json` and can be changed at any time through the **Settings UI** or via `POST /api/settings`. API keys are stored separately in your `.env` file and are never written to `settings.json`. Three exceptions: machine-local fields (`db_path`, `host`, `port`, and the `*_dir` paths) are never persisted; `auto_approve_dangerous` is runtime-only — set by the `--dangerous` CLI flag, never saved to or loaded from disk; and a set of security-critical fields (`shell_security_mode`, `shell_allowlist`, `shell_env_*`, `auth_token` — plus the LLM base URLs in network mode) is rejected by `POST /api/settings` regardless of where the request comes from (see [security.md](security.md#locked-settings)).
+Nearly all Pernix settings are persisted to `data/settings.json` and can be changed at any time through the **Settings UI** or via `POST /api/settings`. API keys are stored separately in your `.env` file and are never written to `settings.json`. Three exceptions: machine-local fields (`db_path`, `host`, `port`, and the `*_dir` paths) are never persisted; `auto_approve_dangerous` is runtime-only — set by the `--dangerous` CLI flag, never saved to or loaded from disk; and a set of security-critical fields (`shell_security_mode`, `shell_allowlist`, `shell_env_*`, `auth_token` — plus the LLM base URLs in network mode) is rejected by `POST /api/settings` regardless of where the request comes from (see [security.md](security.md#locked-settings)). The three sandbox and access keys `mcp_stdio_enabled`, `trust_local_requests` and `cors_origins` are locked the same way: they cannot be changed from Settings or the settings API; edit `data/settings.json` and restart. The lock covers the settings API and the browser only. It is not a sandbox against an agent with a shell, which can still edit the file.
+
+A value outside a setting's range, or of the wrong type, is refused: `POST /api/settings` answers **400** with a message that names the key and its accepted range, and nothing in that request is applied. `GET /api/settings/schema` publishes every range, and Settings shows it beside the control.
+
+Some limits are not settings at all: they are constants in code, listed with their values in [internals/limits.md](internals/limits.md).
 
 Some settings (marked **requires restart**) only take effect when the server is restarted. Everything else applies immediately on save.
 
@@ -17,7 +21,7 @@ curl -X POST http://localhost:8090/api/settings \
   -d '{"llm_model": "qwen3:32b", "background_model": "qwen3:8b"}'
 ```
 
-**Via direct file edit:** Edit `data/settings.json` while the server is stopped. Unknown keys are silently ignored on load.
+**Via direct file edit:** Edit `data/settings.json` while the server is stopped. Unknown keys are silently ignored on load, and a key a release removed is dropped from the file at the next save (see [upgrade.md](upgrade.md)).
 
 **Via Swagger UI (try-it interactively):** Pernix is FastAPI-based, so a live API explorer is available at [`http://localhost:8090/docs`](http://localhost:8090/docs). The `POST /api/settings` endpoint is right there — click "Try it out", paste a JSON body, and execute. ReDoc lives at `/redoc` for a more reference-style view of the schema.
 
@@ -36,9 +40,8 @@ These are the most important settings to configure before first use.
 | `fallback_model` | *(empty)* | **Backup** role — the model that answers a failed Primary or Background call, and only while `auto_backup_failover` is on. A different model on the **same** provider counts. Empty means there is no Backup. |
 | `auto_backup_failover` | `false` | Automatic failover to the Backup model. **Off** (default): a failed call is retried on the model that was asked for, and if it still fails the error is shown in the turn; no other model is called. **On**: a call that still fails after those retries is answered by `fallback_model` (provider failover, agent-loop stream failover, and the one-shot retry around compaction, titles and space suggestions). The scout never uses the Backup model, whatever this says. An explicit choice, such as `call_model`'s `fallback_model` argument or picking a model for a session, works either way. Settings → Providers & models → Model Roles. |
 | `background_model` | *(empty)* | **Background** role — the fast/offline tier: scout planning, session auto-titling, memory distillation and ingest, refine input prep, LLM-backed Snooze activities, Dream, and RLM sub-calls. Quality-critical calls (compaction) run on Primary instead. Empty falls back to `llm_model`. |
-| `llm_max_concurrent` | `1` | Maximum simultaneous requests to Ollama. Increase only if your hardware supports parallel inference. |
+| `llm_max_concurrent` | `1` | Maximum simultaneous requests to Ollama. Increase only if your hardware supports parallel inference. Requires a restart. |
 | `llm_session_timeout` | `0` | Wall-clock cap, in seconds, on one turn's LLM use. `0` (the default) means unlimited; long jobs are bounded by the stuck detector, `max_tool_rounds` and the Stop button instead. Set a number to cap every turn. |
-| `provider_quota_cooldown_s` | `600` | When a model 403s on an exhausted quota, failover *to* that model is refused for this many seconds — so a dead key can't mask the real error. |
 | `fallback_burn_alert_share` | `0.25` | Fallback-burn watch: when `fallback_model` serves at least this share (0–1) of the trailing 24h's tokens, a high-urgency notification fires once/day — the signature of a wedged primary provider silently billing everything to the paid tier. `0` disables the watch. |
 | `fallback_burn_min_tokens` | `50000` | The watch stays quiet unless the trailing 24h carried at least this many total tokens — a quiet day that happened to fail over is noise, not the incident. |
 | `model_prices` | `{}` | Optional per-model USD pricing for `token_usage.cost_estimate`: `{"model_id": {"in": $/1M prompt tokens, "out": $/1M completion tokens}}`, exact model-id match only. Unpriced/local models keep `cost_estimate` NULL. Display/telemetry only — nothing routes on cost. No Settings UI control; set via `POST /api/settings` or `data/settings.json`. |
@@ -48,7 +51,7 @@ These are the most important settings to configure before first use.
 | Setting | Default | Description |
 |---|---|---|
 | `openrouter_base_url` | `https://openrouter.ai/api/v1` | OpenRouter API endpoint. Locked in network mode. |
-| `openrouter_max_concurrent` | `4` | Simultaneous requests to OpenRouter. |
+| `openrouter_max_concurrent` | `4` | Simultaneous requests to OpenRouter. Requires a restart. |
 | `openrouter_models` | *(empty list)* | Comma-separated list of OpenRouter model IDs to make available (e.g. `anthropic/claude-sonnet-4.6,anthropic/claude-haiku-4.5,x-ai/grok-4.1-fast`). If empty, all models on your OpenRouter account are shown. Use current frontier models — agent workloads benefit a lot from strong tool-call and reasoning behavior. |
 | `openrouter_cache_control` | `true` | Attach prompt-cache breakpoints (`cache_control` markers) to the system prompt for `anthropic/*` models routed via OpenRouter — the static prefix and the per-turn section become separately cacheable. Other models and providers are untouched. Cache reads/writes show in the session cost tooltip. |
 | `vision_model_overrides` | *(empty list)* | Force `supports_vision = true` for specific models where auto-detection fails. |
@@ -64,7 +67,7 @@ A native provider for the OpenAI API — and, because `openai_base_url` is overr
 | Setting | Default | Description |
 |---|---|---|
 | `openai_base_url` | `https://api.openai.com/v1` | OpenAI API endpoint. Point it at any OpenAI-compatible server to use vLLM, LM Studio, or llama.cpp instead. |
-| `openai_max_concurrent` | `4` | Simultaneous requests to the OpenAI provider. |
+| `openai_max_concurrent` | `4` | Simultaneous requests to the OpenAI provider. Requires a restart. |
 | `openai_models` | *(empty list)* | Whitelist of model names served by this provider (also settable via the `OPENAI_MODELS` env var). Listing models is recommended: it routes bare names like `gpt-4o` to this provider (otherwise slash-less names go to Ollama) and keeps the UI dropdown curated. |
 | `reasoning_effort` | *(empty)* | `reasoning_effort` sent to a **self-hosted** OpenAI-compatible server (any `openai_base_url` that is not api.openai.com) for the **Primary** role: `none`, `minimal`, `low`, `medium`, `high`, `xhigh` or `max`. Empty omits the field, so the model's own default applies (Inkling 2 Mini: `high`). Never sent to api.openai.com or OpenRouter. Any other value is refused by `POST /api/settings`. |
 | `reasoning_effort_background` | *(empty)* | Same, for **Background** work: the snooze cycle (memory merges, dream), distill and titles, on whichever model they run, and any call on a separate `background_model`. Use `low`: at the model default (high) a memory merge can spend its whole output on reasoning and return nothing. |
@@ -95,7 +98,6 @@ Context is **auto-managed by default** (`context_auto`): the harness reads each 
 | `compaction_threshold` | `0.75` | Compact when the conversation reaches this fraction of `context_budget`. At 75%, older messages are summarized and replaced with a compact representation. |
 | `compaction_keep_tokens` | `51000` | How many tokens to preserve verbatim after compaction. Recent messages and tool results are kept. |
 | `context_critical_threshold` | `0.85` | Show a visual warning in the UI when context fills to this fraction. |
-| `max_inline_attach_bytes` | `33554432` (32 MB) | Ceiling on the total base64 attachment bytes inlined into a single compile. Past it, the oldest attachments fall back to text markers. 32 MB fits audio (a 19 MB WAV expands to ~25 MB base64). |
 | `turn_ledger_enabled` | `true` | The `[SINCE YOUR LAST TURN]` block in the volatile tail: a delta of what changed since the agent's previous turn — finished workers/jobs/RLM runs, its previous turn's failed check, if any, open questions, platform restarts/updates. Normal and cron sessions only (workers stay lean). Renders nothing when nothing changed; `false` makes the tail byte-identical to the pre-ledger shape. |
 
 ### View pruning
@@ -106,7 +108,7 @@ This used to be an unconditional hardcode: every tool result over 300 characters
 
 | Setting | Default | Description |
 |---|---|---|
-| `view_prune_pressure` | `0.5` | Only prune when history size exceeds this fraction of the (character-equivalent) context budget. Below it, nothing is stubbed. |
+| `view_prune_pressure` | `0.4` | Only prune when history size exceeds this fraction of the (character-equivalent) context budget. Below it, nothing is stubbed. |
 | `view_prune_keep_recent` | `30` | Number of most recent messages left completely intact. |
 | `view_prune_min_chars` | `2000` | Only tool results larger than this are candidates for stubbing. |
 
@@ -118,8 +120,7 @@ This used to be an unconditional hardcode: every tool result over 300 characters
 
 | Setting | Default | Description |
 |---|---|---|
-| `max_tool_rounds` | `50` | Maximum number of tool-call cycles in a single turn. A backstop against infinite tool loops — not a spend cap. Goal token/time budgets and the stuck detector are the real guards. (Raised from `10` in the 2026-08 refactor; ten rounds manufactured its own failures on ordinary long tasks.) |
-| `round_cap_auto_continue` | `1` | Fresh round budgets granted when a turn exhausts `max_tool_rounds` while healthy (tools ran, no errors, no stuck spiral). Each grant leaves a transcript notice. `0` restores the hard stop. |
+| `max_tool_rounds` | `500` | A progress checkpoint, not a stop: when a healthy turn (tools ran, no error, not stuck) reaches this many tool rounds, the window renews and the turn goes on, with a transcript notice. An unhealthy turn ends at the checkpoint. Every turn also has a hard ceiling of 5,000 rounds (`MAX_ROUNDS_PER_TURN`, a constant), which renewals cannot pass. Range 1–5000. Goal token/time budgets, the stuck detector and Stop are the real guards. |
 | `forced_followup_enabled` | `true` | When a reply ends by announcing more work ("Next, I'll…") with no tool calls, inject one in-turn nudge naming the unfinished item instead of ending the turn. The trigger is narrow: future-intent tail only, trailing questions and courtesy closers never fire it. |
 | `forced_followup_max_per_turn` | `1` | Cap on forced follow-up nudges per turn (bounds 0–5). Keeps a genuinely finished task from being looped. |
 
@@ -132,7 +133,7 @@ The scout is a fast sub-agent that plans the approach: it reads the preloaded me
 | Setting | Default | Description |
 |---|---|---|
 | `scout_enabled` | `true` | Enable/disable the scout phase. Disable only for debugging; the scout significantly improves response quality. |
-| `scout_timeout` | `90` | Seconds before the scout is abandoned and the main agent runs without its guidance. |
+| `scout_timeout` | `90` | Seconds before the scout is abandoned and the main agent runs without its guidance. Range 5–600. |
 | `scout_max_rounds` | `1` | LLM rounds the scout may use before the turn starts (1–6; Settings → Agent → **Scout Rounds**). At `1` scout gets the preloaded baseline (memory, tools, skills, cross-session findings) and is offered only `submit_report` — fastest, since the turn waits on scout. Raise it to give scout its search tools (`search_memory`, `search_skills`, `read_skill_instructions`, …) and the self-check revision loop back; each extra round adds a few seconds and re-sends the whole scout prompt. |
 | `scout_first_turn_only` | `true` | Run the scout LLM once per session. Later turns get a no-LLM memory search, the tool list stays fixed, and other tools are reached with `lookup` and `use_tool`. `false` restores a scout on every turn. |
 | `scout_retry_on_empty_approach` | `true` | Retry scout once if it returns no guidance (empty plan). |
@@ -173,15 +174,10 @@ Recursive Language Models (arXiv 2512.24601): the agent processes inputs far bey
 | `rlm_enabled` | `false` | Master switch. Caps apply hot; the `rlm_process` tool registers at startup only, so enabling/disabling needs a restart. |
 | *(RLM root)* | — | Runs on Primary (`llm_model`). |
 | *(RLM sub-calls)* | — | Run on Background (`background_model`), falling back to Primary. The `model=` argument on `rlm_process` overrides this for one run. |
-| `rlm_max_iterations` | `20` | Root REPL turns per run before best-effort synthesis. |
 | `rlm_max_depth` | `1` | `1` = sub-calls only; `2`–`3` lets `rlm_query()` spawn nested RLM runs. |
-| `rlm_max_subcalls` | `50` | Total sub-LLM calls per run (one ledger shared across recursion depths). |
-| `rlm_max_concurrent_subcalls` | `3` | Parallel sub-calls (the global LLM scheduler still applies underneath). |
-| `rlm_timeout_seconds` | `900` | Wall clock per run; the child process group is killed at the deadline. |
+| `rlm_max_subcalls` | `50` | Total sub-LLM calls per run (one ledger shared across recursion depths). Range 5–5000. |
+| `rlm_timeout_seconds` | `3600` | The one run clock, for every run, a worker's included; the child process group is killed at the deadline. Time a run spends queued for a model slot is credited back, up to 3,600 s, so one run lasts at most about 2 h at the default. Range 60–14400. Root turns and sub-call fan-out are fixed limits ([internals/limits.md](internals/limits.md)). |
 | `rlm_run_retention_days` | `30` | Age after which snooze purges `data/workspace/rlm/<run_id>/` dirs and their DB rows. |
-| `worker_session_retention_days` | `30` | Transcript window for worker sessions (spawn_worker). A worker's transcript is deleted once it has been idle this long, is at rest, and its result was read or the task abandoned. A worker is kept while a session still references it, while a sub-worker of its own is kept, and while its parent is mid-turn, paused, waiting, or was active inside this window. The parent hold ends 7 days past the window (a fixed cap, not a setting), so a parent that looks busy for ever cannot keep a worker for ever. Before the transcript goes, the result is saved as a manifest that `get_worker_result` still serves. The sweep runs on every snooze cycle. |
-| `worker_abandoned_after_days` | `180` | A worker idle this long is treated as abandoned and its transcript becomes prunable even if its result was never read. The result manifest is still written first, and the reference and parent holds above still apply. |
-| `worker_result_manifest_retention_days` | `365` | Age after which a pruned worker's saved result manifest is deleted. |
 | `dream_hypothesis_retention_days` | `90` | Dream hypotheses in a terminal status (refuted, expired, archived, promoted) older than this are deleted on every snooze cycle. Pending and validated rows are never touched. Refuted and promoted rows that carry an evidence key are also kept at any age, because the generator reads them to skip evidence it has already judged. |
 
 ---
@@ -194,7 +190,6 @@ Idle-time introspection: during snooze the agent looks for memory entries that c
 |---|---|---|
 | `dream_enabled` | `false` | Master switch. Off removes the dream activity from the snooze cycle entirely. |
 | `dream_hypotheses_per_cycle` | `6` | Cap on new hypotheses per dream step. |
-| `dream_max_pending` | `200` | Validation backlog cap — above it, generation pauses until validation drains. |
 | `dream_journal_retention_days` | `14` | Days of Dream journal sessions kept (one per day). |
 
 ---
@@ -221,12 +216,9 @@ The long-running-autonomy substrate: persistent cross-turn goals with budgets an
 | Setting | Default | Description |
 |---|---|---|
 | `goals_enabled` | `false` | Persistent cross-turn goals with token/time/continuation budgets; only `goal_complete` finishes one. Registers the `goal_create` / `goal_status` / `goal_update` / `goal_complete` tools (restart). |
-| `session_kernel_enabled` | `false` | Persistent per-session Python REPL (the `repl` tool, registered at startup): variables survive tool rounds, turns, compaction, and — via snapshots — restarts. |
-| `kernel_idle_seconds` | `1500` | Idle seconds before a kernel is snapshotted and reaped. Deliberately below the 1800 s session reap so a kernel never outlives its session as an orphan process. |
-| `kernel_snapshot_max_bytes` | `268435456` | Cap (256 MB) on a kernel's dill snapshot; oversized namespaces skip the offending variables and report them. |
-| `kernel_max_concurrent` | `3` | Live kernels across all sessions; beyond the cap the least-recently-used idle kernel is snapshotted and reaped. |
-| `large_result_bind_threshold` | `20000` | Tool results larger than this (chars) are loaded into the kernel as `tool_result_<n>` variables, with only a head/tail stub in context. Applies to every tool except `repl`, `rlm_process`, and the conversational ones. |
-| `kernel_rss_warn_bytes` | `4294967296` | Kernel RSS above this (4 GB) appends a memory-watermark warning to cell results, so the agent sees the pressure before the hard 8 GB rlimit kills the process. |
+| `session_kernel_enabled` | `false` | Persistent per-session Python REPL (the `repl` tool, registered at startup; requires a restart): variables survive tool rounds, turns, compaction, and — via snapshots — restarts. |
+
+The kernel limits are constants ([internals/limits.md](internals/limits.md)): an idle kernel is snapshotted and reaped after 1,500 s; up to `max_concurrent_workers` + 2 kernels (at least 3) live at once, and beyond that the least recently used idle kernel is reaped, never one whose session is mid-turn; snapshots are capped at 256 MiB and deleted after 30 days untouched; tool results over 20,000 chars are bound into the kernel as `tool_result_<n>` variables.
 
 ---
 
@@ -253,8 +245,7 @@ When a skill fails and the session running it finds a workaround, refine can pro
 | `auto_approve_dangerous` | `false` | **Read-only via API.** When `false`, dangerous tools require explicit per-invocation user approval (see below). Can only be set to `true` at startup via the `--dangerous` flag — it cannot be changed while the server is running. |
 | `shell_security_mode` | `"permissive"` | `"permissive"` (default): commands are screened by the denylist scan — the command denylist (system-altering commands like `dd`, `mkfs`, `systemctl`), `sudo`, and an `rm -rf` pattern check; `shell_allowlist` is not consulted. `"strict"`: the command's first word must be in `shell_allowlist`. |
 | `shell_allowlist` | *(large default list)* | First-word allowlist of commands the agent may run — consulted **only when `shell_security_mode = "strict"`**; inert under the default permissive mode. The default includes common development tools (`python3`, `git`, `grep`, `curl`, `npm`, etc.). Edit to restrict or expand. |
-| `shell_timeout` | `30` | Seconds before a shell command is killed. |
-| `tool_timeout` | `300` | Seconds before any tool call is killed (covers file ops, HTTP, etc.). |
+| `shell_timeout` | `600` | Default seconds before a `bash` command is killed. A call may ask for more, up to 2 h (7,200 s); use a background job for longer work. Range 1–7200. Other tools each have their own timeout. |
 | `shell_user_interrupt_after_s` | `15` | A message you send mid-turn stops a bash command that has already run this long, so the agent reads it now instead of after the command ends. Partial output is kept; shorter commands finish. `0` disables. |
 | `shell_address_space_limit_bytes` | `8589934592` | Virtual address space cap (8GB) applied per shell process via `RLIMIT_AS`. Set to `0` to disable. |
 | `shell_env_mode` | `"allowlist"` | How environment variables are passed to the shell: `allowlist` (only listed — the default, so provider API keys and other server secrets never reach shell children), `denylist` (all except listed), `passthrough` (inherit all — opt-in only; hands every server secret to every command). |
@@ -276,14 +267,14 @@ Approvals are **per-invocation by default** — approving `bash` for `ps aux` do
 
 ## Background Jobs
 
-Detached long-compute processes via the `job_start` / `job_status` / `job_tail` / `job_kill` tools: output captured to a log file, completion durable across server restarts (exit-code sidecar), wall-clock capped via coreutils `timeout`, whole process group killed on `job_kill`. Jobs run under the same rlimits as `bash`.
+Detached long-compute processes via the `job_start` / `job_status` / `job_tail` / `job_kill` tools: output captured to a log file, completion durable across server restarts (exit-code sidecar), an optional time limit enforced via coreutils `timeout`, whole process group killed on `job_kill`. Jobs run under the same rlimits as `bash`.
 
 | Setting | Default | Description |
 |---|---|---|
 | `jobs_enabled` | `true` | Register the four job tools at startup. Restart required for a change to take effect. |
 | `jobs_max_concurrent` | `3` | Running jobs per session. Further `job_start` calls are refused until one finishes. |
-| `jobs_default_timeout_s` | `7200` | Wall-clock cap when the caller doesn't pass one (2 h). |
-| `jobs_max_timeout_s` | `21600` | Ceiling for caller-supplied caps (6 h). |
+
+A job has no time limit unless the caller sets one, and a caller may set at most a week (604,800 s). One `job_status` wait lasts at most 600 s. These are constants: [internals/limits.md](internals/limits.md).
 
 ---
 
@@ -294,9 +285,8 @@ The `terminal` tool runs a command on a real pseudo-terminal and keeps it open b
 | Setting | Default | Description |
 |---|---|---|
 | `terminal_enabled` | `true` | Register the `terminal` tool at startup. Restart required for a change to take effect. |
-| `terminal_max_per_session` | `4` | Open terminals per session. Further `open` calls are refused until one is closed. |
-| `terminal_idle_timeout_s` | `1800` | A terminal is closed after this long without a tool call (30 min). `0` = never. |
-| `terminal_max_lifetime_s` | `21600` | Hard cap on one terminal's life (6 h). `0` = none. |
+
+A session may keep up to 4 terminals open. A terminal is closed when it has been idle for 30 minutes, where idle means no tool call and no output; a program that keeps printing stays open. There is no lifetime cap. These are constants: [internals/limits.md](internals/limits.md).
 
 ---
 
@@ -312,14 +302,13 @@ Settings → Integrations → MCP Servers. Full guide: [mcp.md](mcp.md).
 | Setting | Default | Description |
 |---|---|---|
 | `mcp_enabled` | `true` | Master switch, hot both ways. Inert until a server is configured — configuring one is the opt-in. Off kills local server processes but keeps tool names registered; their calls return a clear disabled error. |
-| `mcp_stdio_enabled` | `true` | Allow stdio (local subprocess) servers. `false` = remote-only mode — a stdio server is arbitrary local code running inside the Pernix process's container, so turn this off when all your servers are remote. |
+| `mcp_stdio_enabled` | `true` | Allow stdio (local subprocess) servers. `false` = remote-only mode — a stdio server is arbitrary local code running inside the Pernix process's container, so turn this off when all your servers are remote. Locked: it cannot be changed from Settings or the settings API; edit `data/settings.json` and restart. |
 | `mcp_default_safety` | `caution` | Safety level stamped on MCP tools without a per-server override. Server-sent `destructiveHint` annotations escalate a tool to `dangerous`; annotations can never lower a level. |
 | `mcp_call_timeout` | `60` | Per-call ceiling (seconds); a server entry's own `timeout` overrides it. |
 | `mcp_connect_timeout` | `30` | Budget for transport open + initialize + tools/list on connect. |
 | `mcp_idle_seconds` | `900` | Idle stdio servers are suspended (child reaped, tools kept, next call respawns). `0` = never. HTTP connections are never reaped. |
 | `mcp_max_servers` | `10` | Configured-server cap — a sanity valve, not a quota. |
 | `mcp_max_tools_per_server` | `50` | Excess tools are skipped with a warning; use a per-server `tool_allowlist` to pick which. |
-| `mcp_max_description_chars` | `1024` | Server-supplied tool descriptions are untrusted text headed for the system prompt; capped before registration. |
 | `mcp_refresh_interval_s` | `900` | Periodic tools/list re-check for servers that never send listChanged. `0` = manual reload only. |
 
 ---
@@ -336,18 +325,10 @@ Settings → Integrations → MCP Servers. Full guide: [mcp.md](mcp.md).
 | `embedding_fallback_model` | `BAAI/bge-small-en-v1.5` | Local CPU model (fastembed/ONNX, pulled once into `data/models/fastembed`) used while the remote embedding server is down. Its vectors live under the name `local:<model>`, so the two spaces never mix; search and the snooze sweep read whichever model is active. Empty disables the fallback; it is also inert when `fastembed` is not installed. |
 | `embedding_fallback_after_minutes` | `30` | Continuous remote failure before switching to the local model (the corpus then re-embeds locally, a few hundred entries per idle cycle). |
 | `embedding_fallback_recover_minutes` | `60` | The remote must answer the snooze sweep's probe for this long before Pernix switches back (and re-embeds under the remote model again). Hysteresis against a flapping server. |
-| `memory_move_cooldown_days` | `7` | Every sweep move goes through one ledger. A body moved within this many days is not moved again, and a move that reverses its last move is refused. |
-| `memory_move_breaker` | `3` | A body already moved this many times in 30 days is not moved again. |
-| `memory_reroute_high_cap` | `50` | High-confidence reroutes per snooze cycle. |
-| `memory_compact_files_per_cycle` | `25` | Files the compaction rung handles per snooze cycle. |
 | `lesson_hints_enabled` | `true` | Add a past lesson to a tool error that matches it. |
 | `lesson_pitfalls_enabled` | `true` | Add a `[KNOWN PITFALLS]` block to the scout report. |
 | `capability_map_enabled` | `true` | Track missing commands and blocked hosts seen in tool results. |
-| `profile_daily_cap` | `15` | Automatic user-profile facts written per 24 h (snooze). |
-| `profile_gate_cosine` | `0.92` | Skip a new profile fact this close to a stored one. |
-| `profile_cluster_cosine` | `0.89` | Near-duplicate profile facts above this are merged by the snooze pass. |
 | `profile_consolidation_enabled` | `true` | Run that merge pass. |
-| `profile_alert_entries` | `2500` | Raise a notice when live profile entries pass this count. |
 
 ---
 
@@ -362,8 +343,8 @@ Settings → Integrations → MCP Servers. Full guide: [mcp.md](mcp.md).
 | `ssl_cert_path` | *(empty)* | **Yes** | Path to PEM certificate file (custom SSL mode only). |
 | `ssl_key_path` | *(empty)* | **Yes** | Path to PEM private key file (custom SSL mode only). |
 | `auth_token` | *(auto-generated)* | No | The Bearer token for network mode. Auto-generated on first network-mode start. Rotate via `POST /api/settings/auth-token/regenerate`. |
-| `trust_local_requests` | `true` | No | Skip auth for requests from `127.0.0.1`/`::1`. Set `false` behind a reverse proxy — proxied requests arrive from loopback and would otherwise bypass the token entirely. Read per-request; no restart needed. |
-| `cors_origins` | *(empty list)* | **Yes** | Allowed CORS origins in network mode. If empty, the wildcard `*` is used (no credentials). Recommended: set explicitly to your client origins. |
+| `trust_local_requests` | `true` | File only | Skip auth for requests from `127.0.0.1`/`::1`. Set `false` behind a reverse proxy — proxied requests arrive from loopback and would otherwise bypass the token entirely. Locked: it cannot be changed from Settings or the settings API; edit `data/settings.json` and restart. |
+| `cors_origins` | *(empty list)* | **Yes** | Allowed CORS origins in network mode. If empty, the wildcard `*` is used (no credentials). Recommended: set explicitly to your client origins. Locked: it cannot be changed from Settings or the settings API; edit `data/settings.json` and restart. |
 
 ---
 
@@ -371,10 +352,9 @@ Settings → Integrations → MCP Servers. Full guide: [mcp.md](mcp.md).
 
 | Setting | Default | Description |
 |---|---|---|
-| `browser_enabled` | `true` | Enable the `browse_web` tool (requires Playwright installed). Independent of `web_search_enabled` — `browse_web` works without a Tavily key. |
+| `browser_enabled` | `true` | Enable the `browse_web` tool (requires Playwright installed). Independent of `web_search_enabled` — `browse_web` works without a Tavily key. Requires a restart. |
 | `browser_headless` | `true` | Run Chromium without a visible window. Set to `false` to debug browser sessions visually (local mode only). |
 | `browser_max_sessions` | `2` | Pages the `browser` tool may keep open per session. |
-| `browser_session_idle_s` | `900` | A `browser` page is closed after this long without a tool call (15 min). |
 
 `browser_enabled` also controls the `browser` tool: a page that stays open between tool calls, for sites that must be operated (click, type, log in) or that draw on a canvas. One tool with an `action` argument (`open`, `goto`, `back`, `snapshot`, `click`, `type`, `select`, `scroll`, `screenshot`, `eval`, `wait`, `list`, `close`). A snapshot is the page text plus a numbered list of clickable and typable elements, with notes about canvases, WebSocket connections, console errors and failed requests. `screenshot` saves a JPEG under `<workspace>/.browser/<id>/` and shows it to the model the way `view_image` does. Requests to private and internal addresses are blocked, as in `browse_web`.
 
@@ -384,7 +364,7 @@ Settings → Integrations → MCP Servers. Full guide: [mcp.md](mcp.md).
 
 | Setting | Default | Description |
 |---|---|---|
-| `web_search_enabled` | `true` | Enable the `search_web` tool. |
+| `web_search_enabled` | `true` | Enable the `search_web` tool. Requires a restart. |
 
 `search_web` requires a Tavily API key. Add it in Settings → Tools & safety → Web → Tavily API Key
 (free tier at tavily.com). Without it the tool returns a setup hint rather than
@@ -479,12 +459,11 @@ never swept; leaving the knobs set is what makes it happen on its own.
 | Setting | Default | Description |
 |---|---|---|
 | `workspace_tmp_retention_days` | `3` | Days a top-level entry of the agent's scratch folder `data/workspace/tmp/` (its `TMPDIR` for bash, jobs and terminals) may go untouched before the snooze sweep deletes it. Judged by the newest mtime inside the entry; symlinks are unlinked, never followed. `0` never sweeps. Range 0–365. |
-| `workspace_scratch_dirs` | `obscura-tmp` | Other top-level scratch folders in the workspace (comma-separated names, no paths), aged out like `tmp/` by the daily maintenance tier. |
+| `workspace_scratch_dirs` | *(empty)* | Other top-level scratch folders in the workspace (comma-separated names, no paths), aged out like `tmp/` by the daily maintenance tier. |
 | `workspace_scratch_retention_days` | `14` | Days an entry in those folders may go untouched before it is deleted. `0` off. Range 0–365. |
 | `workspace_stale_venv_days` | `7` | Virtualenvs nested in workspace projects (a `.venv*` folder with a `pyvenv.cfg`, two or three levels down, such as `summaries/<id>/.venv-diar`) unchanged this long are deleted daily. The workspace's own top-level `.venv` is never touched. `0` off. |
 | `workspace_cache_max_mb` | `4096` | The pip and uv download caches under `workspace/.cache` are emptied when either grows past this. `0` off. |
 | `workspace_alert_gb` | `75` | A bell notice (at most once a day) when `data/workspace` passes this size. The daily tier measures it; Settings → Storage → Workspace shows the last measurement and what the sweeps removed. `0` off. |
-| `kernel_snapshot_retention_days` | `30` | `data/kernels/<session_id>/` snapshots untouched this long are deleted daily; that session's next kernel starts empty. `0` off. Range 0–3650. |
 
 **Compact database** rebuilds the file so the reclaimable space goes back to
 the disk (`PRAGMA optimize`, then `VACUUM`, then a WAL checkpoint so the main
@@ -540,11 +519,12 @@ Same authentication as every other endpoint: a Bearer token in network mode.
 
 ## Sessions
 
+Up to 50 messages can queue for a busy session; past that a new message is refused with a `session.queue_full` event. The limit is a constant ([internals/limits.md](internals/limits.md)).
+
 | Setting | Default | Description |
 |---|---|---|
-| `max_pending_messages` | `10` | Maximum messages that can queue for a busy session. If a session is processing and more than this many messages arrive, further messages are rejected with a `session.queue_full` event. |
-| `max_concurrent_workers` | `5` | Maximum simultaneously-running worker sub-agents per parent session. |
-| `cron_dispatch_timeout` | `3600` | Wall-clock ceiling (seconds) on one scheduled dispatch — a cron fire. A wedged unattended job fails and notifies within the hour instead of holding its slot for the old implicit `tool_timeout` × `max_tool_rounds` product. |
+| `max_concurrent_workers` | `5` | Maximum simultaneously-running worker sub-agents per parent session. It also sets the live-kernel cap (this number plus 2). |
+| `cron_dispatch_timeout` | `3600` | Wall-clock ceiling (seconds) on one scheduled dispatch — a cron fire. A wedged unattended job fails and notifies within the hour instead of holding its slot for hours. |
 
 ---
 
@@ -555,22 +535,19 @@ These settings are advanced and rarely need adjusting. Listed here for completen
 | Setting | Default | Description |
 |---|---|---|
 | `max_fetch_size` | `100000` | Maximum bytes the `http_get` tool will fetch (100KB). |
-| `browser_timeout` | `30` | Page load timeout for `browse_web` (seconds). |
+| `browser_timeout` | `30` | Page load timeout for `browse_web` (seconds). Range 5–600. |
 | `post_mortem_retention_days` | `90` | Days to keep synthesized post-mortem records before snooze cleans them. |
 | `notify_webhook_timeout` | `10` | HTTP timeout for `notify_webhook_url` POST (seconds). |
 | `snooze_max_cycle_seconds` | `900` | Hang backstop per Snooze cycle — runaway protection, not a budget. Cycles run until the activity ladder completes; user activity cancels them instantly. Local (Ollama) background models get 4x headroom. |
 | `snooze_cooldown_minutes` | `5` | Minimum idle time before Snooze starts running. |
-| `snooze_dedup_interval_days` | `7` | Days between memory-dedup sweeps per file. |
-| `snooze_consolidation_interval_hours` | `24` | Hours between memory-consolidation scans. |
-| `snooze_consolidation_cluster_threshold` | `0.55` | Minimum pair-similarity score for two memory entries to be clustered during consolidation. |
 | `shell_fsize_limit_bytes` | `2147483648` | Per-shell-process file-size write cap (2 GB) via `RLIMIT_FSIZE`. `0` disables. |
 | `max_file_write_size` | `104857600` | Max bytes per `file_write` / `file_edit` / `multiedit` call (100 MB). `0` disables. |
 | `max_edit_read_size` | `5242880` | Max file size for `file_edit`'s whole-file fuzzy-match path (5 MB). `0` disables. |
 | `audio_model_overrides` | *(empty list)* | Force `supports_audio = true` for models where auto-detection misses audio capability. |
 | `backup_keep_count` | `7` | Timestamped snapshots kept in `data/backups` by the 24h backup tier. Rotation is per-artifact (DB snapshots and memory corpora rotate independently), so a restore always has a matching pair, and it counts every database snapshot in the directory whatever naming scheme wrote it — see [Storage](#storage). Clamped to 0–90 at use time; `0` disables scheduled backups (and rotation then removes nothing, rather than reading the zero as "delete what I have"). Edit it under Settings → Storage → Backup schedule. |
 | `legacy_backups_auto_rotate` | `true` | Apply `backup_keep_count` to `data/.backups` in the daily tier as well. The deploy runbook copies a database and settings file there before every deploy. Only snapshots rotation recognizes are removed; hand-named folders and files are kept. |
-| `tool_executor_workers` | `32` | Threads in the tool-call pool. Tools run on their own pool so they can never occupy asyncio's default executor, which every API route needs for its DB reads. Occupants are blocked on IO, so raising it costs memory and PIDs rather than throughput. |
-| `background_executor_workers` | `8` | Threads for long-running idle-time background work (synthesis, backups, memory dedup). Small on purpose: occupants are heavyweight and idle-time-only. |
+| `tool_executor_workers` | `32` | Threads in the tool-call pool. Tools run on their own pool so they can never occupy asyncio's default executor, which every API route needs for its DB reads. Occupants are blocked on IO, so raising it costs memory and PIDs rather than throughput. Requires a restart. |
+| `background_executor_workers` | `8` | Threads for long-running idle-time background work (synthesis, backups, memory dedup). Small on purpose: occupants are heavyweight and idle-time-only. Requires a restart. |
 
 ---
 

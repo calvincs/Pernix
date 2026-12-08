@@ -16,11 +16,10 @@ from core.tools.executor import _DISPATCH_TIMEOUT_GRACE_S, _QUEUE_WAIT_CEILING_S
 from core.tools.registry import ToolRegistry
 
 
-def test_the_backstop_follows_the_batch_not_the_setting(monkeypatch):
+def test_the_backstop_follows_the_batch_not_the_setting():
     reg = ToolRegistry()
     reg.register("quick", func=lambda: "ok", description="q", parameters={}, parallel_safe=True, timeout=5)
     calls = [{"name": "quick", "arguments": {}}]
     expected = _QUEUE_WAIT_CEILING_S + 5 + 2 * _DISPATCH_TIMEOUT_GRACE_S
-    for value in (1, 3600):
-        monkeypatch.setattr(settings, "tool_timeout", value, raising=False)
-        assert _batch_timeout([0], calls, reg) == expected
+    assert not hasattr(settings, "tool_timeout")
+    assert _batch_timeout([0], calls, reg) == expected

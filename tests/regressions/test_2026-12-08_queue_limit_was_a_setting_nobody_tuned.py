@@ -37,8 +37,8 @@ def test_the_limit_is_fifty():
     assert manager_mod.MAX_PENDING_MESSAGES == 50
 
 
-async def test_the_old_setting_no_longer_limits_the_queue(monkeypatch):
-    monkeypatch.setattr(settings, "max_pending_messages", 1, raising=False)
+async def test_the_old_setting_no_longer_limits_the_queue():
+    assert not hasattr(settings, "max_pending_messages")
     mgr = SessionManager()
     sid, session = _busy_session(mgr, 5)
     before = len(session.events)

@@ -67,7 +67,7 @@ For the full reaper rules and timeouts, see [internals/state-machine.md §0.7](i
 
 Two safety nets:
 
-- **`max_tool_rounds`** (default 50) caps the number of tool-call cycles per turn. The loop ends with a `round_ceiling` outcome instead of looping forever. It is a backstop against a runaway loop, not a spending limit — goal token/time budgets and the stuck detector are what actually bound cost. (It defaulted to 10 before the 2026-08 refactor, which was low enough that ordinary long tasks tripped it and had to be papered over by goal continuations.)
+- **`max_tool_rounds`** (default 500) is a progress checkpoint. A healthy turn that reaches it renews and goes on; an unhealthy one ends with a `round_ceiling` outcome. No turn passes 5,000 rounds, a fixed ceiling (see [internals/limits.md](internals/limits.md)). It is a backstop against a runaway loop, not a spending limit — goal token/time budgets, the stuck detector and Stop are what actually bound cost.
 - **Turn close** runs after every turn with no model call. It records an outcome from worker checks and how the agent loop ended. No model grades the answer; a turn with nothing checked is recorded as `unchecked`. Only a failing worker check forces a retry. Lessons come from memory distillation, one per tool failure the transcript shows.
 
 If the agent is doing something destructive, press **Stop** — the send button becomes it while a turn is running — which triggers a `CANCELLING → IDLE_READY` transition and tears down the loop within ~30 seconds.
@@ -223,6 +223,6 @@ Use the OpenRouter dashboard — Pernix doesn't have a built-in per-month limit.
 
 - `OPENROUTER_MODELS` whitelist — restrict which models the UI even shows.
 - `llm_session_timeout` — caps how long one turn may use the LLM (off by default; set seconds to cap).
-- If RLM is enabled, it is the biggest single-call spend vector (one `rlm_process` run can fire up to `rlm_max_subcalls` sub-calls, default 50). Sub-calls run on the **Background** model (`background_model`; the root runs on Primary), so point that at a local/Ollama model to keep runs free, and tune `rlm_max_subcalls`, `rlm_max_concurrent_subcalls`, and `rlm_timeout_seconds` in Settings → Tools & safety → Large-input runs (RLM).
+- If RLM is enabled, it is the biggest single-call spend vector (one `rlm_process` run can fire up to `rlm_max_subcalls` sub-calls, default 50). Sub-calls run on the **Background** model (`background_model`; the root runs on Primary), so point that at a local/Ollama model to keep runs free, and tune `rlm_max_subcalls` and `rlm_timeout_seconds` in Settings → Tools & safety → Large-input runs (RLM).
 
 For hard limits, configure them on OpenRouter's side.
