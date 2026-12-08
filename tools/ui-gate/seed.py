@@ -621,6 +621,150 @@ tl_log(
     retry_count=1,
 )
 
+# --- check results and old rows -------------------------------------------
+# Its own session, so the timeline fixture's lane geometry and map edge counts
+# stay as they are. The reflect rows are what core/worker_checks.checks_row
+# stores, built by that function, so the shape cannot drift from the server's.
+from core.worker_checks import checks_row  # noqa: E402
+
+CHECKS_TITLE = "Check results and old rows"
+CK_BASE = int(time.time() * 1000) - 30 * 60 * 1000  # 30 minutes ago
+ck_sid = db.create_session(title=CHECKS_TITLE)
+
+# turn 1: a worker-style turn whose checks flagged a missing file.
+c1 = CK_BASE
+tl_msg(ck_sid, "user", c1 - 2, "Write report.md and notes.md from the survey.")
+tl_log(ck_sid, 1, "idle_ready", "scouting", "prompt-arrived", c1, elapsed_ms=60 * SEC)
+tl_log(ck_sid, 1, "scouting", "processing", "scout-done", c1 + 5 * SEC, elapsed_ms=5 * SEC)
+tl_log(
+    ck_sid,
+    1,
+    "processing",
+    "finalizing",
+    "loop-complete",
+    c1 + 30 * SEC,
+    elapsed_ms=25 * SEC,
+    termination_reason="complete",
+)
+tl_msg(
+    ck_sid,
+    "reflect",
+    c1 + 32 * SEC,
+    json.dumps(
+        checks_row(
+            {
+                "deliverables_found": {"notes.md": "notes.md"},
+                "deliverables_missing": ["report.md", "summary.md"],
+                "deliverables_stale": {"summary.md": "summary.md"},
+                "over_budget": [],
+                "gates_failed": [],
+                "gates_passed": 1,
+                "ungrounded": [],
+                "unverified_rows": [],
+                "flags": ["missing deliverable: report.md, summary.md (pre-existing, not written by this run)"],
+                "checked": True,
+            }
+        )
+    ),
+)
+tl_log(ck_sid, 1, "finalizing", "idle_ready", "turn-complete", c1 + 35 * SEC, elapsed_ms=3 * SEC)
+
+# turn 2: nothing to check (no named file, no gate).
+c2 = CK_BASE + 120 * SEC
+tl_msg(ck_sid, "user", c2 - 2, "What changed since yesterday?")
+tl_log(ck_sid, 2, "idle_ready", "scouting", "prompt-arrived", c2, elapsed_ms=80 * SEC)
+tl_log(ck_sid, 2, "scouting", "processing", "scout-done", c2 + 4 * SEC, elapsed_ms=4 * SEC)
+tl_log(
+    ck_sid,
+    2,
+    "processing",
+    "finalizing",
+    "loop-complete",
+    c2 + 20 * SEC,
+    elapsed_ms=16 * SEC,
+    termination_reason="complete",
+)
+tl_msg(
+    ck_sid,
+    "reflect",
+    c2 + 21 * SEC,
+    json.dumps(
+        checks_row(
+            {
+                "deliverables_found": {},
+                "deliverables_missing": [],
+                "deliverables_stale": {},
+                "over_budget": [],
+                "gates_failed": [],
+                "gates_passed": 0,
+                "ungrounded": [],
+                "unverified_rows": [],
+                "flags": [],
+                "checked": False,
+            }
+        )
+    ),
+)
+tl_log(ck_sid, 2, "finalizing", "idle_ready", "turn-complete", c2 + 24 * SEC, elapsed_ms=3 * SEC)
+
+# turn 3: rows an older build wrote. An eval card's row (that grader is gone;
+# the transcript skips it) and an eval-retry edge (drawn as a plain retry).
+c3 = CK_BASE + 240 * SEC
+tl_msg(ck_sid, "user", c3 - 2, "Build the export and grade it.")
+tl_log(ck_sid, 3, "idle_ready", "scouting", "prompt-arrived", c3, elapsed_ms=90 * SEC)
+tl_log(ck_sid, 3, "scouting", "processing", "scout-done", c3 + 4 * SEC, elapsed_ms=4 * SEC)
+tl_log(ck_sid, 3, "processing", "finalizing", "loop-complete", c3 + 20 * SEC, elapsed_ms=16 * SEC)
+tl_msg(
+    ck_sid,
+    "eval",
+    c3 + 21 * SEC,
+    json.dumps(
+        {
+            "results": [
+                {"feature": "export", "title": "Old grader result", "passed": False, "feedback": "OLD-EVAL-ROW"}
+            ],
+            "all_passed": False,
+        }
+    ),
+)
+tl_log(
+    ck_sid, 3, "finalizing", "scouting", "eval-retry", c3 + 22 * SEC, elapsed_ms=2 * SEC, retry_index=1, retry_count=1
+)
+tl_log(
+    ck_sid, 3, "scouting", "processing", "scout-done", c3 + 25 * SEC, elapsed_ms=3 * SEC, retry_index=1, retry_count=1
+)
+tl_log(
+    ck_sid,
+    3,
+    "processing",
+    "finalizing",
+    "loop-complete",
+    c3 + 40 * SEC,
+    elapsed_ms=15 * SEC,
+    retry_index=1,
+    retry_count=1,
+    termination_reason="complete",
+)
+tl_log(
+    ck_sid,
+    3,
+    "finalizing",
+    "idle_ready",
+    "turn-complete",
+    c3 + 42 * SEC,
+    elapsed_ms=2 * SEC,
+    retry_index=1,
+    retry_count=1,
+)
+
+# turn 4: a parent whose wait on its workers timed out.
+c4 = CK_BASE + 360 * SEC
+tl_msg(ck_sid, "user", c4 - 2, "Fan the survey out to three workers.")
+tl_log(ck_sid, 4, "idle_ready", "scouting", "prompt-arrived", c4, elapsed_ms=70 * SEC)
+tl_log(ck_sid, 4, "scouting", "processing", "scout-done", c4 + 4 * SEC, elapsed_ms=4 * SEC)
+tl_log(ck_sid, 4, "processing", "awaiting_workers", "workers-dispatched", c4 + 12 * SEC, elapsed_ms=8 * SEC)
+tl_log(ck_sid, 4, "awaiting_workers", "idle_ready", "worker-timeout", c4 + 70 * SEC, elapsed_ms=58 * SEC)
+
 # --- notifications: one row per tier, a coalesced repeat, a dismissed row ------
 # check.py's bell pass finds these by title. Only the interrupt row may count
 # on the badge; the two open bell rows make the dot; the log row and the

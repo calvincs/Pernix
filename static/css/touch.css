@@ -225,7 +225,7 @@ body[data-touch] .message.assistant.show-meta .role-label--toggle .role-label-ca
 }
 /* Explorer: the group strip's labels (.fp-group-label inherits from
    .fp-tab-btn), the workspace section header and its file count, the file
-   type glyph, and the Self-checks badges. */
+   type glyph. */
 .fp-tab-btn {
     font-size: var(--text-xxs);            /* 10px */
 }
@@ -235,9 +235,6 @@ body[data-touch] .message.assistant.show-meta .role-label--toggle .role-label-ca
 }
 .fp-section-sub {
     font-size: var(--text-xxs);            /* 9px */
-}
-.adaptive-badge {
-    font-size: var(--text-xxs);            /* 0.75em -> 10.5px */
 }
 
 /* ------------------------------------------------------------------
@@ -766,11 +763,10 @@ body[data-touch] .space-group-header .space-menu-btn {
     inset: -7px;
 }
 
-/* Timeline modal toolbar and the Self-checks toolbar: --xs-size buttons,
+/* Timeline modal toolbar: --xs-size buttons,
    1-2px of vertical padding, 24px boxes. */
 .tl-copy-btn,
-.tl-filter-btn,
-.adaptive-btn {
+.tl-filter-btn {
     min-height: 36px;
     padding-top: var(--sp-1);
     padding-bottom: var(--sp-1);
@@ -948,7 +944,6 @@ body[data-touch] .space-group-header .space-menu-btn {
    own .<host> .ce-fallback sizing. 16px is not a taste: below it iOS zooms
    the page on focus and never zooms back out. */
 body[data-touch] .fp-editor-host,
-body[data-touch] .adaptive-editor-host,
 body[data-touch] .jobs-editor-host,
 body[data-touch] .space-dir-editor {
     min-height: max(200px, 50dvh);

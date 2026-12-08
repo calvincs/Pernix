@@ -5,7 +5,7 @@
    .btn-primary / .btn-secondary / .btn-danger / .btn-sm in modals.css,
    .fp-btn (+ .primary, .danger, .save-btn) and .fp-btn-xs / .fp-btn-danger /
    .fp-icon-btn / .fp-mcp-add-btn in file-panel.css, .jobs-btn in jobs.css,
-   .adaptive-btn, .tl-filter-btn / .tl-copy-btn / .tl-load-older button,
+   .tl-filter-btn / .tl-copy-btn / .tl-load-older button,
    .auth-btn, the .q-*-btn trio, .status-btn, .msg-action-btn and
    .load-earlier-btn in layout.css — each re-declaring the same eight
    properties with slightly different numbers. Three of them meant "this is
@@ -36,7 +36,6 @@
 .fp-icon-btn,
 .fp-mcp-add-btn,
 .jobs-btn,
-.adaptive-btn,
 .tl-filter-btn,
 .tl-copy-btn,
 .tl-load-older button,
@@ -115,7 +114,6 @@
 .fp-btn-xs,
 .fp-mcp-add-btn,
 .jobs-btn,
-.adaptive-btn,
 .tl-filter-btn,
 .tl-copy-btn,
 .msg-action-btn,
@@ -130,7 +128,6 @@
 .fp-btn-xs:hover:not(:disabled),
 .fp-mcp-add-btn:hover:not(:disabled),
 .jobs-btn:hover:not(:disabled),
-.adaptive-btn:hover:not(:disabled),
 .tl-filter-btn:hover:not(:disabled),
 .tl-copy-btn:hover:not(:disabled),
 .msg-action-btn:hover:not(:disabled),
@@ -208,7 +205,6 @@
 .fp-icon-btn,
 .fp-mcp-add-btn,
 .jobs-btn,
-.adaptive-btn,
 .msg-action-btn,
 .load-earlier-btn {
     padding: 2px var(--sp-2);
@@ -281,7 +277,6 @@
 .fp-icon-btn:disabled,
 .fp-mcp-add-btn:disabled,
 .jobs-btn:disabled,
-.adaptive-btn:disabled,
 .tl-filter-btn:disabled,
 .tl-copy-btn:disabled,
 .tl-load-older button:disabled,
@@ -310,7 +305,6 @@
 .fp-icon-btn:focus-visible,
 .fp-mcp-add-btn:focus-visible,
 .jobs-btn:focus-visible,
-.adaptive-btn:focus-visible,
 .tl-filter-btn:focus-visible,
 .tl-copy-btn:focus-visible,
 .tl-load-older button:focus-visible,

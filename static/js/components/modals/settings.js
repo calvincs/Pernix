@@ -24,8 +24,8 @@ let _ollamaError = '';
 let _ollamaLoading = false;
 
 // Settings the server refuses to change over the API (api/routers/health.py
-// _LOCKED_FIELDS). A POST carrying them is dropped without a word, so the
-// controls render read-only instead of pretending the edit took.
+// _LOCKED_FIELDS). A POST carrying one is refused with a 400, so the
+// controls render read-only instead of offering an edit that cannot take.
 //
 // The schema's `locked` flag is the authority (_isLocked); this set is only
 // the fallback for a server whose schema did not load or does not publish
@@ -38,6 +38,13 @@ const LOCKED_KEYS = new Set([
     'shell_env_allowlist',
     'auto_approve_dangerous',
     'auth_token',
+    'mcp_stdio_enabled',
+    'trust_local_requests',
+    'cors_origins',
+    // The Web Push key pair: core/push.py writes both at boot; changing
+    // either alone breaks push for every stored subscription.
+    'vapid_private_key',
+    'vapid_public_key',
 ]);
 
 const LOCKED_NOTE = 'Edit-locked. The settings API rejects changes to this field so a prompt-injected '
@@ -264,7 +271,7 @@ const SECTIONS = [
             { key: 'tavily_api_key', label: 'Tavily API Key', type: 'apikey', envKey: 'TAVILY_API_KEY' },
             { key: 'browser_enabled', label: 'Enable Browser (Playwright)', type: 'bool', restart: RESTART_TOOLS },
             { key: 'browser_headless', label: 'Headless Mode', type: 'bool' },
-            { key: 'browser_timeout', label: 'Page load time limit (seconds)', type: 'number', min: 5, max: 120, advanced: true },
+            { key: 'browser_timeout', label: 'Page load time limit (seconds)', type: 'number', advanced: true },
         ],
     },
     {
@@ -434,7 +441,7 @@ const SECTIONS = [
     {
         title: 'Retries',
         tab: 'agent',
-        description: 'A turn whose deterministic checks fail (a gate, a missing or oversized worker deliverable) is re-run automatically, up to this many times. No model grades the turn.',
+        description: 'A turn whose deterministic checks fail (a deterministic check, a missing or oversized worker deliverable) is re-run automatically, up to this many times. No model grades the turn.',
         fields: [
             { key: 'check_max_retries', label: 'Max Retries', type: 'number' },
             { key: 'check_max_retries_worker', label: 'Max Retries (workers)', type: 'number' },
@@ -523,7 +530,7 @@ const SECTIONS = [
     {
         title: 'Scratch folder',
         tab: 'storage',
-        description: 'The agent keeps throwaway files in tmp/ inside the workspace (its TMPDIR for bash, jobs, terminals and gates) rather than the system /tmp. The workspace survives rebuilds, so the idle sweep deletes each top-level entry of data/workspace/tmp once nothing inside it has changed for this many days.',
+        description: 'The agent keeps throwaway files in tmp/ inside the workspace (its TMPDIR for bash, jobs and terminals) rather than the system /tmp. The workspace survives rebuilds, so the idle sweep deletes each top-level entry of data/workspace/tmp once nothing inside it has changed for this many days.',
         fields: [
             {
                 key: 'workspace_tmp_retention_days',
@@ -591,7 +598,7 @@ const SECTIONS = [
 
 const MODEL_SELECT_FIELDS = [
     // Three chat-model roles (2026-08 consolidation), any provider:
-    // Primary = agent turns + quality-critical calls (compaction/reflect/eval);
+    // Primary = agent turns + quality-critical calls (compaction, the RLM root);
     // Background = fast/offline tier (scout, titles, distill, snooze, dream,
     // RLM sub-calls); Backup = used when Primary or Background fail.
     { key: 'llm_model', label: 'Primary Model', type: 'model-select' },
@@ -1629,7 +1636,7 @@ function buildModelsTab() {
     const selectFields = MODEL_SELECT_FIELDS.map(f => buildField(f, _original[f.key]));
     const selectSection = el('div', { class: 'settings-section' }, [
         el('h3', {}, [text('Model Roles')]),
-        el('p', { class: 'or-hint' }, [text('Primary handles conversations and every quality-critical call (compaction summaries, reflect verdicts, eval). Background is the fast/offline tier: scout planning, titles, memory distillation, idle-time work, and RLM sub-calls. Backup answers a call that still fails after its retries, and only when automatic failover is switched on below; it is off by default. Any configured provider works for any role.')]),
+        el('p', { class: 'or-hint' }, [text('Primary handles conversations and every quality-critical call (compaction summaries, the RLM root). Background is the fast/offline tier: scout planning, titles, memory distillation, idle-time work, and RLM sub-calls. Backup answers a call that still fails after its retries, and only when automatic failover is switched on below; it is off by default. Any configured provider works for any role.')]),
         ...selectFields,
     ]);
 
@@ -2398,13 +2405,13 @@ function buildThisBrowserSection() {
 const NOTIFY_AREA_LABELS = {
     agent: ['Agent messages', 'The agent telling you something with notify_user'],
     external: ['External messages', 'Messages from outside services and integrations'],
-    sessions: ['Sessions', 'A turn that needs you, timed out, ran out of budget or errored'],
+    sessions: ['Sessions', 'A turn that ran out of goal budget or errored, or a session busy for over a day'],
     jobs: ['Scheduled jobs', 'Job failures, test runs, and jobs left uncertain by a restart'],
-    skills: ['Skills', 'Unsafe verifications, rollbacks and auto-applied proposals'],
+    skills: ['Skills', 'Rollbacks, auto-applied proposals and skills at their size cap'],
     review: ['Waiting for review', 'The one "N skill proposals wait for your decision" item'],
-    dream: ['Dreaming', 'Corrections applied and stalled queues'],
+    dream: ['Dreaming', 'Corrections applied, credential-like text found, and stalled queues'],
     spaces: ['Spaces', 'New space suggestions'],
-    system: ['System health', 'Model fallback, embeddings, MCP, search keys, quarantined tools'],
+    system: ['System health', 'Model fallback, embeddings, MCP, search keys, memory and storage size, rejected push'],
 };
 
 const NOTIFY_TIER_OPTIONS = [
@@ -4132,8 +4139,8 @@ export async function openSettings(opts = {}) {
                             return;
                         }
 
-                        // The server drops rejected values (unknown key, locked
-                        // field, bad enum, out of bounds, coercion failure) and
+                        // A locked key or a bad value refuses the whole save
+                        // with a 400; an unknown key is skipped and the server
                         // reports only what it accepted. Anything we asked for
                         // and did not get back never happened — say so, and put
                         // the control back to the value the server actually holds

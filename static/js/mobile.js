@@ -218,7 +218,7 @@ function _firstFocusable(root) {
         + ' select:not([disabled]), textarea:not([disabled]), [tabindex]:not([tabindex="-1"])');
 }
 
-function openSidebar() {
+export function openSidebar() {
     const sidebar = document.getElementById('sidebar');
     if (!sidebar) return;
     sidebar.classList.add('mobile-open');

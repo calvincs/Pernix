@@ -602,6 +602,12 @@ function _buildLaneRow(turn) {
             title: `${turn.retry_index} retr${turn.retry_index === 1 ? 'y' : 'ies'}`,
         }, [text(`·${turn.retry_index}`)]));
     }
+    if (_workerWaitTimedOut(turn)) {
+        label.appendChild(el('span', {
+            class: 'tl-lane-timeout',
+            title: 'Worker wait timed out',
+        }, [icon('clock', { size: 11 })]));
+    }
     const violations = turn.invariant_violations || [];
     if (violations.length) {
         label.appendChild(el('span', {
@@ -640,6 +646,35 @@ function _buildLaneRow(turn) {
     return row;
 }
 
+// A turn's end reason in plain words (sessions/state_v2.py TerminationReason).
+// The class slug keeps the raw value; the text is what a reader sees. An
+// unknown reason prints as it came.
+const END_REASON_LABELS = {
+    complete: 'complete',
+    round_ceiling: 'round limit reached',
+    budget_exhausted: 'goal budget ran out',
+    stuck_loop: 'stopped a repeating loop',
+    compaction_failed: 'context compaction failed',
+    cancelled: 'cancelled',
+    error: 'error',
+    scout_error: 'planning failed',
+    interrupted: 'interrupted by a restart',
+};
+
+export function endReasonLabel(reason) {
+    if (!reason) return '';
+    return END_REASON_LABELS[reason] || String(reason);
+}
+
+// A parent's wait on its workers ended by the worker-timeout edge
+// (sessions/state_v2.py: awaiting_workers -> idle_ready).
+function _workerWaitTimedOut(turn) {
+    return (turn.phases || []).some(p => p.reason_out === 'worker-timeout');
+}
+
+const WORKER_TIMEOUT_TEXT = 'The wait for workers timed out: the turn stopped waiting, and the agent '
+    + 'was told which workers had not finished.';
+
 function _laneRowLabel(turn) {
     const parts = [`Turn ${turn.turn_id}`];
     if (turn.parent_turn_id != null) parts.push(`continuing turn ${turn.parent_turn_id}`);
@@ -647,7 +682,8 @@ function _laneRowLabel(turn) {
     parts.push(turn.running ? 'still running' : (_fmtMs(turn.elapsed_ms) || 'no elapsed time'));
     const tools = (turn.tool_calls || []).length;
     if (tools) parts.push(`${tools} tool call${tools === 1 ? '' : 's'}`);
-    if (turn.termination_reason) parts.push(turn.termination_reason);
+    if (turn.termination_reason) parts.push(endReasonLabel(turn.termination_reason));
+    if (_workerWaitTimedOut(turn)) parts.push('worker wait timed out');
     return parts.join(', ');
 }
 
@@ -753,10 +789,15 @@ function _renderStory() {
         ]),
         ...(turn.termination_reason
             ? [el('span', { class: `tl-turn-term tl-turn-term-${turn.termination_reason.replace(/_/g, '-')}` },
-                [text(turn.termination_reason)])]
+                [text(endReasonLabel(turn.termination_reason))])]
             : []),
     ]));
 
+    if (_workerWaitTimedOut(turn)) {
+        _storyEl.appendChild(el('p', { class: 'tl-story-prose tl-story-timeout' }, [
+            icon('clock', { size: 11 }), text(` ${WORKER_TIMEOUT_TEXT}`),
+        ]));
+    }
     _storyEl.appendChild(_planCard(turn));
     _storyEl.appendChild(_actCard(turn));
     _storyEl.appendChild(_verifyCard(turn));
@@ -912,19 +953,64 @@ function _buildActRow(call) {
 
 // --- Verify ------------------------------------------------------------
 
-const _VERDICT_CLASS = { pass: 'tl-chip-pass', retry: 'tl-chip-retry', escalate: 'tl-chip-escalate', unchecked: 'tl-chip' };
+// pass, flagged and unchecked are what the worker checks write; retry and
+// escalate stay for rows an older build stored.
+const _VERDICT_CLASS = {
+    pass: 'tl-chip-pass', flagged: 'tl-chip-fail', unchecked: 'tl-chip',
+    retry: 'tl-chip-retry', escalate: 'tl-chip-escalate',
+};
+
+// The deterministic checks' results for one entry (core/worker_checks.py).
+// The server sends the file lists as arrays; a dict keyed by path (the shape
+// the reflect row stores) is read the same way. Every field is optional, so
+// an older server that sends no `checks` draws nothing here.
+function _checkNames(v) {
+    if (Array.isArray(v)) return v.map(String);
+    return v && typeof v === 'object' ? Object.keys(v) : [];
+}
+
+function _checkRow(ok, label, value) {
+    return el('div', { class: 'tl-check-row' }, [
+        el('span', { class: `tl-chip ${ok ? 'tl-chip-pass' : 'tl-chip-fail'}` }, [text(label)]),
+        el('span', { class: 'tl-check-path' }, [text(value)]),
+    ]);
+}
+
+function _checkResults(checks) {
+    const found = _checkNames(checks.deliverables_found);
+    const missing = _checkNames(checks.deliverables_missing);
+    const stale = new Set(_checkNames(checks.deliverables_stale));
+    const over = _checkNames(checks.over_budget);
+    const flags = _checkNames(checks.flags);
+    const gates = Number(checks.gates_passed) || 0;
+    const rows = [];
+    for (const p of found) rows.push(_checkRow(true, 'found', p));
+    for (const p of missing) {
+        rows.push(_checkRow(false, 'missing', stale.has(p) ? `${p} (pre-existing, not written by this run)` : p));
+    }
+    for (const o of over) rows.push(_checkRow(false, 'over budget', o));
+    if (gates > 0) rows.push(el('p', { class: 'tl-story-note' }, [text(`${gates} gate${gates === 1 ? '' : 's'} passed`)]));
+    for (const f of flags) rows.push(el('p', { class: 'tl-story-prose' }, [text(f)]));
+    if (!rows.length && checks.checked === false) {
+        rows.push(_storyEmpty('Nothing to check: no named output file or gate.'));
+    }
+    return rows.length ? el('div', { class: 'tl-check-list' }, rows) : null;
+}
 
 function _verifyCard(turn) {
     const reflects = turn.reflect || [];
-    const evals = turn.eval || [];
-    if (!reflects.length && !evals.length) {
-        return _storyCard('Verify', [_storyEmpty('No verification ran.')]);
+    if (!reflects.length) {
+        // checks_apply: true on worker sessions; absent on an older server.
+        const msg = turn.checks_apply === false
+            ? 'Checks run on worker turns only; none applies to this turn.'
+            : turn.checks_apply === true ? 'No check ran for this turn.' : 'No check ran.';
+        return _storyCard('Verify', [_storyEmpty(msg)]);
     }
 
     const parts = [];
     for (const entry of reflects) {
         const head = [
-            el('span', { class: 'tl-verify-attempt' }, [text(`reflect ${entry.attempt}`)]),
+            el('span', { class: 'tl-verify-attempt' }, [text(`check ${entry.attempt}`)]),
         ];
         if (entry.verdict) {
             head.push(el('span', {
@@ -933,25 +1019,16 @@ function _verifyCard(turn) {
         }
         if (typeof entry.raw === 'string') head.push(el('span', { class: 'tl-chip' }, [text('unparsed')]));
         const block = [el('div', { class: 'tl-verify-head' }, head)];
-        if (entry.reasoning) block.push(el('p', { class: 'tl-story-prose' }, [text(String(entry.reasoning))]));
+        const checks = entry.checks && typeof entry.checks === 'object' ? entry.checks : null;
+        // With check results the reasoning is the flags again: list them once.
+        const results = checks ? _checkResults(checks) : null;
+        if (results) block.push(results);
+        else if (entry.reasoning) block.push(el('p', { class: 'tl-story-prose' }, [text(String(entry.reasoning))]));
         if (entry.diagnostic) block.push(_storyField('diagnostic', entry.diagnostic));
         if (entry.what_worked) block.push(_storyField('what worked', entry.what_worked));
         if (typeof entry.raw === 'string') block.push(el('pre', { class: 'tl-story-raw' }, [text(entry.raw)]));
         parts.push(el('div', { class: 'tl-verify-block' }, block.filter(Boolean)));
     }
-
-    for (const attempt of evals) {
-        if (typeof attempt.raw === 'string') {
-            parts.push(el('div', { class: 'tl-verify-block' }, [
-                el('div', { class: 'tl-verify-head' }, [
-                    el('span', { class: 'tl-verify-attempt' }, [text(`eval ${attempt.attempt}`)]),
-                    el('span', { class: 'tl-chip' }, [text('unparsed')]),
-                ]),
-                el('pre', { class: 'tl-story-raw' }, [text(attempt.raw)]),
-            ]));
-        }
-    }
-    if (!parts.length) return _storyCard('Verify', [_storyEmpty('No verification ran.')]);
     return _storyCard('Verify', parts);
 }
 
@@ -1033,6 +1110,18 @@ const NEW_TURN_REASONS = new Set(['prompt-arrived', 'answer-received', 'workers-
 // A failing check re-ran the turn. 'reflect-retry' is the name rows written
 // before 3.5.2 carry; both render the same (sessions/state_v2.py _RETRY_REASONS).
 const CHECK_RETRY_REASONS = new Set(['check-retry', 'reflect-retry']);
+
+// A retry reason an older build wrote whose machinery is gone (the eval grader):
+// old databases keep the rows, and they draw as a plain retry.
+const OLD_RETRY_REASONS = new Set(['eval-retry']);
+
+// The badge label of a retry edge, or null when the reason is not a retry.
+// Every place that counts or badges retries asks this one lookup.
+function _retryLabel(reason) {
+    if (CHECK_RETRY_REASONS.has(reason)) return 'check';
+    if (OLD_RETRY_REASONS.has(reason)) return 'retry';
+    return null;
+}
 
 const LIVE_TICK_MS = 1000;
 
@@ -1126,7 +1215,6 @@ function _startLiveTurn(row, ts) {
         tool_calls: [],
         scout: null,
         reflect: [],
-        eval: [],
         compactions: [],
         notices: [],
         tokens: {},
@@ -1150,8 +1238,8 @@ function _endLiveTurn(ts, row) {
     _paintLiveRow();
     _stopLiveClock();
     // Verify and Remembers are written AFTER the transition that parks the
-    // machine, so the ordinary debounce is a race against the reflect and eval
-    // rows landing. One more pass, late enough to have lost it.
+    // machine, so the ordinary debounce is a race against the check rows
+    // landing. One more pass, late enough to have lost it.
     if (_laneSettleTimer) clearTimeout(_laneSettleTimer);
     _laneSettleTimer = setTimeout(() => { _laneSettleTimer = null; _refetchLanePage(); }, LANE_SETTLE_MS);
 }
@@ -1816,7 +1904,7 @@ function _renderMap(pane, opts = {}) {
         captionParts.push(el('span', { class: 'tl-caption-current' }, [text(`Now: ${stats.current}`)]));
     }
     if (stats.termination) {
-        captionParts.push(el('span', { class: 'tl-caption-term' }, [text(`Last termination: ${stats.termination}`)]));
+        captionParts.push(el('span', { class: 'tl-caption-term' }, [text(`Last termination: ${endReasonLabel(stats.termination)}`)]));
     }
     if (stats.invariantViolations.length) {
         const n = stats.invariantViolations.length;
@@ -1832,7 +1920,7 @@ function _renderMap(pane, opts = {}) {
     const compactions = stateLog.filter(r =>
         r.reason === 'compact-proactive' || r.reason === 'compact-critical' || r.reason === 'compact-overflow'
     ).length;
-    const retries = stateLog.filter(r => CHECK_RETRY_REASONS.has(r.reason) || r.reason === 'eval-retry').length;
+    const retries = stateLog.filter(r => _retryLabel(r.reason)).length;
     const totalElapsed = stateLog.reduce((s, r) => s + (r.elapsed_ms || 0), 0);
 
     if (distinctTurns > 0) captionParts.push(el('span', { class: 'tl-caption-stat' }, [text(`${distinctTurns} turn${distinctTurns === 1 ? '' : 's'}`)]));
@@ -2067,7 +2155,7 @@ function _computeTurnMeta(entries) {
         if (!meta.has(turn)) {
             meta.set(turn, {
                 elapsedMs: 0, toolCount: 0, termination: null, parentTurnId: null,
-                compactions: 0, checkRetries: 0, evalRetries: 0, errors: 0,
+                compactions: 0, retries: 0, errors: 0,
             });
         }
         const m = meta.get(turn);
@@ -2079,8 +2167,7 @@ function _computeTurnMeta(entries) {
             if (d.parent_turn_id != null && m.parentTurnId == null) m.parentTurnId = d.parent_turn_id;
             const reason = d.reason || '';
             if (reason === 'compact-proactive' || reason === 'compact-critical' || reason === 'compact-overflow') m.compactions++;
-            if (CHECK_RETRY_REASONS.has(reason)) m.checkRetries++;
-            if (reason === 'eval-retry') m.evalRetries++;
+            if (_retryLabel(reason)) m.retries++;
         } else {
             m.toolCount++;
         }
@@ -2110,12 +2197,11 @@ function _buildTurnHeader(turn, meta = {}) {
     if (meta.elapsedMs) parts.push(el('span', { class: 'tl-turn-meta' }, [text(_fmtMs(meta.elapsedMs))]));
     if (meta.toolCount) parts.push(el('span', { class: 'tl-turn-meta' }, [text(`${meta.toolCount} tool${meta.toolCount === 1 ? '' : 's'}`)]));
     if (meta.compactions) parts.push(el('span', { class: 'tl-turn-meta' }, [text(`${meta.compactions} compaction${meta.compactions === 1 ? '' : 's'}`)]));
-    if (meta.checkRetries) parts.push(el('span', { class: 'tl-turn-meta' }, [icon('refresh', { size: 10 }), text(`${meta.checkRetries} check`)]));
-    if (meta.evalRetries) parts.push(el('span', { class: 'tl-turn-meta' }, [icon('refresh', { size: 10 }), text(`${meta.evalRetries} eval`)]));
+    if (meta.retries) parts.push(el('span', { class: 'tl-turn-meta' }, [icon('refresh', { size: 10 }), text(`${meta.retries} retr${meta.retries === 1 ? 'y' : 'ies'}`)]));
     if (meta.errors) parts.push(el('span', { class: 'tl-turn-meta tl-turn-errors' }, [text(`${meta.errors} error${meta.errors === 1 ? '' : 's'}`)]));
     if (meta.termination) {
         const slug = meta.termination.replace(/_/g, '-');
-        parts.push(el('span', { class: `tl-turn-term tl-turn-term-${slug}` }, [text(meta.termination)]));
+        parts.push(el('span', { class: `tl-turn-term tl-turn-term-${slug}` }, [text(endReasonLabel(meta.termination))]));
     }
     if (meta.parentTurnId != null) parts.push(el('span', { class: 'tl-turn-parent' }, [text(`↳ T${meta.parentTurnId}`)]));
     if (turn != null) parts.push(_buildStoryLink(turn));
@@ -2191,8 +2277,9 @@ function _buildStateRow(row, ts) {
     const badge = (cls, name, label) => el('span', { class: `tl-badge ${cls}` }, [
         icon(name, { size: 10 }), text(label),
     ]);
-    if (CHECK_RETRY_REASONS.has(reason)) badges.push(badge('tl-badge-retry', 'refresh', 'check'));
-    else if (reason === 'eval-retry') badges.push(badge('tl-badge-retry', 'refresh', 'eval'));
+    const retryLabel = _retryLabel(reason);
+    if (retryLabel) badges.push(badge('tl-badge-retry', 'refresh', retryLabel));
+    if (reason === 'worker-timeout') badges.push(badge('tl-badge-warn', 'warning', 'worker wait timed out'));
     if (toState === 'awaiting_user') badges.push(badge('tl-badge-await', 'clock', 'awaiting'));
     else if (toState === 'awaiting_workers') badges.push(badge('tl-badge-await', 'clock', 'workers'));
     if (toState === 'paused' || toState === 'pause_requested') badges.push(badge('tl-badge-pause', 'pause', 'paused'));

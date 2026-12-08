@@ -2354,16 +2354,8 @@ body.sidebar-resizing {
 .reflect-retry { background: var(--accent-subtle); color: var(--accent); }
 .reflect-escalate { background: var(--info-subtle); color: var(--info); }
 .reflect-exhausted { background: var(--error-subtle); color: var(--error); }
-.reflect-model-chip {
-    margin-left: auto;
-    padding: 1px 6px;
-    border-radius: 3px;
-    font-family: var(--font-mono, ui-monospace, monospace);
-    font-size: 10px;
-    color: var(--text-faint);
-    border: 1px solid var(--border-subtle);
-    background: var(--bg-surface);
-}
+.reflect-flagged { background: var(--error-subtle); color: var(--error); }
+.reflect-unchecked { background: var(--bg-subtle); color: var(--text-dim); }
 
 /* System messages */
 .message.system .content {
@@ -2785,6 +2777,8 @@ body.sidebar-resizing {
 .tl-lane-parent { color: var(--text-faint); }
 .tl-lane-retry { color: var(--accent-dim); }
 .tl-lane-warn { color: var(--warning); display: inline-flex; align-items: center; }
+.tl-lane-timeout { color: var(--warning); display: inline-flex; align-items: center; }
+.tl-story-prose.tl-story-timeout { color: var(--warning); }
 .tl-lane-elapsed {
     color: var(--text-dim);
     text-align: right;
@@ -3012,6 +3006,20 @@ body.sidebar-resizing {
     font-size: var(--text-xxs);
 }
 .tl-verify-attempt { color: var(--text-dim); letter-spacing: 0.06em; }
+.tl-check-list { display: flex; flex-direction: column; gap: 2px; }
+.tl-check-row {
+    display: flex;
+    align-items: baseline;
+    gap: var(--sp-2);
+    min-width: 0;
+}
+.tl-check-path {
+    color: var(--text);
+    font-family: var(--mono);
+    font-size: var(--text-xxs);
+    overflow-wrap: anywhere;
+    min-width: 0;
+}
 .tl-fold-head {
     display: inline-flex;
     align-items: center;
@@ -3200,9 +3208,12 @@ body.sidebar-resizing {
 }
 .tl-turn-term-complete { color: var(--state-processing-fg); background: var(--state-processing-bg); }
 .tl-turn-term-error,
+.tl-turn-term-compaction-failed,
+.tl-turn-term-interrupted,
 .tl-turn-term-scout-error { color: var(--state-cancelling-fg); background: var(--state-cancelling-bg); }
 .tl-turn-term-cancelled { color: var(--text-faint); background: color-mix(in srgb, var(--line-faint) 40%, transparent); }
 .tl-turn-term-round-ceiling,
+.tl-turn-term-stuck-loop,
 .tl-turn-term-budget-exhausted { color: var(--state-paused-fg); background: var(--state-paused-bg); }
 .tl-turn-parent {
     font-size: var(--text-xxs);
@@ -3230,6 +3241,7 @@ body.sidebar-resizing {
 .tl-badge-retry   { background: var(--accent-subtle); color: var(--accent); border: 1px solid color-mix(in srgb, var(--accent) 35%, transparent); }
 .tl-badge-await   { background: var(--state-awaiting_user-bg); color: var(--state-awaiting_user-fg); border: 1px solid color-mix(in srgb, var(--state-awaiting_user-fg) 35%, var(--state-awaiting_user-bg)); }
 .tl-badge-pause   { background: var(--state-paused-bg); color: var(--state-paused-fg); border: 1px solid color-mix(in srgb, var(--state-paused-fg) 35%, var(--state-paused-bg)); }
+.tl-badge-warn    { background: var(--warning-subtle); color: var(--warning); border: 1px solid color-mix(in srgb, var(--warning) 35%, transparent); }
 
 /* Tool call tally — shown in graph tab between diagram and caption */
 .tl-tool-tally {

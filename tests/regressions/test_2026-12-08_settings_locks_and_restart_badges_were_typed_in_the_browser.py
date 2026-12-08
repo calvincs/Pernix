@@ -86,9 +86,9 @@ def test_without_the_schema_the_fallback_matches_todays_server():
             stdio: _isLocked('mcp_stdio_enabled'),
         }));
     """)
-    # Failover toggle and webhook URL stay editable; the new locks arrive only
-    # through the schema.
-    assert r == {"shell": True, "auth": True, "failover": False, "webhook": False, "stdio": False}
+    # Failover toggle and webhook URL stay editable; the fallback carries the
+    # server's whole lock list, so an older schema still shows stdio locked.
+    assert r == {"shell": True, "auth": True, "failover": False, "webhook": False, "stdio": True}
 
 
 @requires_node

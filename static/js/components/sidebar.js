@@ -1,7 +1,7 @@
 // Pernix — Sidebar component: session list with grouping, dots, tooltips, legend
 import { el, text, clear } from '../render.js';
 import { icon } from '../icons.js';
-import { isTouch, isCompact } from '../mobile.js';
+import { isTouch, isCompact, openSidebar } from '../mobile.js';
 import { announce } from '../a11y.js';
 import { get, post, patch } from '../api.js';
 import { openSpaceModal, openSpaceDeleteDialog, openSuggestionSheet } from './modals/spaces.js';
@@ -1081,6 +1081,25 @@ async function _archiveIdleInSpace(space) {
 // desktop baseline's "first .session-item" — is about sessions. It gets the
 // row affordances it does need (hover, focus ring, Enter/Space) and an
 // accent-tinted ground so it reads as belonging to the spaces above it.
+
+/**
+ * Bring the pending space suggestions into view: the target of a
+ * spaces.suggested notice's "open" button. On the drawer tier the sidebar
+ * opens first. Focus waits a frame, so the closing bell panel does not take
+ * it back.
+ */
+export function focusSuggestedSpaces() {
+    if (isCompact()) openSidebar();
+    requestAnimationFrame(() => {
+        const row = document.querySelector('#sidebar .space-suggest-row');
+        if (!row) {
+            announce('No space suggestions are waiting.');
+            return;
+        }
+        row.scrollIntoView({ block: 'nearest' });
+        row.focus();
+    });
+}
 
 function _renderSuggestionRows(list) {
     for (const s of _suggestions) {

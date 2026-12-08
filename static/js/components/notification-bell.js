@@ -13,6 +13,7 @@ import { getPermission, requestPermission } from '../notifications.js';
 import { announce, openOverlay } from '../a11y.js';
 import { openFilePanel } from './file-panel.js';
 import { openSettings } from './modals/settings.js';
+import { focusSuggestedSpaces } from './sidebar.js';
 import { isStandalone } from '../mobile.js';
 
 let _overlay = null;
@@ -48,6 +49,8 @@ const TAB_TARGETS = {
     mcp: { label: 'Servers', open: () => openFilePanel({ tab: 'mcp' }) },
     dream: { label: 'Memory', open: () => openFilePanel({ tab: 'memory' }) },
     settings: { label: 'Settings', open: () => openSettings() },
+    // Space suggestions live in the sidebar, under the spaces.
+    spaces: { label: 'Suggestions', open: () => focusSuggestedSpaces() },
 };
 
 // ---------------------------------------------------------------------------

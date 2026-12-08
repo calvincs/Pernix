@@ -8,7 +8,7 @@ import { el, text, clear, initMarked, renderMarkdown, attachedImageRow, setChatI
 import { initSigil } from './sigil.js';
 import { icon } from './icons.js';
 import { openSettings } from './components/modals/settings.js';
-import { openTimeline, appendTimelineRow, appendTimelineToolRow, appendTimelineToolStart, isTimelineOpen } from './components/modals/timeline.js';
+import { openTimeline, appendTimelineRow, appendTimelineToolRow, appendTimelineToolStart, isTimelineOpen, endReasonLabel } from './components/modals/timeline.js';
 import { initBell, openBellPanel, closeBellPanel, refreshBell } from './components/notification-bell.js';
 import { initJobsIndicator } from './components/jobs-indicator.js';
 import {
@@ -59,6 +59,8 @@ let _scoutContainer = null;
 // _messagesInner(), so pointing that at the fragment is the whole trick. Set
 // and cleared synchronously inside _replayMessages — nothing can interleave.
 let _renderTarget = null;
+
+const TRANSCRIPT_SKIPPED_ROLES = new Set(['compaction', 'eval']);
 
 function _messagesInner() {
     return _renderTarget || document.getElementById('messages-inner');
@@ -1235,7 +1237,10 @@ function _replayMessages(messages, { container = null } = {}) {
     _replayingTranscript = true;
     try {
         for (const m of messages) {
-            if (m.role === 'compaction') continue;
+            // Internal rows with no card: compaction summaries, and eval
+            // rows older builds stored (that grader is gone). Skipped, so
+            // they never fall through to render as a chat bubble.
+            if (TRANSCRIPT_SKIPPED_ROLES.has(m.role)) continue;
             if (m.role === 'scout') {
                 // Render persisted scout report
                 closeToolGroup();
@@ -1260,20 +1265,6 @@ function _replayMessages(messages, { container = null } = {}) {
                     const info = m.metadata ? JSON.parse(m.metadata) : {};
                     renderModelDivider(info);
                 } catch { /* skip malformed divider metadata */ }
-                continue;
-            }
-            if (m.role === 'eval') {
-                closeToolGroup();
-                try {
-                    const evalData = JSON.parse(m.content);
-                    // Rows left by older builds only. A gate-runner row
-                    // ({kind:'gate'}) is skipped: that runner was removed,
-                    // migration v51 deletes its rows, and renderEvalCard
-                    // would show one as a red "0/0 passed".
-                    if (!(evalData && evalData.kind === 'gate')) {
-                        renderEvalCard(evalData);
-                    }
-                } catch { /* skip malformed eval data */ }
                 continue;
             }
             // A tool-round assistant row carries the tool_calls and no text.
@@ -3460,6 +3451,22 @@ let _workerTicker = null;
 
 /** The readable name of a worker: whatever the event carried, else the strip's
  *  own record, else the session list, else a short id. */
+// Why a steer was refused, in plain words. The codes are the admission
+// reasons sessions/manager.py gives (steer() and prompt()); anything else,
+// such as an exception text, prints as it came.
+const STEER_REFUSAL_TEXT = {
+    shutting_down: 'the server is shutting down',
+    cancelling: 'the worker is being cancelled',
+    queue_full: 'the worker has too many queued messages',
+    empty_message: 'the message was empty',
+    no_agent_runner: 'this server cannot run the worker',
+};
+
+function steerRefusalText(reason) {
+    if (!reason) return 'no reason given';
+    return STEER_REFUSAL_TEXT[reason] || String(reason);
+}
+
 function _workerLabel(workerId, eventTitle) {
     if (eventTitle) return eventTitle;
     const known = _activeWorkers.get(workerId) || _recentDeadWorkers.get(workerId);
@@ -4872,11 +4879,11 @@ function handleEvent(event) {
         _activeWorkers.delete(event.worker_id);
         const doneReason = event.error
             ? humanizeError(event.error)
-            : (event.termination_reason || 'done');
+            : (endReasonLabel(event.termination_reason) || 'done');
         _addDeadWorker(event.worker_id, {
             title: doneLabel,
             kind: (prev && prev.kind) || '',
-            reason: event.termination_reason || (event.error ? 'error' : 'done'),
+            reason: endReasonLabel(event.termination_reason) || (event.error ? 'error' : 'done'),
             endedAt: Date.now(),
         });
         _workerCardEnd(event.worker_id, {
@@ -4887,6 +4894,14 @@ function handleEvent(event) {
         // The card is silent to a screen reader; this line is not.
         _announceSystem(`Worker done: ${doneLabel} — ${doneReason}`);
         _renderWorkerStrip();
+    }
+
+    else if (type === 'worker.steer_rejected') {
+        // A message this session sent a worker was refused; the agent gets
+        // the same news as a system row. worker.steered (delivered) stays
+        // quiet: the worker's own transcript shows the message.
+        const who = _workerLabel(event.worker_id);
+        appendMessage('system', `Steering ${who} was refused: ${steerRefusalText(event.reason)}.`);
     }
 
     else if (type === 'worker.failed') {
@@ -4949,6 +4964,11 @@ function handleEvent(event) {
 
     else if (type === 'session.state_changed') {
         _renderStateBadge(event);
+        if (event.reason === 'worker-timeout') {
+            // The parent stopped waiting on its workers; the harness queues
+            // the agent a note naming the ones that had not finished.
+            appendMessage('system', 'Worker wait timed out: the agent stopped waiting and is told which workers had not finished.');
+        }
         _announceState(event.to || 'idle_ready');
         const idleStates = ['idle_ready', 'awaiting_user', 'awaiting_workers'];
         const isNowIdle = idleStates.includes(event.to || '');
@@ -4980,7 +5000,9 @@ function handleEvent(event) {
         // progress, so the harness opened another one instead of forcing a
         // wrap-up. Worth a visible line: it is the difference between "the
         // agent stopped" and "the agent is still working".
-        appendMessage('system', `⟳ Round budget renewed ${event.granted}/${event.authorized} — ${event.rounds} more tool rounds; the agent is still working.`);
+        // granted counts checkpoints, not a cap; rounds_spent is the turn's
+        // total so far.
+        appendMessage('system', `⟳ Round checkpoint ${event.granted}: ${event.rounds} more tool rounds (${event.rounds_spent} so far); the agent is still working.`);
     }
 
     else if (type === 'tool.call.intercepted') {
@@ -5028,26 +5050,28 @@ function handleEvent(event) {
         }
         appendMessage('system',
             `Check failed \u2014 retrying (attempt ${event.attempt}/${event.max}). ${event.reasoning || ''}`);
-        updateStatus(`Reflect: retry #${event.attempt}\u2026`);
-        if (state.sid) updateSessionActivity(state.sid, `reflect: retry #${event.attempt}`);
+        updateStatus(`Check: retry #${event.attempt}\u2026`);
+        if (state.sid) updateSessionActivity(state.sid, `check: retry #${event.attempt}`);
     }
     // check.* since 3.5.2; reflect.* is the old name a replayed or older
     // record can still carry.
     else if (type === 'check.exhausted' || type === 'reflect.exhausted') {
         _dropEmptyStreamingBubble();
-        appendMessage('system', `Check retries: max retries reached. ${event.reasoning || ''}`);
+        // The emitter sends attempts and max; an older record may lack them.
+        const spent = event.attempts != null && event.max != null ? ` after ${event.attempts}/${event.max}` : '';
+        appendMessage('system', `Check retries: stopped${spent}.`);
         updateStatus('');
         state.streaming = false;
         _showSendButton();
     }
     else if (type === 'check.circuit_breaker' || type === 'reflect.circuit_breaker') {
-        // Cross-retry breaker: reflect asked for another retry, but the last
-        // two attempts failed identically. Retrying is refused rather than
+        // Cross-retry breaker: a check failed again, but the last two
+        // attempts failed identically. Retrying is refused rather than
         // burning the remaining budget on the same failure.
         _dropEmptyStreamingBubble();
         appendMessage('system',
             `Check retries stopped \u2014 the same failure repeated across `
-            + `${event.attempts || '?'} attempt(s). ${event.reasoning || ''}`);
+            + `${event.attempts || '?'} attempt(s).`);
         updateStatus('');
         state.streaming = false;
         _showSendButton();
@@ -6752,22 +6776,19 @@ function renderModelDivider(info) {
 }
 
 // ---------------------------------------------------------------------------
-// Reflect card (post-execution verification verdict)
+// Check card (the deterministic worker checks' verdict)
 // ---------------------------------------------------------------------------
 
+// The verdicts core/worker_checks.py writes: pass, flagged, unchecked. Older
+// rows may still say retry or escalate; their chip keeps its old colour.
 function renderReflectCard(event) {
     const inner = _messagesInner();
-    const scroll = _messagesScroll();
     const emptyEl = inner.querySelector('.empty-state');
     if (emptyEl) emptyEl.remove();
 
     const verdict = event.verdict || 'pass';
     const ms = event.latency_ms || 0;
-    // A deferred grade is observe-only: it lands after the turn (often under
-    // the next one) and never retries anything. Without saying so, a late
-    // "retry" card read as a retry step that had failed (2026-11-04).
-    const deferred = event.reflect_mode === 'deferred';
-    const headerText = `reflect — ${verdict}${deferred ? ' · graded after the turn, observe only' : ''}${ms ? `, ${ms}ms` : ''}`;
+    const headerText = `check: ${verdict}${ms ? `, ${ms}ms` : ''}`;
 
     const header = el('div', { class: 'reflect-header' }, [
         el('span', { class: 'scout-toggle' }, [icon('chevron-down', { size: 10 })]),
@@ -6798,87 +6819,11 @@ function renderReflectCard(event) {
         ]));
     }
 
-    if (deferred && verdict !== 'pass') {
-        sections.push(el('div', { class: 'scout-section' }, [
-            el('div', { class: 'scout-section-label' }, [text('what happened')]),
-            el('div', { class: 'scout-section-body' }, [text(
-                'This grade ran after the turn had finished, so nothing was retried. It is kept as a record only.'
-            )]),
-        ]));
-    }
-
-    if (event.reflect_model) {
-        sections.push(el('div', { class: 'scout-section' }, [
-            el('div', { class: 'scout-section-label' }, [text('reflect model')]),
-            el('div', { class: 'scout-section-body' }, [text(event.reflect_model)]),
-        ]));
-    }
-
     const body = el('div', { class: 'scout-body' }, sections);
 
-    // Collapsed by default for pass, expanded for retry/escalate
-    const collapsed = verdict === 'pass' ? ' scout-collapsed' : '';
-    const container = el('div', { class: `reflect-activity${collapsed}` }, [header, body]);
-    _makeDisclosure(header, !collapsed, () => {
-        container.classList.toggle('scout-collapsed');
-        return !container.classList.contains('scout-collapsed');
-    });
-
-    inner.appendChild(container);
-    scrollToBottom();
-}
-
-function renderEvalCard(event) {
-    // event shape: {results: [{feature, title, passed, scores, feedback}], all_passed}
-    const inner = _messagesInner();
-    const scroll = _messagesScroll();
-    const emptyEl = inner.querySelector('.empty-state');
-    if (emptyEl) emptyEl.remove();
-
-    const results = Array.isArray(event.results) ? event.results : [];
-    const allPassed = !!event.all_passed;
-    const passedCount = results.filter(r => r && r.passed).length;
-    const verdict = allPassed ? 'pass' : 'fail';
-    const headerText = `eval — ${passedCount}/${results.length} passed`;
-
-    const reflectModel = event.reflect_model || '';
-    const headerChildren = [
-        el('span', { class: 'scout-toggle' }, [icon('chevron-down', { size: 10 })]),
-        el('span', { class: `reflect-badge reflect-${verdict}` }, [text(verdict)]),
-        el('span', {}, [text(headerText)]),
-    ];
-    if (reflectModel) {
-        headerChildren.push(el('span', { class: 'reflect-model-chip', title: 'reflect model' }, [text(reflectModel)]));
-    }
-    const header = el('div', { class: 'reflect-header' }, headerChildren);
-
-    const sections = [];
-    for (const r of results) {
-        if (!r) continue;
-        const status = r.passed ? '✓ PASS' : '✗ FAIL';
-        const titleLine = el('div', { class: 'scout-section-label' }, [
-            text(`${status} — ${r.title || r.feature || '(untitled)'}`),
-        ]);
-        const bodyParts = [];
-        const scores = r.scores && typeof r.scores === 'object' ? r.scores : {};
-        for (const [crit, score] of Object.entries(scores)) {
-            const scoreFmt = (typeof score === 'number') ? score.toFixed(2) : String(score);
-            bodyParts.push(el('div', { class: 'scout-section-body' }, [
-                text(`[${scoreFmt}] ${crit}`),
-            ]));
-        }
-        if (r.feedback) {
-            bodyParts.push(el('div', { class: 'scout-section-body' }, [
-                el('strong', {}, [text('Feedback: ')]),
-                text(r.feedback),
-            ]));
-        }
-        sections.push(el('div', { class: 'scout-section' }, [titleLine, ...bodyParts]));
-    }
-
-    const body = el('div', { class: 'scout-body' }, sections);
-    // Collapsed by default if everything passed; expanded if any failed.
-    const collapsed = allPassed ? ' scout-collapsed' : '';
+    // Collapsed when there is nothing to act on (pass, unchecked); open when
+    // a check flagged something.
+    const collapsed = (verdict === 'pass' || verdict === 'unchecked') ? ' scout-collapsed' : '';
     const container = el('div', { class: `reflect-activity${collapsed}` }, [header, body]);
     _makeDisclosure(header, !collapsed, () => {
         container.classList.toggle('scout-collapsed');
@@ -7354,7 +7299,7 @@ async function exportTranscript() {
             } else if (m.role === 'system' || m.role === 'notice') {
                 lines.push(`*${(m.content || '').trim()}*`, '');
             }
-            // scout/reflect/eval/compaction internals are noise in an export
+            // scout/reflect/compaction internals and old eval rows are noise in an export
         }
 
         const blob = new Blob([lines.join('\n')], { type: 'text/markdown' });
