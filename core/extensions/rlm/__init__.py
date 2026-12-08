@@ -879,18 +879,6 @@ def _dispatch_timeout() -> int:
     return int(_engine.hard_ceiling_seconds(settings.rlm_timeout_seconds)) + _DISPATCH_GRACE
 
 
-def _registered_timeout():
-    """A callable when the registry resolves timeouts at dispatch time
-    (LIVE_TIMEOUTS), so a live change of rlm_timeout_seconds reaches the
-    dispatcher; today's integer otherwise. Shim until the registry change
-    lands everywhere."""
-    from core.tools import registry as registry_module
-
-    if getattr(registry_module, "LIVE_TIMEOUTS", False):
-        return _dispatch_timeout
-    return _dispatch_timeout()
-
-
 def register(reg: ToolRegistry) -> None:
     """Register the agent-facing tool. Hard off-switch: nothing when disabled."""
     if not settings.rlm_enabled:
@@ -952,8 +940,10 @@ def register(reg: ToolRegistry) -> None:
         func=rlm_process,
         category="analysis",
         tags=["rlm", "long-context", "recursive", "summarize", "corpus", "transcript"],
-        # The run clock credits slot-queue time up to the hard ceiling.
-        timeout=_registered_timeout(),
+        # The run clock credits slot-queue time up to the hard ceiling. A
+        # callable: the registry resolves it at dispatch, so a live change of
+        # rlm_timeout_seconds reaches the dispatcher without a restart.
+        timeout=_dispatch_timeout,
         long_poll=True,
         parallel_safe=False,
         safety_level="caution",
