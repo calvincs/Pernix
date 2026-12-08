@@ -86,16 +86,72 @@ def _close_batch(parent_id: str) -> None:
         _open_batches.pop(parent_id, None)
 
 
+# parent id -> worker ids created but not yet started. Mutated only under
+# _spawn_lock. A new worker sits in IDLE_READY ("idle") until its first
+# prompt runs, and reaches parent.worker_ids only through a call queued on
+# the event loop, so a burst of spawns in one round saw none of its own
+# workers and let one past max_concurrent_workers.
+_reserved: dict[str, set[str]] = {}
+
+
+def _release_reservation(parent_id: str, worker_id: str) -> None:
+    with _spawn_lock:
+        held = _reserved.get(parent_id)
+        if held is not None:
+            held.discard(worker_id)
+            if not held:
+                _reserved.pop(parent_id, None)
+
+
+def _prune_reservations_locked(keep: str) -> None:
+    """Drop reservations of parents that no longer exist. Caller holds _spawn_lock."""
+    for pid in [p for p in _reserved if p != keep]:
+        try:
+            gone = db.get_session(pid) is None
+        except Exception:
+            gone = False
+        if gone:
+            _reserved.pop(pid, None)
+
+
+def _worker_occupies_slot(manager, wid: str) -> bool:
+    """True when a resident worker holds a slot.
+
+    Any state but IDLE_READY holds one: a worker parked on a user answer or
+    on its own workers still has a run to finish. IDLE_READY holds one only
+    before the first turn starts. A non-resident ("unknown") worker was
+    reaped or never loaded and holds none; counting it would block a
+    long-lived parent forever.
+    """
+    w = manager.get(wid)
+    if w is None:
+        return False
+    try:
+        from sessions import state_v2 as sv2
+
+        state = sv2._current_state(w)
+        if state is not sv2.SessionStateV2.IDLE_READY:
+            return True
+    except Exception:
+        return manager.get_status(wid).get("status") not in _WORKER_INACTIVE_STATUSES
+    return (
+        int(getattr(w, "_turn_id", 0) or 0) == 0
+        and not getattr(w, "error", None)
+        and not getattr(w, "termination_reason", None)
+    )
+
+
 def _count_active_workers(manager, parent) -> int:
     """Workers of `parent` still occupying a slot.
 
     Single definition shared by both spawn gates below. They used to carry
     separate inline tuples that disagreed about "unknown", so the capacity
     warning and the max_concurrent_workers limit counted different things.
+    Reserved workers (created, not yet started) always count.
     """
-    return sum(
-        1 for wid in list(parent.worker_ids) if manager.get_status(wid).get("status") not in _WORKER_INACTIVE_STATUSES
-    )
+    reserved = set(_reserved.get(getattr(parent, "session_id", ""), set()))
+    ids = set(parent.worker_ids) | reserved
+    return sum(1 for wid in ids if wid in reserved or _worker_occupies_slot(manager, wid))
 
 
 def spawn_worker(
@@ -237,6 +293,8 @@ def spawn_worker(
             parent_session_id=parent_id,
             space_id=getattr(parent, "space_id", None) if parent else None,
         )
+        _prune_reservations_locked(keep=parent_id)
+        _reserved.setdefault(parent_id, set()).add(worker_id)
 
     # Open this worker's first run BEFORE the charter is written: the charter
     # has to name the exact path the record will later be read from, or the
@@ -348,6 +406,7 @@ def spawn_worker(
         try:
             loop = asyncio.get_running_loop()
         except RuntimeError:
+            _release_reservation(parent_id, worker_id)
             return "Error: Cannot spawn worker — no event loop available. Ensure the tool executor passes _loop in context."
 
     if parent:
@@ -416,8 +475,14 @@ def spawn_worker(
                         await manager._resume_from_workers(parent_obj)
             except Exception as _cleanup:
                 logger.error("Worker spawn-fail cleanup error for %s: %s", worker_id, _cleanup)
+        finally:
+            _release_reservation(parent_id, worker_id)
 
-    asyncio.run_coroutine_threadsafe(_start(), loop)
+    try:
+        asyncio.run_coroutine_threadsafe(_start(), loop)
+    except Exception:
+        _release_reservation(parent_id, worker_id)
+        raise
 
     # Emit event to parent — include effective model + kind so the UI can display them
     _effective_model = model or settings.llm_model
@@ -746,6 +811,19 @@ def _worker_has_live_process(w) -> bool:
         return False
 
 
+def _slot_wait_seconds(sid: str) -> float:
+    """Seconds this session has been queued for an LLM slot, 0.0 when it is
+    not queued (or the scheduler cannot say)."""
+    try:
+        from core.llm.client import slot_wait_seconds
+    except ImportError:
+        return 0.0
+    try:
+        return float(slot_wait_seconds(sid) or 0.0)
+    except Exception:
+        return 0.0
+
+
 def _worker_idle_seconds(w) -> int:
     """Seconds since the worker last showed activity — 0 while one of its own
     subprocesses is still running.
@@ -759,6 +837,10 @@ def _worker_idle_seconds(w) -> int:
     if w is None:
         return 0
     if _worker_has_live_process(w):
+        return 0
+    # Queued for an LLM slot is waiting on the harness, not silence: the
+    # stall test must not abandon a worker the scheduler has not served.
+    if _slot_wait_seconds(getattr(w, "session_id", "")) > 0:
         return 0
     try:
         return int(w.idle_seconds)
@@ -794,8 +876,16 @@ def _model_progress(wid: str, worker_obj, row: dict | None, idle: int) -> list[s
         if model:
             parts.append(f"model {model}")
         parts.append(f"{replies} model repl{'y' if replies == 1 else 'ies'} in {age}s")
+        # A worker queued for an LLM slot is not slow on its model: telling
+        # the parent to cancel it as a SLOW MODEL killed work the scheduler
+        # simply had not reached yet.
+        wait = _slot_wait_seconds(wid)
+        if wait > 1:
+            parts.append(f"waiting for an LLM slot for {int(wait)}s")
         parts.extend(_turn_progress(wid, worker_obj))
         if worker_obj is not None and _worker_has_live_process(worker_obj):
+            return parts
+        if wait > 1:
             return parts
         slow = (replies == 0 and idle >= _SLOW_MODEL_WAIT_S) or (
             replies > 0 and idle >= _SLOW_MODEL_WAIT_S and age / replies >= _SLOW_MODEL_PER_REPLY_S
@@ -837,10 +927,13 @@ def _turn_progress(wid: str, worker_obj) -> list[str]:
         else:
             events = list(getattr(worker_obj, "events", []))[-300:]
         finished: dict[str, int] = {}
-        running = None
+        running: list[tuple[str, object]] = []
         timeout_note = ""
         # Newest first. A tool is running when its start has no result after
         # it and no model call came since; the scan ends at the turn's start.
+        # tool.call events land only when the whole round returns, so every
+        # unresolved start of the round is listed: naming the first one said
+        # "running grep for 214s" while rlm_process did the work.
         past_model_call = False
         for ev in reversed(events):
             kind = ev.get("type")
@@ -854,20 +947,47 @@ def _turn_progress(wid: str, worker_obj) -> list[str]:
                 result = str(ev.get("result") or "")
                 if not timeout_note and result.startswith("Error: Tool ") and " timed out after " in result:
                     timeout_note = "last tool timeout: " + result[len("Error: Tool ") :].split("\n", 1)[0][:80]
-            elif kind == "tool.start" and running is None and not past_model_call:
+            elif kind == "tool.start" and not past_model_call:
                 if finished.get(name):
                     finished[name] -= 1
                 else:
-                    running = (name, ev.get("timestamp"))
-        if running is not None:
-            name, ts = running
-            elapsed = f" for {int(time.time() - float(ts))}s" if ts else ""
-            parts.append(f"running {name}{elapsed}")
+                    running.append((name, ev.get("timestamp")))
+        if running:
+            running.reverse()  # call order
+            stamps = [float(ts) for _n, ts in running if ts]
+            elapsed = f" for {int(time.time() - min(stamps))}s" if stamps else ""
+            names = [n for n, _ts in running]
+            if len(names) == 1:
+                parts.append(f"running {names[0]}{elapsed}")
+            else:
+                parts.append(
+                    f"round of {len(names)} tools running{elapsed}: {', '.join(names)} "
+                    "(results are reported when the whole round ends)"
+                )
+            if "rlm_process" in names:
+                rlm = _rlm_run_progress(wid)
+                if rlm:
+                    parts.append(rlm)
         if timeout_note:
             parts.append(timeout_note)
     except Exception as e:  # noqa: BLE001 — a status line must never fail the check
         logger.debug("worker turn progress skipped for %s: %s", wid, e)
     return parts
+
+
+def _rlm_run_progress(wid: str) -> str:
+    """"rlm_process run <id>: iteration k, n sub-calls" for the session's
+    newest running RLM run, or ""."""
+    try:
+        for run in db.list_rlm_runs(session_id=wid, limit=5):
+            if run.get("status") == "running":
+                return (
+                    f"rlm_process run {str(run.get('run_id') or '?')[:12]}: "
+                    f"iteration {int(run.get('iterations') or 0)}, {int(run.get('subcalls') or 0)} sub-calls"
+                )
+    except Exception as e:  # noqa: BLE001 — a status line must never fail the check
+        logger.debug("rlm run progress skipped for %s: %s", wid, e)
+    return ""
 
 
 def check_workers(_context: dict | None = None, _filter_ids: list | None = None) -> str:
@@ -972,7 +1092,11 @@ def check_workers(_context: dict | None = None, _filter_ids: list | None = None)
             empty += 1
         if v2 not in (sv2.SessionStateV2.IDLE_READY, sv2.SessionStateV2.AWAITING_USER):
             # A live subprocess is work in progress, not silence.
-            parts.append("running subprocess" if _worker_has_live_process(worker_obj) else f"idle {idle}s")
+            if _worker_has_live_process(worker_obj):
+                parts.append("running subprocess")
+            elif _slot_wait_seconds(wid) <= 1:
+                parts.append(f"idle {idle}s")
+            # else: _model_progress says "waiting for an LLM slot for Ns".
             parts.extend(_model_progress(wid, worker_obj, _row, idle))
 
         lines.append(f"- {wid} \"{title}\": {' | '.join(parts)}")
@@ -1285,6 +1409,16 @@ def get_worker_result(worker_id: str, _context: dict | None = None, _mark_consum
     _worker_obj = _get_mgr().get(worker_id)
     term_reason, _err = worker_termination_reason(worker_id, _worker_obj)
 
+    # A running worker has no result yet. This check used to come after the
+    # report file and the last-message fallback, so a call mid-run returned
+    # an earlier run's report or a mid-run message and marked it consumed.
+    # A queued worker is IDLE_READY too, so a turn must have started (or an
+    # ending must be recorded) before idle can mean finished. Never consumes.
+    if _worker_obj is not None:
+        _started = getattr(_worker_obj, "_turn_id", 0) > 0 or db.latest_turn_id(worker_id) > 0
+        if _worker_is_mid_turn(_worker_obj) or (not _started and not _worker_obj.error and not term_reason):
+            return _still_running_text(worker_id, _worker_obj)
+
     def _cap(full_text: str, ref=None) -> str:
         """Truncate to 3000 chars WITH a visible marker — silently cutting a
         worker's report mid-sentence left the parent with no signal that
@@ -1362,21 +1496,37 @@ def get_worker_result(worker_id: str, _context: dict | None = None, _mark_consum
     # No output at all
     if _worker_obj and _worker_obj.error:
         return f"Worker {worker_id[:8]} FAILED with error: {_worker_obj.error}.{_next_step(worker_id)}"
-    # Still working is not the same as no output. Told "may have failed
-    # silently, consider retrying", the model retried live workers, and each
-    # retry cancelled the run it replaced. A queued worker is IDLE_READY too,
-    # so a turn must have started before idle can mean finished.
-    if _worker_obj is not None:
-        _started = getattr(_worker_obj, "_turn_id", 0) > 0 or db.latest_turn_id(worker_id) > 0
-        if _worker_is_mid_turn(_worker_obj) or not _started:
-            return (
-                f"Worker {worker_id[:8]} is still running, so it has no result yet. "
-                "Call await_workers to wait for it."
-            )
     _kind_of_end, _evidence = _silent_end(worker_id, term_reason)
     if _kind_of_end != "empty":
         return _silent_end_report(worker_id, _kind_of_end, _evidence)
     return f"Worker {worker_id[:8]} finished with no output.{_next_step(worker_id)}"
+
+
+def _still_running_text(worker_id: str, worker_obj) -> str:
+    """The answer to get_worker_result for a worker that has not finished.
+
+    Still working is not the same as no output. Told "may have failed
+    silently, consider retrying", the model retried live workers, and each
+    retry cancelled the run it replaced.
+    """
+    try:
+        from sessions import state_v2 as sv2
+
+        if sv2._current_state(worker_obj) is sv2.SessionStateV2.AWAITING_USER:
+            return f"Worker {worker_id[:8]} is waiting on a user answer, so it has no result yet."
+    except Exception:
+        pass
+    progress = ""
+    try:
+        parts = _model_progress(worker_id, worker_obj, db.get_session(worker_id), _worker_idle_seconds(worker_obj))
+        if parts:
+            progress = f" ({'; '.join(parts)})"
+    except Exception:  # noqa: BLE001 — the answer must not fail on its status line
+        progress = ""
+    return (
+        f"Worker {worker_id[:8]} is still running{progress}, so it has no result yet. "
+        "Call await_workers to wait for it, or get_worker_transcript to look at its progress."
+    )
 
 
 def _archived_result(worker_id: str) -> str:

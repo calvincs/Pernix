@@ -183,6 +183,8 @@ def real_env(monkeypatch):
             report.record_stamp(wid, artifact=path, header=header)
         parent.worker_ids.append(wid)
         status[wid] = state
+        if state == "idle":
+            mgr.get(wid)._turn_id = 1  # it ran; a never-started worker has no result
         return wid
 
     def run() -> str:

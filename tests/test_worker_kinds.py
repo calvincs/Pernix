@@ -167,6 +167,7 @@ def test_kind_gate_research_uncited(mgr):
     parent_id = mgr.create_session(title="P")
     wid = mgr.create_session(title="W", session_type="worker", parent_session_id=parent_id)
     db.update_session(wid, worker_kind="research")
+    mgr.get(wid)._turn_id = 1  # it ran; a never-started worker has no result
     db.add_message(wid, "user", "go")
     db.add_message(wid, "assistant", "Everything is fine. Trust me on this one.")
     db.add_message(wid, "reflect", json.dumps({"verdict": "pass", "reasoning": "ok"}))
@@ -178,6 +179,7 @@ def test_kind_gate_research_cited_passes_clean(mgr):
     parent_id = mgr.create_session(title="P")
     wid = mgr.create_session(title="W", session_type="worker", parent_session_id=parent_id)
     db.update_session(wid, worker_kind="research")
+    mgr.get(wid)._turn_id = 1  # it ran; a never-started worker has no result
     db.add_message(wid, "user", "go")
     db.add_message(wid, "assistant", "Per https://example.com/spec the limit is 5.")
     db.add_message(wid, "reflect", json.dumps({"verdict": "pass", "reasoning": "ok"}))

@@ -54,6 +54,7 @@ def _parent_and_worker(mgr):
     parent_id = mgr.create_session(title="P")
     worker_id = mgr.create_session(title="W", session_type="worker", parent_session_id=parent_id)
     mgr.get(parent_id).worker_ids = [worker_id]
+    mgr.get(worker_id)._turn_id = 1  # it ran; a never-started worker has no result
     return parent_id, worker_id
 
 

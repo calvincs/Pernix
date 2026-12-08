@@ -710,6 +710,7 @@ def test_live_workers_still_count_as_active():
 
     settled = AgentSession(session_id="settled", session_type="worker")
     settled._state_v2 = sv2.SessionStateV2.IDLE_READY
+    settled._turn_id = 1  # it ran; a never-started IDLE_READY worker counts
     mgr._sessions["settled"] = settled
 
     parent.worker_ids.extend(["running", "settled", "reaped"])
