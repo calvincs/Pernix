@@ -299,7 +299,7 @@ const SECTIONS = [
                 min: 1,
                 hint: 'One tick is 60s of maintenance loop, so 10 = a check roughly every 10 minutes.',
             },
-            { key: 'snooze_max_cycle_seconds', label: 'Cycle Time Limit (seconds)', type: 'number', min: 60 },
+            { key: 'snooze_max_cycle_seconds', label: 'Cycle Time Limit (seconds)', type: 'number' },
         ],
     },
     {
