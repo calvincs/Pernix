@@ -88,6 +88,23 @@ See docs/upgrade.md.
 - Sessions. One transition helper (`_go`) and one cancel-completion helper;
   a rejected transition no longer runs the step after it; a message whose
   turn could not start is requeued.
+- Push keys. `vapid_private_key` and `vapid_public_key` are locked:
+  `POST /api/settings` with either returns 400 and applies nothing.
+- Jobs. A session delete records each running job as `killed`, removes the
+  job log folders at once and keeps the rows for 24 hours; `job_kill` no
+  longer overwrites a final state. The worker, cron, RLM-view and dream
+  journal prunes delete sessions through the same step
+  (`jobs_tool.delete_session_and_jobs`). A start-up cleanup removes job
+  rows and `.jobs/<id>/` folders of sessions that no longer exist.
+- Round renewal. The log, notice and `turn.round_renewal.rounds` give
+  `max_tool_rounds - 1`, the tool rounds a window holds.
+- `/turns`. The `eval` field is removed (old `eval` transcript rows are
+  ignored). Each `reflect` entry carries `mode` and `checks`; the turn
+  carries `checks_apply`.
+- Web client. The check card and the Verify card show worker-check
+  results and no longer use the grader's names; old `eval-retry` timeline
+  rows read as "retry"; a worker wait that timed out and a refused worker
+  steer are shown; end reasons have labels; the eval card is removed.
 
 ## v3.5.1 — 2026-12-05
 

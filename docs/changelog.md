@@ -62,6 +62,19 @@ upgrade**. See [upgrade.md](upgrade.md#upgrading-to-352).
 - **Changes that apply at once.** The command, MCP call and RLM run limits
   take effect on the next call without a restart; deleting a session stops
   its background jobs.
+- **Deleting a session cleans up its background jobs.** Each running job
+  is stopped and recorded as `killed`, and its log folder is removed. The
+  automatic clean-ups of old worker, scheduled and journal sessions do the
+  same. Job records and log folders left by sessions deleted earlier are
+  removed on the next start.
+- **The push keys cannot be changed through the API.** Both Web Push keys
+  are set once at first start; a request that tries to change either is
+  refused.
+- **The timeline shows what was checked.** The Verify card lists the files
+  a worker's check found or missed, and says when checks do not apply to a
+  turn. A worker wait that timed out has a badge, a refused worker steer
+  shows a line in the chat, and end reasons read in plain words. The old
+  eval card is gone; old timeline rows from it read as "retry".
 
 ## v3.5.1 — 2026-12-05
 

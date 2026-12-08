@@ -128,7 +128,17 @@ startup, followed by a cleanup of files the removed features left behind (see
   `eval.*` events are removed. `GET /api/sessions/{id}/turns` no longer
   returns `eval_count`. The `session_state_log.eval_count` column stays
   (unused). Older log rows with an `eval-retry` reason still show in the
-  State timeline.
+  State timeline, labelled "retry".
+- **The old eval readers are gone too.** `GET /api/sessions/{id}/turns` no
+  longer returns the `eval` list, and the browser no longer draws the eval
+  card. Transcript rows with the `eval` role that an older version wrote
+  stay in the database; they are not shown, not exported and never sent to
+  the model. A script that reads `turn["eval"]` must stop expecting it.
+- **`/turns` carries the worker-check results.** Each `reflect` entry has
+  `mode` (`"checks"` for a deterministic check) and `checks` (files found,
+  missing and pre-existing, size-budget misses, gates passed, flags; `null`
+  on older rows). Each turn has `checks_apply`, true for worker sessions.
+  The State timeline's Verify card shows them.
 - **Long-active session alert.** Dream checks once an hour, without a model
   call, for sessions busy for more than 24 hours (or driven by a goal for
   that long). Each gets one notice: still working (a message, tool result,
@@ -190,6 +200,16 @@ its first start on the new version.
 
   It does nothing when none of these exist. A symlink at one of these
   paths is removed, not followed.
+- **Job leftovers of deleted sessions are removed at start.** Until this
+  version a deleted session left its background-job rows and their
+  `data/workspace/.jobs/<id>/` log folders behind. Each start now deletes
+  the rows of finished jobs whose session no longer exists and the log
+  folders with no job or no session, and logs
+  `Upgrade cleanup: orphan jobs: N row(s) and N log folder(s) of deleted
+  sessions removed` the first time (later only when it removed something).
+  Running jobs and the jobs of existing sessions, archived ones included,
+  are kept. Copy a log out first if you want one from a session you already
+  deleted.
 - **`scripts/export_adaptive_entries.py` is removed.** It exported the
   adaptive entries that were live when the layer was retired in 3.2. If you
   never ran it and want that record, run the copy in the `v3.5.1` tag
@@ -223,7 +243,10 @@ time and token budget.
 - **Background jobs have no default time limit** (was 2 hours). A job runs
   until it ends unless the agent asks for a limit, which may be up to 7
   days. Deleting a session now stops its jobs and its workers' jobs;
-  archiving does not.
+  archiving does not. A job stopped this way is recorded as `killed`, its
+  log folder is removed with the session, and its row is kept for 24 hours.
+  The automatic prunes of old worker, scheduled, RLM-view and dream-journal
+  sessions stop jobs the same way.
 - **Terminals have no lifetime limit** (was 4 hours). One is closed after 30
   minutes with no tool call and no output; a program that keeps printing
   stays open.
@@ -284,6 +307,10 @@ time and token budget.
   `rlm_max_subcalls` 5000, `max_tool_rounds` 5000, `browser_timeout` 600,
   `scout_timeout` 600.
 - `GET /api/settings` no longer returns `vapid_private_key`.
+- **The Web Push keys are edit-locked:** `vapid_private_key` and
+  `vapid_public_key` are generated at first start and a POST that names
+  either is a 400. Changing one would silently break push for every
+  subscribed device. `vapid_subject` stays editable.
 
 ### Renamed: check retries
 
