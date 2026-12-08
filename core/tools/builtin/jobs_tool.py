@@ -838,28 +838,53 @@ def job_kill(job_id: str, _context: dict | None = None) -> str:
     return msg + (_unresolved_note(leftovers) if leftovers else "")
 
 
-def kill_for_sessions(session_ids: list[str]) -> int:
-    """Stop every job these sessions started. For the delete of an incognito
-    session: a detached job outlives its turn by design, and one left running
-    would keep writing into a folder that is about to be removed. Returns how
-    many jobs had processes signalled. Never raises."""
+def _stop_session_jobs(session_id: str) -> tuple[list[dict], int]:
+    """Stop one deleted session's jobs and record each one still running as
+    `killed`. Returns (the session's job rows, how many had processes
+    signalled). Never raises."""
     from db import models as db
 
+    try:
+        jobs = db.list_jobs(session_id=session_id, limit=1000)
+    except Exception as e:
+        logger.warning("job lookup failed during session delete: %s", type(e).__name__)
+        return [], 0
+    stopped = 0
+    for job in jobs:
+        try:
+            job = _refresh(job)
+            rec = _read_containment(job)
+            if _identity_ok(rec):
+                signalled, _left = _terminate_containment(rec)
+                stopped += 1 if signalled else 0
+            if job["state"] != "running":
+                continue  # already final: its state, exit code and time stand
+            # Written even when nothing was signalled: with the session gone
+            # nobody else would finalise the row before the reconcile, which
+            # could only call it `lost`. Guarded, so a concurrent reconcile
+            # that already wrote a final state wins.
+            db.update_job(
+                job["id"],
+                expected_state="running",
+                state="killed",
+                exit_code=_exit_sidecar(job),
+                finished_at=_now_iso(),
+            )
+            _mark_notified({**job, "state": "killed"})
+            logger.info("job %s stopped: session deleted (state=killed)", job["id"][:12])
+        except Exception as e:
+            logger.warning("job stop failed during session delete: %s", type(e).__name__)
+    return jobs, stopped
+
+
+def kill_for_sessions(session_ids: list[str]) -> int:
+    """Stop every job these sessions started, for the delete of a session: a
+    detached job outlives its turn by design, but not its session. Each job
+    still running is recorded as `killed`. Returns how many jobs had
+    processes signalled. Never raises."""
     stopped = 0
     for sid in session_ids:
-        try:
-            jobs = db.list_jobs(session_id=sid, limit=1000)
-        except Exception as e:
-            logger.warning("job lookup failed during session delete: %s", type(e).__name__)
-            continue
-        for job in jobs:
-            try:
-                rec = _read_containment(_refresh(job))
-                if _identity_ok(rec):
-                    signalled, _left = _terminate_containment(rec)
-                    stopped += 1 if signalled else 0
-            except Exception as e:
-                logger.warning("job stop failed during session delete: %s", type(e).__name__)
+        stopped += _stop_session_jobs(sid)[1]
     return stopped
 
 
