@@ -103,8 +103,6 @@ def test_unlimited_queueing_stops_at_the_hard_ceiling(monkeypatch, loop_thread):
 
 def _canned(monkeypatch):
     monkeypatch.setattr(settings, "rlm_enabled", True)
-    monkeypatch.setattr("core.llm.client.ensure_session_budget", lambda sid, s: 99999.0)
-    monkeypatch.setattr("core.llm.client.session_seconds_remaining", lambda sid: float("inf"))
     canned = RLMRunResult(answer="canned answer", status="completed", iterations=1, subcalls=0, duration=1.0)
     monkeypatch.setattr("core.extensions.rlm.engine.RLMEngine.run", lambda self: canned)
 

@@ -558,17 +558,6 @@ def test_await_workers_drains_pending_worker_id_appends(mgr, monkeypatch):
 
 
 # ---------------------------------------------------------------------------
-# spawn_worker extends parent's LLM budget
-# ---------------------------------------------------------------------------
-# Regression for sessions bc6e98/cdbf08/8b6345 (cron daily-brief sessions):
-# A "normal" parent that hand-rolls spawn_worker + await_workers (instead of
-# spawning workers directly) would never extend its session-time budget,
-# hit the 1800s cap mid-flight, and die on the synthesis turn's first scout
-# acquire with LLMSessionTimeoutError. spawn_worker now extends the parent's
-# budget by (worker_count + 1) × base_timeout per call, capped at 24h.
-
-
-# ---------------------------------------------------------------------------
 # Active-worker accounting
 # ---------------------------------------------------------------------------
 

@@ -431,8 +431,8 @@ class TestSemaphoreStatsAPI:
 @pytest.mark.asyncio
 async def test_delete_session_purges_scheduler_budget():
     """remove() purged the scheduler; delete_session() did not, so the
-    per-provider budget maps grew for the life of the process — and a
-    recycled session id would inherit a stale wall-clock clock."""
+    per-provider fairness map grew for the life of the process — and a
+    recycled session id would inherit a stale last-served stamp."""
     from core.llm.client import get_llm_client
     from sessions.manager import SessionManager
 
@@ -442,15 +442,12 @@ async def test_delete_session_purges_scheduler_budget():
     router = get_llm_client().router
     for sem in (router._ollama_semaphore, router._openrouter_semaphore):
         await sem.acquire(session_id=sid)
-        assert sid in sem._session_first_active
-        sem.extend_session_budget(sid, 60)
-        assert sid in sem._session_timeout_override
+        assert sid in sem._last_served
 
     mgr.delete_session(sid)
 
     for sem in (router._ollama_semaphore, router._openrouter_semaphore):
-        assert sid not in sem._session_first_active
-        assert sid not in sem._session_timeout_override
+        assert sid not in sem._last_served
         sem.release()
 
 

@@ -38,10 +38,6 @@ class LLMConcurrencyError(Exception):
     """Raised when a slot cannot be acquired within the timeout."""
 
 
-class LLMSessionTimeoutError(LLMConcurrencyError):
-    """Raised when a session exceeds its maximum allowed LLM runtime."""
-
-
 class LLMSlotWaitTimeout(LLMConcurrencyError):
     """Raised by wait_for_active when a call spent too long queued for a slot."""
 
@@ -166,30 +162,18 @@ class SessionAwareLLMScheduler:
       (Until 2026-12-07 the order was session creation time first, which let
       older sessions starve the youngest worker for as long as they kept a
       waiter queued.)
-    - Session timeout: once a session has held its first slot, new acquire()
-      calls from that session are rejected after llm_session_timeout seconds,
-      preventing any single session from monopolising resources indefinitely.
+    - No session clock: a queued acquire waits until it is served, cancelled,
+      or its caller's own `timeout` fires. None means no limit.
     """
 
-    def __init__(self, max_concurrent: int, session_timeout: float = 1800.0):
+    def __init__(self, max_concurrent: int):
         self._capacity = max_concurrent
         self._available = max_concurrent
-        self._session_timeout = session_timeout
         self._waiters: list[_WaitItem] = []
         # session_id → monotonic time of its last grant (least recently served first)
         self._last_served: OrderedDict[str, float] = OrderedDict()
         self._seq = 0
         self._waiting = 0
-        # session_id → monotonic timestamp when session first acquired a slot
-        self._session_first_active: dict[str, float] = {}
-        # session_id → effective timeout (set by extend_session_budget when the
-        # session takes on a long-running orchestrator role; the wall-clock
-        # cap conflates "active LLM work" with "blocked waiting on workers",
-        # which is wrong for a long orchestration). Absent → use the base timeout.
-        self._session_timeout_override: dict[str, float] = {}
-
-    def _effective_timeout(self, session_id: str) -> float:
-        return self._session_timeout_override.get(session_id, self._session_timeout)
 
     async def acquire(
         self,
@@ -200,37 +184,22 @@ class SessionAwareLLMScheduler:
     ) -> None:
         """Acquire one slot.
 
-        Blocks until a slot is available, the per-acquire timeout fires, or
-        the session's total LLM time limit is exceeded.
+        Blocks until a slot is available or the per-acquire timeout fires.
 
         Args:
-            session_id: Identifies the requesting session for timeout tracking
-                and round-robin ordering. Empty string = background caller
-                (no timeout).
+            session_id: Identifies the requesting session for round-robin
+                ordering. Empty string = background caller.
             session_created_at: Unix timestamp of session creation; orders
                 sessions that have never been served (oldest first).
             priority: PRIORITY_ORCHESTRATOR (0), PRIORITY_WORKER (1), or
                 PRIORITY_BACKGROUND (2).
-            timeout: Per-acquire wait cap. Defaults to session_timeout.
+            timeout: Per-acquire wait cap in seconds. None means no limit.
         """
-        effective_timeout = timeout if timeout is not None else self._session_timeout
-        now = time.monotonic()
-
-        # Session-level timeout: reject new requests once runtime limit is hit.
-        if session_id:
-            first = self._session_first_active.get(session_id)
-            cap = self._effective_timeout(session_id)
-            if first is not None and (now - first) > cap:
-                raise LLMSessionTimeoutError(
-                    f"Session {session_id[:12]} has exceeded the " f"{cap:.0f}s LLM time limit"
-                )
 
         # Fast path: slot is free right now.
         if self._available > 0:
             self._available -= 1
             self._mark_served(session_id)
-            if session_id and session_id not in self._session_first_active:
-                self._session_first_active[session_id] = now
             return
 
         # No slot available — queue a Future; release() will resolve it.
@@ -252,7 +221,7 @@ class SessionAwareLLMScheduler:
         if meter is not None:
             meter.begin()
         try:
-            await asyncio.wait_for(fut, timeout=effective_timeout)
+            await asyncio.wait_for(fut, timeout=timeout)
         except asyncio.TimeoutError:
             if meter is not None:
                 meter.end()
@@ -266,7 +235,7 @@ class SessionAwareLLMScheduler:
             # against a saturated provider would never prune.
             self._drop_dead_waiters()
             raise LLMConcurrencyError(
-                f"Timed out after {effective_timeout:.0f}s waiting for LLM slot "
+                f"Timed out after {timeout:.0f}s waiting for LLM slot "
                 f"({self._waiting} still waiting, "
                 f"{self.available}/{self._capacity} free)"
             )
@@ -285,8 +254,6 @@ class SessionAwareLLMScheduler:
             if meter is not None:
                 meter.end()
             self._waiting -= 1
-            if session_id and session_id not in self._session_first_active:
-                self._session_first_active[session_id] = time.monotonic()
 
     def release(self) -> None:
         """Release a held slot; grant it to the highest-priority queued waiter."""
@@ -347,155 +314,8 @@ class SessionAwareLLMScheduler:
         return 0.0 if oldest is None else max(0.0, time.monotonic() - oldest)
 
     def purge_session(self, session_id: str) -> None:
-        """Remove a session from timeout tracking once it is fully reaped."""
-        self._session_first_active.pop(session_id, None)
-        self._session_timeout_override.pop(session_id, None)
+        """Forget a session's fairness record once it is fully reaped."""
         self._last_served.pop(session_id, None)
-
-    def reset_session_budget(self, session_id: str) -> None:
-        """Reset wall-clock budget tracking for a fresh user turn.
-
-        The session-time budget is a wall-clock cap (default 1800s) measured
-        from the session's FIRST LLM acquire and never reset after that.
-        For interactive chat that's wrong: after 30 minutes of conversation
-        the session locks itself out forever ("LLM time budget exhausted —
-        turn aborted before scout") even if the user was idle most of that
-        time and the model only ran for 2 minutes total. The cap should be
-        a per-turn safety net, not a per-session lifetime cap.
-
-        Called by SessionManager.prompt() at the start of a new user turn.
-        Clears both _session_first_active (so the next acquire restarts
-        the clock) and any extend_session_budget override (so the next turn
-        starts at the base llm_session_timeout — orchestrations that need
-        more headroom re-extend when they begin waiting on workers).
-
-        Idempotent and cheap. session_id == "" is a no-op.
-        """
-        if not session_id:
-            return
-        self._session_first_active.pop(session_id, None)
-        self._session_timeout_override.pop(session_id, None)
-
-    def session_seconds_remaining(self, session_id: str) -> float:
-        """Return seconds remaining in the session's LLM time budget.
-
-        Returns float('inf') if the session has not yet acquired its first
-        slot (so no budget has been started). Returns 0.0 if the budget is
-        already exhausted. Honours any extension installed via
-        extend_session_budget — orchestrators get more rope so the
-        reflect-retry guard doesn't block legitimate long-runs. Used by hooks
-        to refuse a retry that has no chance of completing — without this,
-        reflect-retry can fire scout (which burns its own 180s timeout) only
-        to discover the budget was gone all along, wasting wall-clock time
-        and producing a confusing 15ms agent-error after a 220s scout pause.
-        """
-        first = self._session_first_active.get(session_id)
-        if first is None:
-            return float("inf")
-        elapsed = time.monotonic() - first
-        remaining = self._effective_timeout(session_id) - elapsed
-        return max(0.0, remaining)
-
-    def extend_session_budget(self, session_id: str, additional_seconds: float) -> float:
-        """Grow a session's LLM budget by `additional_seconds` on top of base.
-
-        Used when a session takes on an orchestrator role whose wall-clock is
-        dominated by waiting on subordinate sessions, not by its own LLM work
-        (e.g. await_workers blocking on workers). The base session_timeout is
-        a wall-clock guard against any single session monopolising resources;
-        for an orchestrator, that mental model is wrong because the workers
-        are already independently capped. We grow the cap proportionally to
-        the orchestration's natural shape so reconciliation rounds and post-flow
-        reflect have budget left.
-
-        Semantics:
-        - Idempotent: calling with a smaller extension is a no-op (we never
-          shrink — once granted, the budget stays granted for the session).
-        - Persists for the session's lifetime; cleared by purge_session.
-        - additional_seconds < 0 is clamped to 0 (no-op).
-        - session_id == "" is a no-op (background callers have no budget).
-
-        Returns the new effective timeout (for diagnostics / logging).
-        """
-        if not session_id:
-            return self._session_timeout
-        proposed = self._session_timeout + max(0.0, additional_seconds)
-        existing = self._session_timeout_override.get(session_id, self._session_timeout)
-        if proposed > existing:
-            self._session_timeout_override[session_id] = proposed
-        return self._effective_timeout(session_id)
-
-    def ensure_session_budget(self, session_id: str, min_remaining_seconds: float) -> float:
-        """Grow the session's cap so at least `min_remaining_seconds` remain.
-
-        extend_session_budget grants headroom relative to the BASE timeout
-        (effective = base + additional), so back-to-back long-running tool
-        calls in one turn compose wrongly: the second call's identical
-        extension is a no-op even though the first consumed most of the
-        window, and the run dies on LLMSessionTimeoutError mid-flight
-        (RLM stress-test session a45fa830cef9 lost three runs this way).
-        This variant is relative to the clock: it measures elapsed time and
-        raises the cap just enough that `session_seconds_remaining` comes
-        back >= min_remaining_seconds.
-
-        Same guarantees as extend: never shrinks a granted cap, cleared by
-        purge/reset, session_id == "" is a no-op. A session that has not
-        acquired yet (clock not started) counts elapsed as 0 — the first
-        acquire then starts a window of at least min_remaining_seconds.
-        Returns the new effective timeout.
-        """
-        if not session_id:
-            return self._session_timeout
-        first = self._session_first_active.get(session_id)
-        elapsed = 0.0 if first is None else time.monotonic() - first
-        needed = elapsed + max(0.0, min_remaining_seconds)
-        existing = self._session_timeout_override.get(session_id, self._session_timeout)
-        if needed > existing:
-            self._session_timeout_override[session_id] = needed
-        return self._effective_timeout(session_id)
-
-    def renew_phase_budget(
-        self,
-        session_id: str,
-        window_seconds: float,
-        ceiling_seconds: float = 0.0,
-    ) -> float:
-        """Open a fresh bounded phase window; return the headroom it leaves.
-
-        A renewable task runs as a sequence of phases — a goal continuation, a
-        renewed round window — and each phase needs a window measured from
-        NOW, not from the session's first acquire. extend_session_budget is
-        base-relative and therefore idempotent for a fixed argument, which is
-        right for an orchestrator's total cap and wrong here: three
-        consecutive goal continuations asking for one base timeout each were
-        granted [1799s, 0s, 0s], and a single prior spawn_worker had already
-        installed a bigger cap, so even the FIRST of them added nothing.
-
-        ensure_session_budget alone would fix that and open a different hole:
-        a self-triggered phase that can top itself up without limit is an
-        unbounded spend. `ceiling_seconds` is the hard cumulative wall-clock
-        this session may ever occupy — computed by the caller from the
-        allowance the user actually authorized (see phase_budget_ceiling).
-        Once the cap reaches it, further renewals grant nothing and the phase
-        dies on its own acquire, typed as a time-budget exhaustion.
-
-        0/unlimited semantics survive untouched: an unlimited session's base
-        timeout is inf, no finite `needed` ever exceeds it, and the cap is
-        never lowered. Elapsed time is monotonic. Returns the seconds now
-        remaining, which is the number worth asserting on — an extension that
-        grants no headroom is the bug this exists to make visible.
-        """
-        if not session_id:
-            return self._session_timeout
-        first = self._session_first_active.get(session_id)
-        elapsed = 0.0 if first is None else time.monotonic() - first
-        needed = elapsed + max(0.0, window_seconds)
-        if ceiling_seconds and ceiling_seconds > 0:
-            needed = min(needed, ceiling_seconds)
-        existing = self._session_timeout_override.get(session_id, self._session_timeout)
-        if needed > existing:
-            self._session_timeout_override[session_id] = needed
-        return max(0.0, self._effective_timeout(session_id) - elapsed)
 
     @property
     def available(self) -> int:

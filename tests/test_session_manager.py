@@ -554,71 +554,9 @@ async def test_prompt_resets_session_error_and_termination_reason():
     assert runs == ["new message"]
 
 
-@pytest.mark.asyncio
-async def test_budget_exhaustion_does_not_notify_for_workers(monkeypatch):
-    """Worker sessions that exhaust their budget must NOT spam the user —
-    workers are managed by their orchestrator (which handles
-    extending budgets, retrying, falling back). Per-worker notifications
-    on a 7-step run with retries would be noise. The orchestrator can
-    surface a single roll-up notification if the run as a whole fails.
-    """
-    from sessions import manager as mgr_mod
-
-    mgr = _make_manager()
-
-    from core.llm.semaphore import LLMSessionTimeoutError
-
-    async def boom_runner(session_id, message, session, is_retry=False, pre_saved=False):
-        raise LLMSessionTimeoutError(f"Session {session_id[:12]} budget exhausted")
-
-    mgr.set_agent_runner(boom_runner)
-
-    notify_calls: list[dict] = []
-    monkeypatch.setattr(
-        mgr_mod.db,
-        "add_notification",
-        lambda **kw: notify_calls.append(kw) or "nid",
-    )
-
-    async def passthrough_scout(*a, **kw):
-        from core.scout.report import ScoutReport
-
-        return ScoutReport(approach_guidance="x")
-
-    monkeypatch.setattr("core.scout.runner.run_scout", passthrough_scout)
-    monkeypatch.setattr("core.scout.runner.build_session_brief", lambda *a, **kw: "")
-
-    parent_sid = mgr.create_session(title="Parent")
-    worker_sid = mgr.create_session(
-        title="A worker",
-        session_type="worker",
-        parent_session_id=parent_sid,
-    )
-    await mgr.prompt(worker_sid, "trigger boom in worker")
-    worker = mgr.get(worker_sid)
-    if worker.task:
-        await worker.task
-
-    # Only the user-facing notifications path should fire — workers stay silent.
-    user_notifs = [
-        n for n in notify_calls if "ran out" in (n.get("title", "")).lower() or "time" in (n.get("title", "")).lower()
-    ]
-    assert not user_notifs, f"worker budget exhaustion should not fire a user notification; " f"got: {user_notifs}"
-
-
 # ---------------------------------------------------------------------------
 # Fix regressions
 # ---------------------------------------------------------------------------
-
-# ---------------------------------------------------------------------------
-# _check_session_budget_or_raise — preempt the LLMSessionTimeoutError cascade
-# ---------------------------------------------------------------------------
-# Regression for sessions bc6e98 / 4b184273 / 7b97cf7: when a session's LLM
-# time budget was exhausted before turn start, run_scout's primary + fallback
-# attempts both raised LLMSessionTimeoutError instantly, then the agent's
-# first acquire raised it again — three ERROR log lines for one turn and a
-# 0-content "agent-error" finalize. The helper raises ONCE at scout-phase
-# entry so the existing scout-error path produces a single clean terminal.
 
 
 def test_map_termination_to_v2_reason_includes_error():
@@ -688,28 +626,6 @@ async def test_process_pending_does_not_drain_while_awaiting_user():
     await mgr._process_pending(session)
     assert len(session.pending_messages) == 1, "_process_pending drained the queue while AWAITING_USER"
     assert dispatched == [], f"Unexpected dispatch(es) while AWAITING_USER: {dispatched}"
-
-
-async def test_process_pending_keeps_clock_for_synthetic_entries(monkeypatch):
-    """Worker resume / worker timeout entries (msg_id=None) continue the same
-    piece of work — a self-triggered turn must not refresh its own budget."""
-    mgr = _make_manager()
-    sid = mgr.create_session(title="Synthetic keeps clock")
-    session = mgr.get(sid)
-
-    resets: list[str] = []
-    monkeypatch.setattr("core.llm.client.reset_session_budget", resets.append)
-
-    async def _noop_turn(*args, **kwargs):
-        return None
-
-    monkeypatch.setattr(mgr, "_run_agent_safe", _noop_turn)
-
-    session.pending_messages.append(PendingMessage("worker resumed", None))
-    await mgr._process_pending(session)
-    if session.task is not None:
-        await session.task
-    assert resets == [], "synthetic entry must not reset the session LLM budget"
 
 
 def test_paused_reaper_edge_exists_in_transition_table():

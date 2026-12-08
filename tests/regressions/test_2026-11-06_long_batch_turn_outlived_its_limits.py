@@ -18,12 +18,6 @@ from types import SimpleNamespace
 from core.context.compaction import _clamp_boundary_to_live_turn
 
 
-def test_the_session_clock_is_off_by_default():
-    from config import Settings
-
-    assert Settings.llm_session_timeout == 0
-
-
 def test_goal_create_is_on_the_fixed_tool_list():
     from core.tools.native import NATIVE_TOOLS
 
