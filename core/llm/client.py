@@ -161,6 +161,22 @@ def renew_phase_budget(session_id: str, window_seconds: float, ceiling_seconds: 
     return min(granted) if granted else float("inf")
 
 
+def slot_wait_seconds(session_id: str) -> float:
+    """Seconds the session's oldest queued LLM acquire has waited, or 0.0.
+
+    The maximum over every provider scheduler. 0.0 when the session has no
+    queued acquire (it holds a slot, or makes no call).
+    """
+    if not session_id:
+        return 0.0
+    try:
+        sems = _all_semaphores(_get_router())
+    except Exception:
+        return 0.0
+    waits = [sem.waiting_seconds(session_id) for sem in sems if hasattr(sem, "waiting_seconds")]
+    return max(waits) if waits else 0.0
+
+
 def reset_session_budget(session_id: str) -> None:
     """Reset a session's wall-clock LLM budget tracking on every provider.
 

@@ -3,8 +3,10 @@
 from __future__ import annotations
 
 import asyncio
+import contextvars
 import heapq
 import logging
+import threading
 import time
 from dataclasses import dataclass, field
 
@@ -24,6 +26,95 @@ class LLMSessionTimeoutError(LLMConcurrencyError):
     """Raised when a session exceeds its maximum allowed LLM runtime."""
 
 
+class LLMSlotWaitTimeout(LLMConcurrencyError):
+    """Raised by wait_for_active when a call spent too long queued for a slot."""
+
+
+class SlotWaitMeter:
+    """Accumulates the time a task (and its children) spent queued for a slot.
+
+    Set through the ``_slot_meter`` context variable; acquire() calls begin()
+    before it parks on its future and end() on every exit. Thread-safe so a
+    tool thread can read it while the event loop updates it. Overlapping
+    queued acquires (parallel children) count once.
+    """
+
+    def __init__(self) -> None:
+        self.waited = 0.0
+        self.waiting_since: float | None = None
+        self._depth = 0
+        self._lock = threading.Lock()
+
+    def begin(self) -> None:
+        with self._lock:
+            if self._depth == 0:
+                self.waiting_since = time.monotonic()
+            self._depth += 1
+
+    def end(self) -> None:
+        with self._lock:
+            if self._depth <= 0:
+                return
+            self._depth -= 1
+            if self._depth == 0 and self.waiting_since is not None:
+                self.waited += time.monotonic() - self.waiting_since
+                self.waiting_since = None
+
+    @property
+    def queued(self) -> bool:
+        with self._lock:
+            return self.waiting_since is not None
+
+    def total(self, now: float | None = None) -> float:
+        with self._lock:
+            if self.waiting_since is None:
+                return self.waited
+            now = time.monotonic() if now is None else now
+            return self.waited + max(0.0, now - self.waiting_since)
+
+
+_slot_meter: contextvars.ContextVar[SlotWaitMeter | None] = contextvars.ContextVar("pernix_slot_meter", default=None)
+
+
+async def run_metered(coro, meter: SlotWaitMeter):
+    """Await `coro` with `meter` as the slot-wait meter of this task."""
+    _slot_meter.set(meter)
+    return await coro
+
+
+async def wait_for_active(coro, timeout: float, *, max_slot_wait: float, poll: float = 1.0):
+    """Like asyncio.wait_for, but the clock counts only time not spent queued.
+
+    The coroutine runs in its own task with a fresh SlotWaitMeter. Raises
+    asyncio.TimeoutError once active time (elapsed minus slot wait) reaches
+    `timeout`, and LLMSlotWaitTimeout once the slot wait reaches
+    `max_slot_wait`. The task is cancelled on either.
+    """
+    meter = SlotWaitMeter()
+    task = asyncio.ensure_future(run_metered(coro, meter))
+    start = time.monotonic()
+    try:
+        while True:
+            now = time.monotonic()
+            waited = meter.total(now)
+            active = (now - start) - waited
+            if waited >= max_slot_wait:
+                raise LLMSlotWaitTimeout(f"Gave up after {waited:.0f}s waiting for an LLM slot")
+            if active >= timeout:
+                raise asyncio.TimeoutError()
+            step = min(poll, max(0.01, timeout - active), max(0.01, max_slot_wait - waited))
+            done, _ = await asyncio.wait({task}, timeout=step)
+            if done:
+                return task.result()
+    finally:
+        if not task.done():
+            task.cancel()
+            try:
+                await task
+            except BaseException:  # noqa: BLE001 — the cancel is ours
+                pass
+
+
 @dataclass(order=True)
 class _WaitItem:
     session_created_at: float  # primary: FIFO across sessions (oldest first)
@@ -31,6 +122,7 @@ class _WaitItem:
     seq: int  # tiebreak: insertion order
     session_id: str = field(compare=False)
     future: "asyncio.Future[None]" = field(compare=False)
+    enqueued_at: float = field(default=0.0, compare=False)
 
 
 class SessionAwareLLMScheduler:
@@ -114,14 +206,20 @@ class SessionAwareLLMScheduler:
             seq=self._seq,
             session_id=session_id,
             future=fut,
+            enqueued_at=time.monotonic(),
         )
         self._seq += 1
         heapq.heappush(self._heap, item)
         self._waiting += 1
 
+        meter = _slot_meter.get()
+        if meter is not None:
+            meter.begin()
         try:
             await asyncio.wait_for(fut, timeout=effective_timeout)
         except asyncio.TimeoutError:
+            if meter is not None:
+                meter.end()
             self._waiting -= 1
             # If release() resolved our future between the timeout and now,
             # the slot was granted to us — pass it straight to the next waiter.
@@ -137,6 +235,8 @@ class SessionAwareLLMScheduler:
                 f"{self.available}/{self._capacity} free)"
             )
         except asyncio.CancelledError:
+            if meter is not None:
+                meter.end()
             self._waiting -= 1
             if not fut.done():
                 fut.cancel()
@@ -146,6 +246,8 @@ class SessionAwareLLMScheduler:
             self._drop_dead_waiters()
             raise
         else:
+            if meter is not None:
+                meter.end()
             self._waiting -= 1
             if session_id and session_id not in self._session_first_active:
                 self._session_first_active[session_id] = time.monotonic()
@@ -179,6 +281,17 @@ class SessionAwareLLMScheduler:
             dropped = len(self._heap)
             self._heap.clear()
             logger.debug("Dropped %d dead waiter(s) from the scheduler heap", dropped)
+
+    def waiting_seconds(self, session_id: str) -> float:
+        """Age of the oldest live queued acquire of `session_id`, or 0.0."""
+        if not session_id:
+            return 0.0
+        oldest = None
+        for item in self._heap:
+            if item.session_id == session_id and not item.future.done():
+                if oldest is None or item.enqueued_at < oldest:
+                    oldest = item.enqueued_at
+        return 0.0 if oldest is None else max(0.0, time.monotonic() - oldest)
 
     def purge_session(self, session_id: str) -> None:
         """Remove a session from timeout tracking once it is fully reaped."""
