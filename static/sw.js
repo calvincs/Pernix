@@ -107,6 +107,9 @@ self.addEventListener('activate', (e) => {
     );
 });
 
+// Set once the worker has asked for an update after a stale-asset 404.
+let updateRequested = false;
+
 self.addEventListener('fetch', (event) => {
     const url = new URL(event.request.url);
     if (event.request.method !== 'GET' || url.origin !== self.location.origin) return;
@@ -130,6 +133,19 @@ self.addEventListener('fetch', (event) => {
                 const refresh = fetch(revalidate)
                     .then((resp) => {
                         if (resp && resp.ok) cache.put(event.request, resp.clone());
+                        // A 404 for a file this build cached means the server
+                        // moved on (a module removed by a newer deploy): drop
+                        // the entry and check for the new worker, once per
+                        // worker lifetime so it cannot loop. This request
+                        // still gets the cached copy so the page loads whole.
+                        if (resp && resp.status === 404 && cached) {
+                            cache.delete(event.request);
+                            if (!updateRequested) {
+                                updateRequested = true;
+                                self.registration.update().catch(() => {});
+                            }
+                            return cached;
+                        }
                         return resp;
                     })
                     .catch(() => cached);

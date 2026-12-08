@@ -22,6 +22,18 @@ if ('serviceWorker' in navigator) {
         setInterval(function () {
             reg.update().catch(function () { /* offline is fine */ });
         }, 60 * 60 * 1000);
+        // Coming back online or refocusing a visible window is when a tab
+        // left on an old build should notice the new one. Throttled: focus
+        // can fire many times a minute.
+        var lastCheck = 0;
+        function checkSoon() {
+            var now = Date.now();
+            if (now - lastCheck < 60 * 1000) return;
+            lastCheck = now;
+            reg.update().catch(function () { /* offline is fine */ });
+        }
+        window.addEventListener('online', checkSoon);
+        window.addEventListener('focus', checkSoon);
     }).catch(function (e) {
         console.warn('SW registration failed:', e);
     });
