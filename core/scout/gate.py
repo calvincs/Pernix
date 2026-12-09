@@ -105,10 +105,9 @@ def gate_eligible(
 _FENCE_RE = re.compile(r"```(?:json)?\s*(.*?)```", re.DOTALL | re.IGNORECASE)
 
 
-def parse_gate_reply(text: str) -> dict | None:
-    """Tolerant parse of the gate's reply: bare JSON, a ```json fence, or the
-    first {...} object in prose. Accepts the experiment's older shape
-    ({need_memory: bool}). None when nothing usable is found."""
+def first_json_object(text: str) -> dict | None:
+    """The first JSON object in a model reply: bare JSON, a ```json fence,
+    or the first {...} in prose. None when there is none."""
     raw = (text or "").strip()
     if not raw:
         return None
@@ -117,15 +116,21 @@ def parse_gate_reply(text: str) -> dict | None:
     start, end = raw.find("{"), raw.rfind("}")
     if start != -1 and end > start:
         candidates.append(raw[start : end + 1])
-    obj = None
     for c in candidates:
         try:
             parsed = json.loads(c)
         except (TypeError, ValueError):
             continue
         if isinstance(parsed, dict):
-            obj = parsed
-            break
+            return parsed
+    return None
+
+
+def parse_gate_reply(text: str) -> dict | None:
+    """Tolerant parse of the gate's reply: bare JSON, a ```json fence, or the
+    first {...} object in prose. Accepts the experiment's older shape
+    ({need_memory: bool}). None when nothing usable is found."""
+    obj = first_json_object(text)
     if obj is None:
         return None
     mode = str(obj.get("mode") or "").strip().lower()
