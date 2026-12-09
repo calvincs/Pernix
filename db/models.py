@@ -1214,6 +1214,13 @@ def delete_session(session_id: str) -> None:
                 conn.execute(f"DELETE FROM {table} WHERE session_id = ?", (session_id,))
             except sqlite3.OperationalError:
                 pass  # database older than the goal tables
+        # The scout delivery and gate logs (v55) quote memory text shown to
+        # the session; they go with it.
+        for table in ("scout_deliveries", "scout_gate_shadow"):
+            try:
+                conn.execute(f"DELETE FROM {table} WHERE session_id = ?", (session_id,))
+            except sqlite3.OperationalError:
+                pass  # pre-v55 database
         conn.execute("DELETE FROM sessions WHERE id = ?", (session_id,))
 
 
@@ -5410,3 +5417,152 @@ def list_running_jobs(limit: int = 100, after_id: str = "") -> list[dict]:
                 "SELECT * FROM jobs WHERE state='running' AND id > ? ORDER BY id LIMIT ?", (after_id, limit)
             ).fetchall()
         ]
+
+
+# ---------------------------------------------------------------------------
+# Scout delivery log + memory-gate shadow log (v55)
+# ---------------------------------------------------------------------------
+
+
+def log_scout_deliveries(session_id: str, turn_user_msg_id: int | None, rows: list[dict]) -> int:
+    """One row per entry a turn briefing showed. rows: entry_key, score,
+    channel, content. Never raises; returns rows written."""
+    if not session_id or not rows:
+        return 0
+    try:
+        with connect_sessions() as conn:
+            conn.executemany(
+                """INSERT INTO scout_deliveries (session_id, turn_user_msg_id, entry_key, score, channel, content)
+                   VALUES (?, ?, ?, ?, ?, ?)""",
+                [
+                    (
+                        session_id,
+                        turn_user_msg_id,
+                        str(r.get("entry_key") or ""),
+                        r.get("score"),
+                        str(r.get("channel") or ""),
+                        str(r.get("content") or ""),
+                    )
+                    for r in rows
+                    if r.get("entry_key")
+                ],
+            )
+        return len(rows)
+    except sqlite3.Error as e:
+        logger.debug("scout delivery log failed for %s: %s", session_id, e)
+        return 0
+
+
+def scout_delivered_keys(session_id: str, channels: tuple[str, ...] = ("memory",)) -> set[str]:
+    """Entry keys whose text a briefing already showed in this session."""
+    if not session_id:
+        return set()
+    marks = ",".join("?" * len(channels))
+    try:
+        with connect_sessions() as conn:
+            rows = conn.execute(
+                f"SELECT DISTINCT entry_key FROM scout_deliveries WHERE session_id = ? AND channel IN ({marks})",
+                (session_id, *channels),
+            ).fetchall()
+        return {r["entry_key"] for r in rows}
+    except sqlite3.Error:
+        return set()
+
+
+def scout_deliveries_for_turn(session_id: str, turn_user_msg_id: int) -> list[dict]:
+    try:
+        with connect_sessions() as conn:
+            rows = conn.execute(
+                "SELECT * FROM scout_deliveries WHERE session_id = ? AND turn_user_msg_id = ? ORDER BY id",
+                (session_id, int(turn_user_msg_id)),
+            ).fetchall()
+        return [dict(r) for r in rows]
+    except sqlite3.Error:
+        return []
+
+
+def mark_scout_delivery_use(row_id: int, overlap: float, used: bool) -> None:
+    try:
+        with connect_sessions() as conn:
+            conn.execute(
+                "UPDATE scout_deliveries SET overlap = ?, used = ? WHERE id = ?",
+                (float(overlap), 1 if used else 0, int(row_id)),
+            )
+    except sqlite3.Error as e:
+        logger.debug("scout delivery mark failed for %s: %s", row_id, e)
+
+
+def log_scout_gate_shadow(
+    session_id: str,
+    turn_user_msg_id: int | None,
+    *,
+    status: str,
+    mode: str = "",
+    query: str = "",
+    why: str = "",
+    latency_ms: int | None = None,
+    gate_hits: list | None = None,
+    raw_hits: list | None = None,
+) -> None:
+    """One row per gate decision (or skip). Never raises."""
+    if not session_id:
+        return
+    try:
+        with connect_sessions() as conn:
+            conn.execute(
+                """INSERT INTO scout_gate_shadow
+                   (session_id, turn_user_msg_id, status, mode, query, why, latency_ms, gate_hits, raw_hits)
+                   VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                (
+                    session_id,
+                    turn_user_msg_id,
+                    status,
+                    mode,
+                    query,
+                    why,
+                    latency_ms,
+                    json.dumps(gate_hits or []),
+                    json.dumps(raw_hits or []),
+                ),
+            )
+    except sqlite3.Error as e:
+        logger.debug("scout gate shadow log failed for %s: %s", session_id, e)
+
+
+def scout_gate_shadow_rows(session_id: str) -> list[dict]:
+    try:
+        with connect_sessions() as conn:
+            rows = conn.execute(
+                "SELECT * FROM scout_gate_shadow WHERE session_id = ? ORDER BY id", (session_id,)
+            ).fetchall()
+        return [dict(r) for r in rows]
+    except sqlite3.Error:
+        return []
+
+
+def session_tool_texts_like(session_id: str, pattern: str, limit: int = 500) -> list[str]:
+    """Contents of this session's tool-result rows matching a LIKE pattern."""
+    try:
+        with connect_sessions() as conn:
+            rows = conn.execute(
+                "SELECT content FROM messages WHERE session_id = ? AND role = 'tool' AND content LIKE ? "
+                "ORDER BY id DESC LIMIT ?",
+                (session_id, pattern, int(limit)),
+            ).fetchall()
+        return [str(r["content"] or "") for r in rows]
+    except sqlite3.Error:
+        return []
+
+
+def turn_assistant_texts(session_id: str, after_msg_id: int, limit: int = 400) -> list[str]:
+    """Assistant replies and their tool-call arguments after a turn's user row."""
+    try:
+        with connect_sessions() as conn:
+            rows = conn.execute(
+                "SELECT content, tool_calls FROM messages WHERE session_id = ? AND role = 'assistant' AND id > ? "
+                "ORDER BY id LIMIT ?",
+                (session_id, int(after_msg_id), int(limit)),
+            ).fetchall()
+        return [f"{r['content'] or ''}\n{r['tool_calls'] or ''}" for r in rows]
+    except sqlite3.Error:
+        return []

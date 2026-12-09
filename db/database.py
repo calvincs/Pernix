@@ -1492,6 +1492,46 @@ MIGRATIONS: list[tuple[int, str, list[str]]] = [
             "DROP TABLE IF EXISTS adaptive_entries",
         ],
     ),
+    (
+        55,
+        "scout delivery log and memory-gate shadow log",
+        [
+            # One row per memory entry or lesson a turn briefing showed.
+            # overlap/used are set at turn close: the share of the entry's
+            # distinctive words the turn's replies reused. A relative signal
+            # only, never proof of use.
+            """CREATE TABLE IF NOT EXISTS scout_deliveries (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                session_id TEXT NOT NULL,
+                turn_user_msg_id INTEGER,
+                entry_key TEXT NOT NULL,
+                score REAL,
+                channel TEXT NOT NULL,
+                content TEXT NOT NULL DEFAULT '',
+                overlap REAL,
+                used INTEGER,
+                created_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%S+00:00','now'))
+            )""",
+            "CREATE INDEX IF NOT EXISTS idx_scout_deliveries_session "
+            "ON scout_deliveries(session_id, turn_user_msg_id)",
+            # The memory gate in shadow mode: its decision and the top hits
+            # for its query and for the raw message, for offline comparison.
+            """CREATE TABLE IF NOT EXISTS scout_gate_shadow (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                session_id TEXT NOT NULL,
+                turn_user_msg_id INTEGER,
+                status TEXT NOT NULL,
+                mode TEXT,
+                query TEXT,
+                why TEXT,
+                latency_ms INTEGER,
+                gate_hits TEXT,
+                raw_hits TEXT,
+                created_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%S+00:00','now'))
+            )""",
+            "CREATE INDEX IF NOT EXISTS idx_scout_gate_shadow_session ON scout_gate_shadow(session_id)",
+        ],
+    ),
 ]
 
 
