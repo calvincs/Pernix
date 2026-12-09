@@ -379,3 +379,56 @@ def test_the_agent_appends_the_hint_after_the_error_hint():
     src = (Path(__file__).resolve().parents[2] / "core/agent.py").read_text()
     assert src.index("_lessons.error_hint,") < src.index("_scout_hints.tool_hint,")
     assert "_scout_plan.deliver_late_plan" in src
+
+
+# Owner follow-up: the gate judges short messages too ------------------------
+
+
+def test_a_short_turn_one_message_reaches_the_gate(env, monkeypatch):
+    sid, rep, called = _turn_one(env, monkeypatch, '{"mode": "none", "query": "", "why": "greeting"}', "hi")
+    assert called == [] and len(env.client.calls) == 1 and rep.gate["path"] == "none"
+
+
+def test_without_the_live_gate_a_short_turn_one_is_still_skipped(monkeypatch):
+    monkeypatch.setattr("config.settings.scout_enabled", True)
+    monkeypatch.setattr("config.settings.scout_first_turn_only", True)
+    assert runner.should_bypass_scout("hi", 1, False)
+    assert not runner.should_bypass_scout("hi", 1, False, True)
+
+
+@pytest.mark.parametrize("msg", ["yes", "thanks", "ship today?"])
+def test_short_later_turns_go_to_the_gate_and_its_recall_stands(env, msg):
+    sid, uid = _session()
+    rep = _plan(sid, uid, msg)
+    assert len(env.client.calls) == 1
+    assert env.store.queries == ["zephyr port"] and "7443" in rep.memory_context
+
+
+def test_the_bare_ack_rule_applies_only_on_the_fallback_path(env):
+    env.client.reply = "garbage"
+    sid, uid = _session()
+    rep = _plan(sid, uid, "yes")
+    assert rep.gate["path"] == "phase0" and env.store.queries == [] and rep.memory_context == ""
+
+
+def test_a_full_scout_after_a_gate_decision_carries_the_gate_fields(env, monkeypatch):
+    env.client.reply = '{"mode": "recall", "query": "deploy", "why": "task"}'
+
+    async def llm(*a, **k):
+        return ScoutReport(approach_guidance="plan", scout_model="m")
+
+    monkeypatch.setattr(runner, "_run_scout_llm", llm)
+    monkeypatch.setattr(runner, "_validate_report", lambda r, *a, **k: r)
+    monkeypatch.setattr("config.settings.scout_enabled", True)
+    sid = db.create_session()
+    uid = db.add_message(sid, "user", "deploy it")
+    rep = asyncio.run(
+        runner.run_scout(
+            sid, "deploy it", SessionBrief(session_id=sid, turn_count=1), gate_ctx={"turn_user_msg_id": uid}
+        )
+    )
+    assert not rep.from_fallback
+    assert rep.gate["full_scout"] is True and rep.gate["path"] == "recall" and rep.gate["why"] == "task"
+    from sessions.manager import _gate_event
+
+    assert _gate_event(rep.gate)["full_scout"] is True

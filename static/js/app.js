@@ -6672,6 +6672,7 @@ function scoutGateLabel(event) {
     const g = event.gate || {};
     if (g.run_mode !== 'live') return '';
     const q = g.query ? ` for “${g.query}”` : '';
+    if (g.full_scout) return `memory needed${q}: first full plan for this session`;
     if (g.path === 'none') return g.entries ? 'no memory needed (1 strong match kept)' : 'no memory needed';
     if (g.path === 'recall') return `recalled ${g.entries || 0} ${g.entries === 1 ? 'entry' : 'entries'}${q}`;
     if (g.path === 'plan') return g.plan === 'late' ? `new plan${q} (arriving shortly)` : `new plan${q}`;

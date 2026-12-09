@@ -1106,15 +1106,21 @@ _CONVERSATIONAL_RE = re.compile(
 )
 
 
-def should_bypass_scout(message: str, turn_count: int, scouted_before: bool = False) -> bool:
-    """Determine if scout should be skipped for trivial interactions."""
+def should_bypass_scout(
+    message: str, turn_count: int, scouted_before: bool = False, gate_decides: bool = False
+) -> bool:
+    """Determine if scout should be skipped for trivial interactions.
+
+    gate_decides: the live memory gate will judge this typed turn before the
+    session's one LLM scout (_run_scout_core), so a short message is left
+    to it rather than skipped on word count."""
     if not settings.scout_enabled:
         return True
     words = len(message.split())
     # One LLM scout per session, spent on the first message worth planning: a
-    # "hi" must not use it up before the real
-    # task arrives. Longer chat is left to the memory gate (_run_scout_core).
-    if settings.scout_first_turn_only and (scouted_before or words <= 3):
+    # "hi" must not use it up before the real task arrives. With the live
+    # gate, the gate judges that; without it, a word count does.
+    if settings.scout_first_turn_only and (scouted_before or (words <= 3 and not gate_decides)):
         return True
     # Short follow-ups in active sessions
     if words <= 3 and turn_count > 1:
@@ -1214,7 +1220,9 @@ async def run_scout(
     brief = session_brief or build_session_brief(session_id)
 
     async def _candidates() -> list:
-        if skip_quick_recall(message):
+        # Bare acks are searched too: whether they get lessons is decided
+        # once the gate has spoken (the rule applies on the fallback path).
+        if skip_quick_recall(message, gate_decided=True):
             return []
         try:
             from core.lessons import pitfall_candidates
@@ -1228,7 +1236,10 @@ async def run_scout(
         _run_scout_core(session_id, message, brief, emit, is_retry, gate_ctx=gate_ctx),
         _candidates(),
     )
-    if report is not None and not skip_quick_recall(message):
+    if report is not None and (gate_ctx or {}).get("_decision") and not report.from_fallback:
+        report.gate = dict(gate_ctx["_decision"])
+    decided = (getattr(report, "gate", None) or {}).get("path") in ("none", "recall", "plan")
+    if report is not None and not skip_quick_recall(message, gate_decided=decided):
         try:
             from core.lessons import render_pitfalls
 
@@ -1281,7 +1292,12 @@ async def _run_scout_core(
     # Check bypass
     run_once = settings.scout_first_turn_only
     scouted_before = run_once and await asyncio.to_thread(db.session_has_llm_scout, session_id)
-    if should_bypass_scout(message, brief.turn_count, scouted_before):
+    gate_decides = False
+    if run_once and gate_ctx is not None and not message.startswith(_HARNESS_MESSAGE_PREFIXES):
+        from core.scout import gate as gate_mod
+
+        gate_decides = gate_mod.gate_mode() == "live"
+    if should_bypass_scout(message, brief.turn_count, scouted_before, gate_decides):
         logger.debug("Scout bypassed, using fallback for session %s", session_id)
         if run_once:
             return await _quick_plan(session_id, message, brief, is_retry=is_retry, gate_ctx=gate_ctx)
@@ -1301,6 +1317,9 @@ async def _run_scout_core(
             return await asyncio.to_thread(
                 _build_fallback_report, message, brief, reason="no_llm", session_id=session_id, gate=pre_gate
             )
+        if pre_gate and pre_gate.get("path") in ("recall", "plan"):
+            # run_scout stamps it on the full scout's report for scout.done.
+            gate_ctx["_decision"] = dict(pre_gate, full_scout=True)
 
     prior_verdict_block = _prior_turn_verdict_block(session_id)
 
@@ -2446,15 +2465,16 @@ _BARE_ACK_RE = re.compile(
 _OWN_SAVE_RE = re.compile(r"\b(?:SAVED|UPDATED) file=(\S+) epoch=(\d+)")
 
 
-def skip_quick_recall(message: str) -> bool:
+def skip_quick_recall(message: str, gate_decided: bool = False) -> bool:
     """No memory recall and no lessons for this message: the harness wrote
-    it, or it is a bare acknowledgement."""
+    it, or it is a bare acknowledgement. The bare-ack rule is the Phase 0
+    fallback: when the live gate judged the message, its decision stands."""
     text = (message or "").strip()
     if not text:
         return True
     if text.startswith(_HARNESS_MESSAGE_PREFIXES):
         return True
-    return bool(_BARE_ACK_RE.match(text))
+    return not gate_decided and bool(_BARE_ACK_RE.match(text))
 
 
 def _ledger_carries_verdict(brief: SessionBrief) -> bool:
@@ -2493,6 +2513,7 @@ def quick_recall(
     *,
     floor: float = QUICK_MEMORY_FLOOR,
     max_entries: int = QUICK_MEMORY_MAX_ENTRIES,
+    gate_decided: bool = False,
 ) -> tuple[str, list[dict]]:
     """The quick plan's memory block and its delivery rows.
 
@@ -2503,8 +2524,9 @@ def quick_recall(
     count as a memory hit and is scoped to the session's space.
 
     query: the memory gate's search query; the raw message when empty.
+    gate_decided: the live gate judged this message (bare acks included).
     """
-    if skip_quick_recall(message):
+    if skip_quick_recall(message, gate_decided=gate_decided):
         return "", []
     try:
         from core.memory.store import get_memory_store
@@ -2683,12 +2705,16 @@ def _build_fallback_report(
     if quick and path == "none":
         # The gate judged this turn needs no memory: only one very strong
         # hit may still show, and no reference footer.
-        memory_context, delivered = quick_recall(message, session_id, floor=GATE_NONE_STRONG_SCORE, max_entries=1)
+        memory_context, delivered = quick_recall(
+            message, session_id, floor=GATE_NONE_STRONG_SCORE, max_entries=1, gate_decided=True
+        )
         memory_context = memory_context if any(d["channel"] == "memory" for d in delivered) else ""
         delivered = [d for d in delivered if d["channel"] == "memory"]
     elif quick:
         query = (gate or {}).get("query", "") if path in ("recall", "plan") else ""
-        memory_context, delivered = quick_recall(message, session_id, query=query)
+        memory_context, delivered = quick_recall(
+            message, session_id, query=query, gate_decided=path in ("recall", "plan")
+        )
     else:
         try:
             from core.memory.store import get_memory_store

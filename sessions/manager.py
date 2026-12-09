@@ -698,7 +698,7 @@ def _gate_event(gate: dict | None) -> dict:
     """The gate fields scout.done carries (plain values only)."""
     if not gate:
         return {}
-    keys = ("run_mode", "path", "query", "why", "fallback", "latency_ms", "entries", "plan")
+    keys = ("run_mode", "path", "query", "why", "fallback", "latency_ms", "entries", "plan", "full_scout")
     return {k: gate[k] for k in keys if k in gate}
 
 
