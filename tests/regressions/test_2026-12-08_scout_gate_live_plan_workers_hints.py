@@ -246,13 +246,13 @@ def test_cap_words_keeps_the_approach_line():
     assert len(out.split()) <= plan_mod.PLAN_MAX_WORDS + 1 and out.endswith("Approach: do it.")
 
 
-def test_the_plan_prompt_has_the_privacy_rule_and_material_skips_health(env):
-    assert "health and financial" in plan_mod.PLAN_SYSTEM_PROMPT
+def test_the_plan_prompt_has_a_relevance_rule_and_no_category_filter(env):
+    # Owner change: no health/finance ban; relevance decides.
+    assert "only facts this message needs" in plan_mod.PLAN_SYSTEM_PROMPT
+    assert "health" not in plan_mod.PLAN_SYSTEM_PROMPT.lower()
     env.store.results = [_hit("user.health", 5, 5.0, "MTHFR"), _hit("pernix.infra", 1, 4.0, "port 7443")]
     m = plan_mod.gather_material("s-x", "plan the deploy", "deploy")
-    assert [h[1] for h in m["hits"]] == ["pernix.infra"]
-    m = plan_mod.gather_material("s-x", "what about my health plan", "health")
-    assert "user.health" in [h[1] for h in m["hits"]]
+    assert [h[1] for h in m["hits"]] == ["user.health", "pernix.infra"]
 
 
 @pytest.mark.parametrize("text", ["how are you", "hey, how are you doing today?", "good morning!", "thanks so much"])

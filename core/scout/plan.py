@@ -34,7 +34,7 @@ PLAN_SYSTEM_PROMPT = (
     "You brief an assistant that is about to start a new task. Using ONLY the material given, write at most "
     "150 words: the facts that matter for this message, each cited as [file], then one final line that starts "
     "with 'Approach:' and suggests how to go about the task (name a skill or tool from the material only if it "
-    "fits). Leave out health and financial facts unless the message asks about them. Never add facts that are "
+    "fits). Include only facts this message needs; leave out unrelated personal details. Never add facts that are "
     "not in the material. If nothing in the material is relevant, reply exactly: NO RELEVANT MEMORY."
 )
 NO_RELEVANT = "NO RELEVANT MEMORY"
@@ -52,19 +52,6 @@ _LESSON_CHARS = 300
 # A late plan older than this is dropped rather than delivered.
 _LATE_PLAN_TTL_S = 600.0
 
-_HEALTH_MONEY_RE = re.compile(
-    r"\b(health|medical|doctor|diagnos\w*|medication|symptom\w*|blood|cholesterol|weight|sleep|"
-    r"money|financ\w*|salary|income|budget|bank|invest\w*|tax(?:es)?|debt|loan|price|cost|\$)",
-    re.IGNORECASE,
-)
-
-
-_PRIVATE_FILE_RE = re.compile(r"health|medical|financ|money|budget", re.IGNORECASE)
-
-
-def message_asks_health_or_money(message: str) -> bool:
-    return bool(_HEALTH_MONEY_RE.search(message or ""))
-
 
 def gather_material(session_id: str, message: str, query: str) -> dict:
     """Model-free material for the plan. Never raises.
@@ -75,7 +62,6 @@ def gather_material(session_id: str, message: str, query: str) -> dict:
 
     out: dict = {"hits": [], "lessons": [], "skill": "", "extra_tools": []}
     q = (query or message or "")[:600]
-    asks_private = message_asks_health_or_money(message)
     try:
         from core.memory.store import get_memory_store
 
@@ -97,8 +83,6 @@ def gather_material(session_id: str, message: str, query: str) -> dict:
                 key = f"{r.entry.file_name}@{r.entry.epoch}"
                 if key in seen or key in own or (provenance and provenance in (r.entry.content or "")):
                     continue
-                if not asks_private and _PRIVATE_FILE_RE.search(r.entry.file_name or ""):
-                    continue  # health and money facts only when the message asks
                 seen.add(key)
                 out["hits"].append((key, r.entry.file_name, float(r.score), r.entry.content or ""))
             try:
