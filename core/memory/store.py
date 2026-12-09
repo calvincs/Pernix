@@ -414,6 +414,9 @@ class MemoryStore:
             from core.lessons import index_lesson
 
             index_lesson(file_name, epoch, content)
+        from core.memory import embed_soon
+
+        embed_soon.schedule(self)
         return f"Saved to {file_name} (epoch={epoch})"
 
     def add_or_supersede_entry(
@@ -811,6 +814,11 @@ class MemoryStore:
             "UPDATE memory_files SET entry_count = ?, updated_at = ? WHERE name = ?",
             (len(entries), now, file_name),
         )
+        # New or changed entries get vectors within seconds instead of at
+        # the next idle snooze cycle (see core/memory/embed_soon.py).
+        from core.memory import embed_soon
+
+        embed_soon.schedule(self)
 
     def _reindex_commit(self, file_name: str, raw: str) -> None:
         """Rebuild one file's FTS rows from raw markdown and commit."""
@@ -1313,6 +1321,10 @@ class MemoryStore:
             conn.close()
 
         logger.info("Moved %d entries from %s to %s", moved, source_file, target_file)
+        if moved:
+            from core.memory import embed_soon
+
+            embed_soon.schedule(self)
         return moved
 
     def relocate_entries(

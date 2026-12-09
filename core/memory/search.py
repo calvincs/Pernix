@@ -317,7 +317,42 @@ def search_vector(conn, query_vec: list[float], limit: int = 5) -> list[SearchRe
     return results
 
 
-_RRF_K = 60  # standard reciprocal-rank-fusion constant
+# Rank fusion constants (2026-12-08, scripts/recall_eval.py: 61 labelled
+# queries over a live-sized store). The textbook k=60 flattens rank: an
+# entry at lexical #1 and semantic #20 (1/61 + 1/80) outranked the semantic
+# #1 (1/61), so one shared common word dragged an off-topic entry above the
+# answer, and the fusion (MRR .78) lost to vector-only (.83). k=2 lets a
+# channel's top hits count, and the semantic channel weighs 1.5x because it
+# was the stronger channel on every query family measured: fused MRR .84,
+# recall@3 .87 -> .93, recall@5 .90 -> .98. Order only — scores are untouched.
+_RRF_K = 2
+_RRF_WEIGHTS = {"bm25": 1.0, "vector": 1.5}
+
+# Task boilerplate that rides along on queries built from user messages
+# (2026-12-08): "(Put any files under tasks/x/)", "Save the results in
+# tasks/x/ and report back." Its words match every workspace-layout note,
+# so lexical hits on the clause outranked the entry the question was about.
+# Parenthetical asides and file-placement / report-back sentences are
+# dropped before both channels; a query that is nothing but such text is
+# searched as written.
+_BOILERPLATE_RES = (
+    re.compile(r"\([^()]*\)"),
+    re.compile(
+        r"(?i)(?:^|(?<=[.!?;]))\s*(?:please\s+)?(?:put|save|write|store|place|keep)\b"
+        r"[^.!?;]*\b(?:files?|results?|output)\b[^.!?;]*(?:[.!?;]|$)"
+    ),
+    re.compile(r"(?i)(?:^|(?<=[.!?;]))\s*(?:and\s+)?report back\b[^.!?;]*(?:[.!?;]|$)"),
+)
+
+
+def strip_query_boilerplate(query: str) -> str:
+    """The query minus parenthetical asides and task boilerplate clauses."""
+    out = query
+    for rx in _BOILERPLATE_RES:
+        out = rx.sub(" ", out)
+    out = re.sub(r"\s+", " ", out).strip()
+    return out if query_terms(out) else query
+
 
 # Term coverage for the fused lexical channel (2026-11-06). Query tokens are
 # OR'd and the bm25 sum is divided by token count, so an entry matching ONE
@@ -398,7 +433,7 @@ def vector_to_scale(cos: float) -> float:
 def _rrf_fuse(lexical: list[SearchResult], semantic: list[SearchResult], limit: int) -> list[SearchResult]:
     """Fuse the lexical and semantic channels, deduped by (file, epoch).
 
-    Ordering is reciprocal-rank fusion over both channels. The reported
+    Ordering is weighted reciprocal-rank fusion over both channels. The reported
     `score` is NOT the RRF sum (see the anchors above): a result BM25 saw
     keeps its BM25 score untouched, a vector-only result gets its cosine
     mapped onto the same scale, and a result both saw takes the higher of
@@ -410,13 +445,16 @@ def _rrf_fuse(lexical: list[SearchResult], semantic: list[SearchResult], limit: 
     for channel, ranked in (("bm25", lexical), ("vector", semantic)):
         for rank, r in enumerate(ranked):
             key = (r.entry.file_name, r.entry.epoch)
-            contribution = 1.0 / (_RRF_K + rank + 1)
+            contribution = _RRF_WEIGHTS[channel] / (_RRF_K + rank + 1)
+            # `source` follows the better raw rank; the channel weight only
+            # orders results, it does not relabel a lexical top hit.
+            position = 1.0 / (rank + 1)
             slot = fused.get(key)
             if slot is None:
                 fused[key] = {
                     "entry": r.entry,
                     "rrf": contribution,
-                    "best": contribution,
+                    "best": position,
                     "source": channel,
                     "score": (r.score if channel == "bm25" else vector_to_scale(r.score)),
                 }
@@ -428,8 +466,8 @@ def _rrf_fuse(lexical: list[SearchResult], semantic: list[SearchResult], limit: 
             # bury exact identifiers the embedder cannot see.
             other = r.score if channel == "bm25" else vector_to_scale(r.score)
             slot["score"] = max(slot["score"], other)
-            if contribution > slot["best"]:
-                slot["best"] = contribution
+            if position > slot["best"]:
+                slot["best"] = position
                 slot["source"] = channel
     ordered = sorted(fused.values(), key=lambda s: s["rrf"], reverse=True)[:limit]
     return [SearchResult(entry=s["entry"], score=s["score"], source=s["source"]) for s in ordered]
@@ -483,6 +521,7 @@ def search_hybrid(
     (space-scoped supplemental queries, v33); the vector and recent
     channels are post-filtered to match.
     """
+    query = strip_query_boilerplate(query)
     # Each channel over-fetches so the per-type cap below has candidates of
     # other types to promote.
     fetch = limit * _TYPE_CAP_OVERFETCH
