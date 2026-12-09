@@ -231,3 +231,20 @@ async def test_stubbed_cancel_compiles_as_one_paired_round():
     i, row = tool_rows[0]
     assert i == call_idx[0] + 1
     assert "cancelled before it finished" in str(row.get("content"))
+
+
+async def test_cancel_stub_says_how_long_the_call_ran():
+    saved = []
+
+    async def _save(role, content, **kw):
+        saved.append((content, kw.get("latency_ms"), json.loads(kw["metadata"])))
+        return 1
+
+    await _stub_unanswered_calls(
+        [{"tc": {"id": "x"}}], save_turn_msg=_save, exc=asyncio.CancelledError(), session_cancel=True, elapsed_s=701
+    )
+    content, latency, meta = saved[0]
+    assert content.startswith("[cancelled after 701s")
+    assert "Do not run it again" in content
+    assert latency == 701000
+    assert meta["elapsed_s"] == 701 and meta["cancelled"] is True

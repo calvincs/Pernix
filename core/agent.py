@@ -2976,6 +2976,7 @@ async def run_agent(
 
         # Execute the surviving calls, then persist, emit and account for
         # every result in one pass.
+        _exec_started_at = time.monotonic()
         try:
             results = await _execute_round(parsed_calls, session=session, session_id=session_id, registry=registry)
         except BaseException as exc:
@@ -2988,6 +2989,7 @@ async def run_agent(
                 save_turn_msg=_save_turn_msg,
                 exc=exc,
                 session_cancel=_is_session_cancel(session),
+                elapsed_s=int(time.monotonic() - _exec_started_at),
             )
             raise
         await _record_round_results(
@@ -3576,6 +3578,9 @@ def record_tool_outcome(turn, result) -> None:
 # Neutral on who cancelled: the session flag is also set by job
 # timeouts, the parent-to-worker cascade and cancel_worker, not only the user.
 CANCEL_STUB = "[cancelled before it finished. The call was stopped. Do not run it again unless asked.]"
+CANCEL_STUB_TIMED = (
+    "[cancelled after {elapsed}s, before it finished. The call was stopped. Do not run it again unless asked.]"
+)
 
 
 def _is_session_cancel(session) -> bool:
@@ -3591,7 +3596,12 @@ def _is_session_cancel(session) -> bool:
 
 
 async def _stub_unanswered_calls(
-    parsed_calls: list[dict], *, save_turn_msg, exc: BaseException, session_cancel: bool = False
+    parsed_calls: list[dict],
+    *,
+    save_turn_msg,
+    exc: BaseException,
+    session_cancel: bool = False,
+    elapsed_s: int | None = None,
 ) -> None:
     """Persist a tool row for every call in a round that died before
     `_record_round_results` ran, so the already-saved assistant `tool_calls`
@@ -3603,8 +3613,12 @@ async def _stub_unanswered_calls(
     command that had been stopped."""
     meta = {"was_error": True, "aborted": True}
     if session_cancel and isinstance(exc, asyncio.CancelledError):
-        why = CANCEL_STUB
+        # Say how long the call ran: "cancelled after 700s" tells the model
+        # (and a reader) the command was long, not broken.
+        why = CANCEL_STUB_TIMED.format(elapsed=elapsed_s) if elapsed_s is not None else CANCEL_STUB
         meta = {"was_error": False, "aborted": True, "cancelled": True}
+        if elapsed_s is not None:
+            meta["elapsed_s"] = elapsed_s
     elif isinstance(exc, asyncio.CancelledError):
         why = "Error: tool call cancelled before it returned."
     elif isinstance(exc, (asyncio.TimeoutError, TimeoutError)):
@@ -3620,7 +3634,7 @@ async def _stub_unanswered_calls(
                 "tool",
                 why,
                 tool_call_id=tcid,
-                latency_ms=0,
+                latency_ms=elapsed_s * 1000 if elapsed_s is not None else 0,
                 metadata=json.dumps(meta),
             )
         except Exception as e:  # never mask the original unwind
