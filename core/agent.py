@@ -3796,7 +3796,14 @@ async def _record_round_results(
 
             _sid = getattr(session, "session_id", "")
             _fh_req = await asyncio.to_thread(
-                _filehint.observe, _sid, result.tool_name, _args, result.content, _fh_roots, failed=_failed
+                _filehint.observe,
+                _sid,
+                result.tool_name,
+                _args,
+                result.content,
+                _fh_roots,
+                failed=_failed,
+                turn_user_msg_id=getattr(session, "current_turn_user_msg_id", None),
             )
             if not _hint and not _failed:
                 _fh_line = await asyncio.to_thread(

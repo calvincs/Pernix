@@ -10,6 +10,10 @@ A tip is parked and `take_ready` attaches it to the NEXT tool result that
 has no other hint, before that result is saved. Nothing touches the system
 prompt, the tool list or a stored message.
 
+A verdict belongs to one user turn: a new turn that touches the file again
+gets a fresh decision. In the turn a file was written, its first accesses
+are the assistant checking its own output and start no decision.
+
 At most one delivered tip per file per session (scout_deliveries, channel
 "hint", key file:<relpath>). Never a paid model, never the Backup model.
 Behind scout_tool_hints_enabled.
@@ -19,11 +23,13 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import re
 import shlex
 import threading
 import time
 from collections import OrderedDict, deque
 from dataclasses import dataclass, field
+from datetime import datetime
 from pathlib import Path
 
 from config import settings
@@ -47,6 +53,11 @@ _LINE_CHARS = 160
 _REQUEST_CHARS = 600
 _EXACT_COUNT_BYTES = 8 * 1024 * 1024
 _MAX_BASH_TOKENS = 16
+# In the turn a file was written, a decision waits for this many accesses:
+# the first ones are checks of the assistant's own output.
+_CREATED_TURN_ACCESSES = 3
+# A heredoc body is script text, not a list of files the command reads.
+_HEREDOC_RE = re.compile(r"<<-?\s*(['\"]?)(\w+)\1[^\n]*\n.*?\n\s*\2[ \t]*(?=\n|$)", re.DOTALL)
 
 _WRITERS = frozenset({"file_write", "file_edit", "multiedit", "rlm_process"})
 _LISTINGS = frozenset({"glob"})
@@ -115,6 +126,12 @@ class FileState:
     count_at_verdict: int = 0
     chars_at_verdict: int = 0
     rlm_pointed: bool = False
+    # decisions, verdict and the *_at_verdict marks are per user turn.
+    turn_id: int | None = None
+    turn_count: int = 0
+    # The turn in which the file was seen freshly written, if any.
+    written_turn: int | None = None
+    written: bool = False
 
 
 @dataclass
@@ -132,6 +149,8 @@ class _Session:
     ready: list = field(default_factory=list)  # (key, path, rel, line, at)
     decisions: int = 0
     delivered: set = field(default_factory=set)
+    turn_id: int | None = None
+    turn_started: float | None = None
 
 
 _sessions: OrderedDict[str, _Session] = OrderedDict()
@@ -159,6 +178,15 @@ def drop_session(session_id: str) -> None:
         st = _sessions.pop(session_id, None)
     if st and st.inflight is not None and not st.inflight.done():
         st.inflight.cancel()
+
+
+def _turn_started(turn_user_msg_id: int | None) -> float | None:
+    """When the turn's user message was saved (epoch seconds), else None."""
+    try:
+        row = db.get_message(int(turn_user_msg_id)) if turn_user_msg_id else None
+        return datetime.fromisoformat(str(row["created_at"])).timestamp() if row else None
+    except Exception:
+        return None
 
 
 def _key(rel: str) -> str:
@@ -201,15 +229,25 @@ def _candidates(tool: str, args: dict) -> list[str]:
         cmd = args.get("command")
         if not isinstance(cmd, str) or not cmd.strip():
             return []
+        cmd = _HEREDOC_RE.sub(" ", cmd)
         try:
             tokens = shlex.split(cmd)
         except ValueError:
             tokens = cmd.split()
         out: list[str] = []
+        dirs: list[str] = []
         skip_next = False
-        for t in tokens:
+        for i, t in enumerate(tokens):
+            t = t.rstrip(";|&)")
             if skip_next:
                 skip_next = False
+                continue
+            # `cd logs && grep x app.log`: later names are relative to logs/.
+            if t == "cd" and i + 1 < len(tokens):
+                d = tokens[i + 1].rstrip(";|&)")
+                if d and not d.startswith("-") and d not in dirs:
+                    dirs.append(d)
+                skip_next = True
                 continue
             if t in (">", ">>", "1>", "2>", "&>", "1>>", "2>>", "&>>"):
                 skip_next = True
@@ -220,7 +258,7 @@ def _candidates(tool: str, args: dict) -> list[str]:
                 out.append(t)
             if len(out) >= _MAX_BASH_TOKENS:
                 break
-        return out
+        return out + [f"{d.rstrip('/')}/{t}" for d in dirs for t in out if not t.startswith("/")]
     keys = ("path", "file") if tool in ("file_read", "grep") else ("path", "file", "source")
     return [v for v in (args.get(k) for k in keys) if isinstance(v, str) and v]
 
@@ -248,7 +286,14 @@ def _is_text(path: Path) -> bool:
 
 
 def observe(
-    session_id: str, tool: str, args: dict | None, content: str, roots: list[Path], *, failed: bool = False
+    session_id: str,
+    tool: str,
+    args: dict | None,
+    content: str,
+    roots: list[Path],
+    *,
+    failed: bool = False,
+    turn_user_msg_id: int | None = None,
 ) -> Request | None:
     """Record a touch of a large workspace file; a Request when a decision
     should start. Stat-only, never raises."""
@@ -258,27 +303,41 @@ def observe(
         from core.agent import _resolve_in_roots
 
         args = args if isinstance(args, dict) else {}
-        found: dict[Path, tuple[str, int]] = {}
+        found: dict[Path, tuple[str, int, float]] = {}
         for cand in _candidates(tool, args):
             p = _resolve_in_roots(cand, roots)
             if p is None or p in found:
                 continue
             try:
-                size = p.stat().st_size
+                sr = p.stat()
             except OSError:
                 continue
-            if size >= TRIGGER_MIN_BYTES and _is_text(p):
-                found[p] = (cand, size)
+            if sr.st_size >= TRIGGER_MIN_BYTES and _is_text(p):
+                found[p] = (cand, sr.st_size, sr.st_mtime)
         if not found:
             return None
         biggest = max(found, key=lambda p: found[p][1])
         chars = len(content or "")
+        turn = turn_user_msg_id
+        with _lock:
+            new_turn = turn is not None and _state(session_id).turn_id != turn
+        started = _turn_started(turn) if new_turn else None
         with _lock:
             st = _state(session_id)
-            for p, (cand, size) in found.items():
+            if new_turn:
+                st.turn_id, st.turn_started = turn, started
+            for p, (cand, size, mtime) in found.items():
                 fs = st.files.get(p)
                 if fs is None:
                     fs = st.files[p] = FileState(path=p, rel=_rel(p, roots), size=size)
+                if turn is not None and fs.turn_id != turn:
+                    # A new user turn: the earlier verdict was about another request.
+                    fs.turn_id, fs.turn_count = turn, 0
+                    fs.decisions, fs.verdict = 0, ""
+                    fs.count_at_verdict, fs.chars_at_verdict = fs.count, fs.chars
+                if turn is not None and st.turn_started is not None and mtime >= st.turn_started:
+                    fs.written_turn, fs.written = turn, True
+                fs.turn_count += 1
                 fs.size = size
                 fs.count += 1
                 fs.chars += chars
@@ -291,6 +350,8 @@ def observe(
             if st.decisions >= _MAX_PER_SESSION or fs.decisions >= _MAX_PER_FILE:
                 return None
             if _key(fs.rel) in st.delivered:
+                return None
+            if turn is not None and fs.written_turn == turn and fs.turn_count < _CREATED_TURN_ACCESSES:
                 return None
             if fs.decisions == 1:
                 if fs.verdict != "none":
@@ -416,6 +477,13 @@ def build_input(req: Request, fs: FileState, request_text: str, rlm: str) -> str
         f"  {i}. {tool}: {line}" if tool == "bash" else f"  {i}. {line}"
         for i, (tool, line) in enumerate(fs.accesses, 1)
     ]
+    if fs.written:
+        when = (
+            "during this turn"
+            if fs.written_turn is not None and fs.written_turn == fs.turn_id
+            else "in an earlier turn"
+        )
+        out.append(f"This file was written {when} of this session, most likely by the assistant itself.")
     if rlm and fs.rlm_pointed:
         out.append("A truncation notice on an earlier result already named rlm_process.")
     return "\n".join(out)

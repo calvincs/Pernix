@@ -308,3 +308,60 @@ def test_the_input_wording_is_plain(env):
     user = env.client.calls[0]["messages"][1]["content"]
     assert "(1 call," in user
     assert filehint._tokens(122_632) == "31,000" and filehint._tokens(2000) == "500"
+
+
+# Live test follow-up: verdicts are per turn, a file written this turn waits,
+# and `cd dir` / heredoc commands still name their files.
+
+
+def _touch(env, turn, cmd="grep ERROR big.log", n=1):
+    return filehint.observe(env.sid, "bash", {"command": cmd}, "hit\n" * n, env.roots, turn_user_msg_id=turn)
+
+
+def test_a_new_user_turn_gets_a_fresh_decision(env):
+    req = _touch(env, env.uid)
+    assert req is not None
+    assert asyncio.run(filehint.decide(req, env.uid, ["bash"]))["action"] == "none"
+    assert _touch(env, env.uid) is None  # same turn: the none verdict stands
+    uid2 = db.add_message(env.sid, "user", "Now tell the story of that fictional log.")
+    req2 = _touch(env, uid2)
+    assert req2 is not None  # new turn, first new access
+    env.client.reply = TIP
+    assert asyncio.run(filehint.decide(req2, uid2, ["bash"]))["action"] == "tip"
+    assert filehint.take_ready(env.sid, uid2).startswith("[harness hint] big.log")
+    uid3 = db.add_message(env.sid, "user", "And once more.")
+    assert _touch(env, uid3) is None  # one delivered tip per file per session
+
+
+def test_a_file_written_this_turn_waits_for_a_pattern_then_says_so(env):
+    import os
+    import time
+
+    uid2 = db.add_message(env.sid, "user", "Generate a fictional log and check it.")
+    fresh = env.ws / "fresh.log"
+    fresh.write_text("2026-01-01 INFO made up\n" * 6000)
+    os.utime(fresh, (time.time() + 5, time.time() + 5))
+    cmd = "wc -l fresh.log"
+    assert _touch(env, uid2, cmd) is None
+    assert _touch(env, uid2, cmd) is None
+    req = _touch(env, uid2, cmd)
+    assert req is not None  # third access in the writing turn
+    fs = filehint._sessions[env.sid].files[req.path]
+    assert "written during this turn" in filehint.build_input(req, fs, "x", "")
+    filehint._sessions.clear()
+    uid3 = db.add_message(env.sid, "user", "Later turn.")
+    os.utime(fresh, (time.time() - 3600, time.time() - 3600))
+    assert _touch(env, uid3, cmd) is not None  # an older file: first access asks
+
+
+def test_bash_names_resolve_after_cd_and_past_a_heredoc(env):
+    sub = env.ws / "logs"
+    sub.mkdir()
+    (sub / "app.log").write_text("2026-01-01 INFO made up\n" * 6000)
+    req = filehint.observe(env.sid, "bash", {"command": "cd logs\ngrep -c ERROR app.log | sort"}, "3", env.roots)
+    assert req is not None and req.rel == "logs/app.log"
+    filehint._sessions.clear()
+    script = "\n".join(f"a{i}.b{i} = c{i}.d{i}" for i in range(30))
+    cmd = f"python3 - <<'EOF'\n{script}\nEOF\nwc -c logs/app.log"
+    req = filehint.observe(env.sid, "bash", {"command": cmd}, "1", env.roots)
+    assert req is not None and req.rel == "logs/app.log"
