@@ -227,6 +227,8 @@ class SkillRegistry:
         self._disabled_path: Path | None = None  # Set when scan() learns the dir
         self.index = SkillIndex()
         self._lock = threading.RLock()
+        # Disk stamp of the skills dir at the last scan; None until one ran.
+        self._scan_stamp: tuple | None = None
 
     def scan(self, skills_dir: Path | None = None) -> int:
         """Scan filesystem for skills, parsing L1 frontmatter only.
@@ -241,6 +243,9 @@ class SkillRegistry:
         skills_dir = skills_dir.resolve()
         count = 0
         with self._lock:
+            # Stamped before reading, so a change made during the scan
+            # still counts as new on the next check.
+            self._scan_stamp = self._disk_stamp(skills_dir)
             skills, invalid, cache = {}, {}, {}
             for skill_dir in sorted(skills_dir.iterdir()) if skills_dir.is_dir() else []:
                 if not skill_dir.is_dir() or skill_dir.name.startswith((".", "_")):
@@ -320,6 +325,38 @@ class SkillRegistry:
     def rescan(self, skills_dir: Path | None = None) -> int:
         """Re-scan skills directory (after new skills added). Thread-safe."""
         return self.scan(skills_dir)
+
+    @staticmethod
+    def _disk_stamp(skills_dir: Path) -> tuple:
+        """What a scan would read: the dir listing plus each SKILL.md's
+        mtime and size. Editing a SKILL.md in place leaves the dir's own
+        mtime alone, so the files are stamped too. A few stats per skill."""
+        try:
+            stamps = [skills_dir.stat().st_mtime_ns]
+            for d in sorted(skills_dir.iterdir()):
+                try:
+                    st = (d / "SKILL.md").stat()
+                    stamps.append((d.name, st.st_mtime_ns, st.st_size))
+                except OSError:
+                    stamps.append((d.name, None))
+            return tuple(stamps)
+        except OSError:
+            return ()
+
+    def rescan_if_changed(self) -> bool:
+        """Rescan when the skills dir changed on disk since the last scan:
+        a skill added, removed or edited by hand (no restart, no UI visit).
+        Returns whether a rescan ran. Never raises."""
+        try:
+            if self._skills_dir is None or self._scan_stamp is None:
+                return False
+            if self._disk_stamp(self._skills_dir) == self._scan_stamp:
+                return False
+            self.scan(self._skills_dir)
+            return True
+        except Exception as e:
+            logger.warning("Skill rescan check failed: %s", e)
+            return False
 
     # --- Enable/Disable -----------------------------------------------------
 
@@ -526,6 +563,7 @@ class SkillRegistry:
         Disabled skills are excluded by default. Pass ``include_disabled=True``
         for the Explorer UI to surface toggled-off skills with their flag.
         """
+        self.rescan_if_changed()
         exclude = set() if include_disabled else self._disabled
         return self.index.search(query, limit=limit, exclude=exclude)
 
