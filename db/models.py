@@ -1216,11 +1216,11 @@ def delete_session(session_id: str) -> None:
                 pass  # database older than the goal tables
         # The scout delivery and gate logs (v55) quote memory text shown to
         # the session; they go with it.
-        for table in ("scout_deliveries", "scout_gate_shadow"):
+        for table in ("scout_deliveries", "scout_gate_shadow", "scout_file_verdicts"):
             try:
                 conn.execute(f"DELETE FROM {table} WHERE session_id = ?", (session_id,))
             except sqlite3.OperationalError:
-                pass  # pre-v55 database
+                pass  # database older than the table (v55, v57)
         conn.execute("DELETE FROM sessions WHERE id = ?", (session_id,))
 
 
@@ -5573,3 +5573,129 @@ def turn_assistant_texts(session_id: str, after_msg_id: int, limit: int = 400) -
         return [f"{r['content'] or ''}\n{r['tool_calls'] or ''}" for r in rows]
     except sqlite3.Error:
         return []
+
+
+# ---------------------------------------------------------------------------
+# Large-file tip verdicts (v57)
+# ---------------------------------------------------------------------------
+
+_FILE_VERDICT_COLUMNS = frozenset(
+    "turn_user_msg_id rel_path size_bytes mtime line_count ext written_this_turn access_count chars_returned "
+    "access_lines signature rlm_reach model status action way tip why latency_ms slot_wait_ms delivered_at "
+    "delivery_id dropped_reason post_accesses post_chars followed followed_way".split()
+)
+
+
+def log_scout_file_verdict(session_id: str, row: dict) -> int | None:
+    """One row per large-file decision, skip or cached verdict. Unknown keys
+    are ignored. Never raises; returns the row id."""
+    if not session_id:
+        return None
+    cols = [k for k in row if k in _FILE_VERDICT_COLUMNS]
+    vals = [json.dumps(row[k]) if k == "access_lines" and not isinstance(row[k], str) else row[k] for k in cols]
+    try:
+        with connect_sessions() as conn:
+            cur = conn.execute(
+                f"INSERT INTO scout_file_verdicts (session_id, {', '.join(cols)}) "
+                f"VALUES (?, {', '.join('?' * len(cols))})",
+                (session_id, *vals),
+            )
+            return int(cur.lastrowid)
+    except sqlite3.Error as e:
+        logger.debug("scout file verdict log failed for %s: %s", session_id, e)
+        return None
+
+
+def update_scout_file_verdict(row_id: int | None, **fields) -> None:
+    """Set columns on one verdict row. Never raises."""
+    cols = [k for k in fields if k in _FILE_VERDICT_COLUMNS]
+    if not row_id or not cols:
+        return
+    try:
+        with connect_sessions() as conn:
+            conn.execute(
+                f"UPDATE scout_file_verdicts SET {', '.join(f'{c} = ?' for c in cols)} WHERE id = ?",
+                (*(fields[c] for c in cols), int(row_id)),
+            )
+    except sqlite3.Error as e:
+        logger.debug("scout file verdict update failed for %s: %s", row_id, e)
+
+
+def scout_file_verdict_rows(session_id: str, limit: int = 500) -> list[dict]:
+    """The session's newest verdict rows, oldest first."""
+    try:
+        with connect_sessions() as conn:
+            rows = conn.execute(
+                "SELECT * FROM (SELECT * FROM scout_file_verdicts WHERE session_id = ? ORDER BY id DESC LIMIT ?) "
+                "ORDER BY id",
+                (session_id, int(limit)),
+            ).fetchall()
+        return [dict(r) for r in rows]
+    except sqlite3.Error:
+        return []
+
+
+def log_scout_delivery(session_id: str, turn_user_msg_id: int | None, entry_key: str, channel: str, content: str):
+    """One scout_deliveries row; returns its id. Never raises."""
+    try:
+        with connect_sessions() as conn:
+            cur = conn.execute(
+                """INSERT INTO scout_deliveries (session_id, turn_user_msg_id, entry_key, score, channel, content)
+                   VALUES (?, ?, ?, NULL, ?, ?)""",
+                (session_id, turn_user_msg_id, entry_key, channel, content),
+            )
+            return int(cur.lastrowid)
+    except sqlite3.Error as e:
+        logger.debug("scout delivery log failed for %s: %s", session_id, e)
+        return None
+
+
+def _prune_scout_table(table: str, max_age_days: int, keep_per_session: int) -> int:
+    """Retention like prune_state_log: rows older than max_age_days go, but
+    the newest keep_per_session rows per session stay; rows of a session that
+    no longer exists go regardless."""
+    import time
+
+    cutoff = time.strftime("%Y-%m-%dT%H:%M:%S+00:00", time.gmtime(time.time() - max_age_days * 86400))
+    try:
+        with connect_sessions() as conn:
+            rows = conn.execute(
+                f"""SELECT session_id,
+                          COALESCE(
+                              (SELECT id FROM {table} s2 WHERE s2.session_id = s1.session_id
+                               ORDER BY id DESC LIMIT 1 OFFSET ?),
+                              0) AS keep_floor
+                   FROM (SELECT DISTINCT session_id FROM {table}) s1""",
+                # The keep-th newest id: rows below it are past the floor.
+                (max(0, keep_per_session - 1),),
+            ).fetchall()
+            total = 0
+            for r in rows:
+                floor = int(r["keep_floor"])
+                if floor == 0:
+                    cur = conn.execute(
+                        f"DELETE FROM {table} WHERE session_id = ? AND created_at < ?", (r["session_id"], cutoff)
+                    )
+                else:
+                    cur = conn.execute(
+                        f"DELETE FROM {table} WHERE session_id = ? AND id < ? AND created_at < ?",
+                        (r["session_id"], floor, cutoff),
+                    )
+                total += cur.rowcount
+            total += conn.execute(f"DELETE FROM {table} WHERE session_id NOT IN (SELECT id FROM sessions)").rowcount
+            return total
+    except sqlite3.OperationalError as e:
+        logger.debug("prune of %s failed: %s", table, e)
+        return 0
+
+
+def prune_scout_file_verdicts(max_age_days: int = 30, keep_per_session: int = 500) -> int:
+    return _prune_scout_table("scout_file_verdicts", max_age_days, keep_per_session)
+
+
+def prune_scout_deliveries(max_age_days: int = 30, keep_per_session: int = 500) -> int:
+    return _prune_scout_table("scout_deliveries", max_age_days, keep_per_session)
+
+
+def prune_scout_gate_shadow(max_age_days: int = 30, keep_per_session: int = 500) -> int:
+    return _prune_scout_table("scout_gate_shadow", max_age_days, keep_per_session)

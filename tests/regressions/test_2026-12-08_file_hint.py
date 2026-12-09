@@ -4,8 +4,10 @@ The old hint fired only when file_read returned 60k+ chars and always named
 rlm_process. Now a stat-only trigger notices that a tool call named a large
 workspace text file, a small background call on the local model decides
 tip / no tip from the user's request, the file facts and the access
-pattern, and a tip rides on the NEXT tool result with no other hint. Once
-per file per session, logged in scout_deliveries (channel hint).
+pattern, and a tip rides on the NEXT tool result with no other hint. At
+most once per file per turn, logged in scout_deliveries (channel hint).
+2026-12-09: every observe here carries the turn id; a call without one never
+starts a decision (tests/regressions/test_2026-12-09_file_hint_long_sessions.py).
 """
 
 from __future__ import annotations
@@ -72,7 +74,9 @@ def env(tmp_path, monkeypatch):
 
 
 def _grep(env, n=1):
-    return filehint.observe(env.sid, "bash", {"command": "grep ERROR big.log"}, "hit\n" * n, env.roots)
+    return filehint.observe(
+        env.sid, "bash", {"command": "grep ERROR big.log"}, "hit\n" * n, env.roots, turn_user_msg_id=env.uid
+    )
 
 
 def _decide(env, req):
@@ -85,7 +89,7 @@ def _decide(env, req):
 def test_trigger_needs_a_large_text_file_in_the_workspace_named_by_the_call(env):
     assert _grep(env) is not None
     filehint._sessions.clear()
-    obs = lambda tool, args: filehint.observe(env.sid, tool, args, "", env.roots)  # noqa: E731
+    obs = lambda tool, args: filehint.observe(env.sid, tool, args, "", env.roots, turn_user_msg_id=env.uid)  # noqa
     assert obs("bash", {"command": "grep ERROR small.log"}) is None
     assert obs("bash", {"command": "file pic.png"}) is None
     assert obs("bash", {"command": "head blob.txt"}) is None
@@ -109,12 +113,14 @@ def test_a_none_verdict_parks_nothing_and_asks_again_only_after_a_new_pattern(en
     assert _grep(env) is None
     for _ in range(2):
         assert _grep(env) is None
-    req2 = _grep(env)
-    assert req2 is not None
-    _decide(env, req2)
-    for _ in range(10):
-        assert _grep(env, n=5000) is None
-    assert len(env.client.calls) == 2
+    # The new pattern is still the same evidence (file, request, way): the
+    # stored none is reused without a model call (2026-12-09).
+    assert _grep(env) is None
+    req2 = filehint.observe(
+        env.sid, "file_read", {"path": "big.log", "offset": 10, "limit": 50}, "w", env.roots, turn_user_msg_id=env.uid
+    )
+    assert req2 is None  # two decisions per file per turn
+    assert len(env.client.calls) == 1
 
 
 # 3. tip verdict -----------------------------------------------------------
@@ -132,7 +138,7 @@ def test_a_tip_rides_on_the_next_result_once_and_is_logged(env):
     assert filehint.take_ready(env.sid, env.uid) == ""
     assert _grep(env) is None
     filehint.drop_session(env.sid)
-    assert _grep(env) is None  # read back from the db
+    assert _grep(env) is None  # read back from the db: once per turn
     assert filehint.hint_delivered(env.sid, env.ws / "big.log", env.roots)
 
 
@@ -169,6 +175,7 @@ def test_busy_is_not_counted_and_paid_is_skipped(env, monkeypatch):
     assert _decide(env, req)["status"] == "skipped: busy"
     assert env.client.calls == []
     assert filehint._sessions[env.sid].decisions == 0
+    filehint._sessions[env.sid].cooloff_until = 0  # past the cool-off
     assert _grep(env) is not None
     env.client.free = True
     monkeypatch.setattr("core.llm.pricing.is_paid", lambda model, provider="": True)
@@ -295,11 +302,19 @@ def test_signal_12_stays_quiet_after_a_delivered_tip(tmp_path, monkeypatch):
 
 def test_a_second_decision_needs_growth_since_the_verdict(env):
     size = (env.ws / "big.log").stat().st_size
-    whole = filehint.observe(env.sid, "file_read", {"path": "big.log"}, "x" * size, env.roots)
+    whole = filehint.observe(env.sid, "file_read", {"path": "big.log"}, "x" * size, env.roots, turn_user_msg_id=env.uid)
     assert whole is not None
     _decide(env, whole)
     assert _grep(env) is None  # half the file was returned BEFORE the verdict
-    req = filehint.observe(env.sid, "file_read", {"path": "big.log"}, "x" * (size // 2 + 1), env.roots)
+    # A window is a different way than the whole read the none was about.
+    req = filehint.observe(
+        env.sid,
+        "file_read",
+        {"path": "big.log", "limit": 9000},
+        "x" * (size // 2 + 1),
+        env.roots,
+        turn_user_msg_id=env.uid,
+    )
     assert req is not None
 
 
@@ -329,8 +344,9 @@ def test_a_new_user_turn_gets_a_fresh_decision(env):
     env.client.reply = TIP
     assert asyncio.run(filehint.decide(req2, uid2, ["bash"]))["action"] == "tip"
     assert filehint.take_ready(env.sid, uid2).startswith("[harness hint] big.log")
+    assert _touch(env, uid2) is None  # one tip per file per turn
     uid3 = db.add_message(env.sid, "user", "And once more.")
-    assert _touch(env, uid3) is None  # one delivered tip per file per session
+    assert _touch(env, uid3) is not None  # a new request is new evidence (2026-12-09)
 
 
 def test_a_file_written_this_turn_waits_for_a_pattern_then_says_so(env):
@@ -355,13 +371,19 @@ def test_a_file_written_this_turn_waits_for_a_pattern_then_says_so(env):
 
 
 def test_bash_names_resolve_after_cd_and_past_a_heredoc(env):
+    import os
+    import time
+
     sub = env.ws / "logs"
     sub.mkdir()
     (sub / "app.log").write_text("2026-01-01 INFO made up\n" * 6000)
-    req = filehint.observe(env.sid, "bash", {"command": "cd logs\ngrep -c ERROR app.log | sort"}, "3", env.roots)
+    os.utime(sub / "app.log", (time.time() - 3600, time.time() - 3600))  # not written this turn
+    req = filehint.observe(
+        env.sid, "bash", {"command": "cd logs\ngrep -c ERROR app.log | sort"}, "3", env.roots, turn_user_msg_id=env.uid
+    )
     assert req is not None and req.rel == "logs/app.log"
     filehint._sessions.clear()
     script = "\n".join(f"a{i}.b{i} = c{i}.d{i}" for i in range(30))
     cmd = f"python3 - <<'EOF'\n{script}\nEOF\nwc -c logs/app.log"
-    req = filehint.observe(env.sid, "bash", {"command": cmd}, "1", env.roots)
+    req = filehint.observe(env.sid, "bash", {"command": cmd}, "1", env.roots, turn_user_msg_id=env.uid)
     assert req is not None and req.rel == "logs/app.log"

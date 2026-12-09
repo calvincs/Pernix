@@ -133,6 +133,9 @@ def close_turn(
     )
     if turn_user_msg_id:
         mark_delivery_use(session_id, int(turn_user_msg_id))
+        from core.scout import filehint
+
+        filehint.close_turn(session_id, int(turn_user_msg_id))
     return result
 
 

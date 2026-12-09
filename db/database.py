@@ -1544,6 +1544,49 @@ MIGRATIONS: list[tuple[int, str, list[str]]] = [
             "ALTER TABLE scout_gate_shadow ADD COLUMN fallback TEXT",
         ],
     ),
+    (
+        57,
+        "large-file tip verdicts: one row per decision, skip, cached verdict and delivery",
+        [
+            # The request text is never stored: only its hash, inside signature.
+            """CREATE TABLE IF NOT EXISTS scout_file_verdicts (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                session_id TEXT NOT NULL,
+                turn_user_msg_id INTEGER,
+                created_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%S+00:00','now')),
+                rel_path TEXT NOT NULL,
+                size_bytes INTEGER,
+                mtime REAL,
+                line_count INTEGER,
+                ext TEXT,
+                written_this_turn INTEGER,
+                access_count INTEGER,
+                chars_returned INTEGER,
+                access_lines TEXT,
+                signature TEXT,
+                rlm_reach TEXT,
+                model TEXT,
+                status TEXT NOT NULL,
+                action TEXT,
+                way TEXT,
+                tip TEXT,
+                why TEXT,
+                latency_ms INTEGER,
+                slot_wait_ms INTEGER,
+                delivered_at TEXT,
+                delivery_id INTEGER,
+                dropped_reason TEXT,
+                post_accesses INTEGER,
+                post_chars INTEGER,
+                followed INTEGER,
+                followed_way TEXT
+            )""",
+            "CREATE INDEX IF NOT EXISTS idx_scout_file_verdicts_turn "
+            "ON scout_file_verdicts(session_id, turn_user_msg_id)",
+            "CREATE INDEX IF NOT EXISTS idx_scout_file_verdicts_file "
+            "ON scout_file_verdicts(session_id, rel_path, id)",
+        ],
+    ),
 ]
 
 

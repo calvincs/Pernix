@@ -341,6 +341,12 @@ class LLMClient:
         sem = self.router.get_semaphore(provider)
         return sem.available > 0
 
+    def available_slots(self, model: str = "") -> int:
+        """Free semaphore slots of the provider for this model."""
+        model = model or settings.llm_model
+        provider = self.router.get_provider(model)
+        return int(self.router.get_semaphore(provider).available)
+
     async def populate_registry(self) -> None:
         """Populate the model registry from provider APIs."""
         await self.router.populate_registry()

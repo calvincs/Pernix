@@ -459,10 +459,15 @@ class MaintenanceRunner:
             token_usage = db.prune_orphaned_token_usage(max_age_days=retention_days) if retention_days > 0 else 0
             messages = db.prune_old_session_messages(max_age_days=7)
             questions = db.prune_old_questions(max_age_days=7)
+            scout = (
+                db.prune_scout_file_verdicts(max_age_days=30, keep_per_session=500)
+                + db.prune_scout_deliveries(max_age_days=30, keep_per_session=500)
+                + db.prune_scout_gate_shadow(max_age_days=30, keep_per_session=500)
+            )
             # This tier runs even with snooze disabled — same reason the cron
             # cleanup lives here too.
             retention.prune_notifications()
-        return f"{token_usage} token-usage, {messages} session-message, {questions} question rows pruned"
+        return f"{token_usage} token-usage, {messages} session-message, {questions} question, {scout} scout-log rows pruned"
 
     def _duty_workspace_hygiene(self) -> str:
         from core.retention import workspace_hygiene
