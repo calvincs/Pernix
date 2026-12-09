@@ -246,26 +246,58 @@ def test_cap_words_keeps_the_approach_line():
     assert len(out.split()) <= plan_mod.PLAN_MAX_WORDS + 1 and out.endswith("Approach: do it.")
 
 
-def test_the_plan_prompt_has_the_privacy_rule_and_material_skips_health(env):
-    assert "health and financial" in plan_mod.PLAN_SYSTEM_PROMPT
+def test_the_plan_prompt_has_a_relevance_rule_and_no_category_filter(env):
+    # Owner change: no health/finance ban; relevance decides.
+    assert "only facts this message needs" in plan_mod.PLAN_SYSTEM_PROMPT
+    assert "health" not in plan_mod.PLAN_SYSTEM_PROMPT.lower()
     env.store.results = [_hit("user.health", 5, 5.0, "MTHFR"), _hit("pernix.infra", 1, 4.0, "port 7443")]
     m = plan_mod.gather_material("s-x", "plan the deploy", "deploy")
-    assert [h[1] for h in m["hits"]] == ["pernix.infra"]
-    m = plan_mod.gather_material("s-x", "what about my health plan", "health")
-    assert "user.health" in [h[1] for h in m["hits"]]
+    assert [h[1] for h in m["hits"]] == ["user.health", "pernix.infra"]
 
 
-@pytest.mark.parametrize("text", ["how are you", "hey, how are you doing today?", "good morning!", "thanks so much"])
-def test_small_talk_on_turn_one_keeps_the_llm_scout_for_later(text, monkeypatch):
+def _turn_one(env, monkeypatch, reply, message="hey, how are you doing today?"):
+    """An unscouted session's typed turn: the gate decides before the LLM scout."""
+    env.client.reply = reply
+    called = []
+
+    async def llm(*a, **k):
+        called.append(1)
+        return ScoutReport(approach_guidance="plan", scout_model="m")
+
+    monkeypatch.setattr(runner, "_run_scout_llm", llm)
+    monkeypatch.setattr(runner, "_validate_report", lambda r, *a, **k: r)
     monkeypatch.setattr("config.settings.scout_enabled", True)
-    monkeypatch.setattr("config.settings.scout_first_turn_only", True)
-    assert runner.is_small_talk(text)
-    assert runner.should_bypass_scout(text, 1, scouted_before=False)
+    sid = db.create_session()
+    uid = db.add_message(sid, "user", message)
+    brief = SessionBrief(session_id=sid, turn_count=1)
+    rep = asyncio.run(runner._run_scout_core(sid, message, brief, gate_ctx={"turn_user_msg_id": uid}))
+    return sid, rep, called
 
 
-@pytest.mark.parametrize("text", ["how are you configured for docker", "hey can you fetch https://x.org", "hi, 2+2?"])
-def test_a_real_task_is_not_small_talk(text):
-    assert not runner.is_small_talk(text)
+def test_turn_one_small_talk_keeps_the_llm_scout_for_later(env, monkeypatch):
+    sid, rep, called = _turn_one(env, monkeypatch, '{"mode": "none", "query": "", "why": "greeting"}')
+    assert called == [] and rep.from_fallback and rep.fallback_reason == "no_llm"
+    assert rep.gate["path"] == "none"
+    assert not db.session_has_llm_scout(sid)
+    row = db.scout_gate_shadow_rows(sid)[-1]
+    assert (row["run_mode"], row["path"]) == ("live", "none")
+
+
+@pytest.mark.parametrize(
+    "reply", ['{"mode": "recall", "query": "deploy", "why": "task"}', '{"mode": "plan", "query": "x", "why": "w"}']
+)
+def test_a_real_task_runs_the_full_scout(env, monkeypatch, reply):
+    _, rep, called = _turn_one(env, monkeypatch, reply, "deploy the zephyr service to the lab box")
+    assert called and not rep.from_fallback
+
+
+def test_a_gate_failure_on_turn_one_runs_the_full_scout(env, monkeypatch):
+    sid, rep, called = _turn_one(env, monkeypatch, "not json")
+    assert called and db.scout_gate_shadow_rows(sid)[-1]["fallback"] == "parse_error"
+
+
+def test_the_small_talk_word_list_is_gone():
+    assert not hasattr(runner, "is_small_talk")
 
 
 # Phase 3 -------------------------------------------------------------------
@@ -347,3 +379,56 @@ def test_the_agent_appends_the_hint_after_the_error_hint():
     src = (Path(__file__).resolve().parents[2] / "core/agent.py").read_text()
     assert src.index("_lessons.error_hint,") < src.index("_scout_hints.tool_hint,")
     assert "_scout_plan.deliver_late_plan" in src
+
+
+# Owner follow-up: the gate judges short messages too ------------------------
+
+
+def test_a_short_turn_one_message_reaches_the_gate(env, monkeypatch):
+    sid, rep, called = _turn_one(env, monkeypatch, '{"mode": "none", "query": "", "why": "greeting"}', "hi")
+    assert called == [] and len(env.client.calls) == 1 and rep.gate["path"] == "none"
+
+
+def test_without_the_live_gate_a_short_turn_one_is_still_skipped(monkeypatch):
+    monkeypatch.setattr("config.settings.scout_enabled", True)
+    monkeypatch.setattr("config.settings.scout_first_turn_only", True)
+    assert runner.should_bypass_scout("hi", 1, False)
+    assert not runner.should_bypass_scout("hi", 1, False, True)
+
+
+@pytest.mark.parametrize("msg", ["yes", "thanks", "ship today?"])
+def test_short_later_turns_go_to_the_gate_and_its_recall_stands(env, msg):
+    sid, uid = _session()
+    rep = _plan(sid, uid, msg)
+    assert len(env.client.calls) == 1
+    assert env.store.queries == ["zephyr port"] and "7443" in rep.memory_context
+
+
+def test_the_bare_ack_rule_applies_only_on_the_fallback_path(env):
+    env.client.reply = "garbage"
+    sid, uid = _session()
+    rep = _plan(sid, uid, "yes")
+    assert rep.gate["path"] == "phase0" and env.store.queries == [] and rep.memory_context == ""
+
+
+def test_a_full_scout_after_a_gate_decision_carries_the_gate_fields(env, monkeypatch):
+    env.client.reply = '{"mode": "recall", "query": "deploy", "why": "task"}'
+
+    async def llm(*a, **k):
+        return ScoutReport(approach_guidance="plan", scout_model="m")
+
+    monkeypatch.setattr(runner, "_run_scout_llm", llm)
+    monkeypatch.setattr(runner, "_validate_report", lambda r, *a, **k: r)
+    monkeypatch.setattr("config.settings.scout_enabled", True)
+    sid = db.create_session()
+    uid = db.add_message(sid, "user", "deploy it")
+    rep = asyncio.run(
+        runner.run_scout(
+            sid, "deploy it", SessionBrief(session_id=sid, turn_count=1), gate_ctx={"turn_user_msg_id": uid}
+        )
+    )
+    assert not rep.from_fallback
+    assert rep.gate["full_scout"] is True and rep.gate["path"] == "recall" and rep.gate["why"] == "task"
+    from sessions.manager import _gate_event
+
+    assert _gate_event(rep.gate)["full_scout"] is True
