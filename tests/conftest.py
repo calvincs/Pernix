@@ -41,6 +41,9 @@ def isolate_data(tmp_path, monkeypatch):
     # The local-server outage window waits up to 90 s with real sleeps; tests
     # of it turn it on themselves with patched clocks.
     monkeypatch.setattr("config.settings.local_llm_retry_window_s", 0)
+    # Background embedding of new memory entries would send a test's fake
+    # model name to the network; its own tests turn it on.
+    monkeypatch.setattr("core.memory.embed_soon._ENABLED", False)
     monkeypatch.setattr("config.settings.db_path", str(tmp_path / "sessions.db"))
     monkeypatch.setattr("config.settings.workspace_dir", str(tmp_path / "workspace"))
     monkeypatch.setattr("config.settings.memory_dir", str(tmp_path / "memories"))
