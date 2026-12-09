@@ -2242,6 +2242,16 @@ async def run_agent(
         if _gate_action == "break":
             break
 
+        # A scout plan that missed the turn's start (plan mode, core/scout/
+        # plan.py) joins here, at a round boundary, as an injected harness
+        # row: never a turn root, never a user turn.
+        try:
+            from core.scout import plan as _scout_plan
+
+            await asyncio.to_thread(_scout_plan.deliver_late_plan, session_id, _turn_user_msg_id)
+        except Exception:
+            logger.debug("late scout plan delivery failed", exc_info=True)
+
         # --- Round-budget renewal, decided BEFORE the terminal round ---
         # The next round is this window's tools-disabled synthesis round. If
         # an authorized renewal is still available, spend it here. The branch
@@ -3743,6 +3753,25 @@ async def _record_round_results(
                 result.content,
                 nudges_fired,
                 session_id=getattr(session, "session_id", ""),
+            )
+            if _hint:
+                stored_content = stored_content + "\n\n" + _hint
+        else:
+            _hint = ""
+        # Mid-turn scout hints (core/scout/hints.py): a lesson on the host or
+        # command this call names, rlm_process for a large read, a skill for
+        # an install/build. One per result, once per session per entry.
+        if not _hint:
+            from core.scout import hints as _scout_hints
+
+            _hint = await asyncio.to_thread(
+                _scout_hints.tool_hint,
+                getattr(session, "session_id", ""),
+                result.tool_name,
+                _args,
+                result.content,
+                failed=_failed,
+                turn_user_msg_id=getattr(session, "current_turn_user_msg_id", None),
             )
             if _hint:
                 stored_content = stored_content + "\n\n" + _hint
