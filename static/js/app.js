@@ -4716,10 +4716,12 @@ function handleEvent(event) {
         const latency = event.latency_ms >= 1000
             ? `${(event.latency_ms / 1000).toFixed(1)}s`
             : `${event.latency_ms}ms`;
-        updateStatus(`Scout: ${count} tools${cache} · ${latency}`);
+        // A quick plan carries no tool list (the session's tools are fixed).
+        const what = count ? `${count} tools${cache}` : (source || 'no tools');
+        updateStatus(`Scout: ${what} · ${latency}`);
         renderScoutReport(event);
         _scoutContainer = null;
-        if (state.sid) updateSessionActivity(state.sid, `scout: ${count} tools`);
+        if (state.sid) updateSessionActivity(state.sid, count ? `scout: ${count} tools` : `scout: ${source || 'done'}`);
         // Show model switch indicator if scout routed to a different model
         if (event.model && event.model !== state.model) {
             const mEl = document.getElementById('status-model');
@@ -6681,7 +6683,9 @@ function renderScoutReport(event) {
     const ms = event.latency_ms || 0;
     const source = scoutSourceLabel(event);
     const cache = source ? ` ${source}` : '';
-    const headerText = `scout — ${count} tools, ${ms}ms${cache}`;
+    const headerText = count
+        ? `scout — ${count} tools, ${ms}ms${cache}`
+        : `scout — ${ms}ms${cache}`;
 
     const header = el('div', { class: 'scout-activity-header' }, [
         el('span', { class: 'scout-toggle' }, [icon('chevron-down', { size: 10 })]),

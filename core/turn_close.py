@@ -131,7 +131,50 @@ def close_turn(
         outcome_source="gate",
         metrics_root_msg_id=metrics_root_msg_id,
     )
+    if turn_user_msg_id:
+        mark_delivery_use(session_id, int(turn_user_msg_id))
     return result
+
+
+# Share of an entry's distinctive words the turn's replies must reuse before
+# the delivery counts as used. Word overlap, not proof: a relative signal.
+USED_OVERLAP = 0.3
+_STOPWORDS = frozenset(
+    "that this with from have were been their there which about would could should into when what where "
+    "them then than they your will also only some more most other such each just like over very after "
+    "before because these those does done make made using used uses user session provenance msgs agent "
+    "assertion tool verified result cited".split()
+)
+
+
+def _distinctive_tokens(text: str) -> set[str]:
+    from core.memory.dedup import content_tokens
+
+    body = "\n".join(line for line in (text or "").splitlines() if not line.startswith("[Provenance:"))
+    return {t for t in content_tokens(body) if len(t) >= 4 and t not in _STOPWORDS and not t.isdigit()}
+
+
+def mark_delivery_use(session_id: str, turn_user_msg_id: int) -> int:
+    """Stamp overlap/used on this turn's scout delivery rows. Never raises;
+    returns rows marked."""
+    try:
+        rows = db.scout_deliveries_for_turn(session_id, turn_user_msg_id)
+        rows = [r for r in rows if (r.get("content") or "").strip()]
+        if not rows:
+            return 0
+        turn_tokens = _distinctive_tokens("\n".join(db.turn_assistant_texts(session_id, turn_user_msg_id)))
+        marked = 0
+        for r in rows:
+            entry_tokens = _distinctive_tokens(r["content"])
+            if not entry_tokens:
+                continue
+            overlap = len(entry_tokens & turn_tokens) / len(entry_tokens)
+            db.mark_scout_delivery_use(r["id"], round(overlap, 3), overlap >= USED_OVERLAP)
+            marked += 1
+        return marked
+    except Exception as e:
+        logger.debug("scout delivery mark failed for %s: %s", session_id, e)
+        return 0
 
 
 def write_post_mortem(

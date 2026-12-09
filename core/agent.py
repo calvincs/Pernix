@@ -2198,6 +2198,8 @@ async def run_agent(
     _last_context_tokens: int | None = None
     _round_prompt_tokens = 0
     _round_cache_read = 0
+    # One agent.turn_cold line per turn, on its first answered call.
+    _turn_cold_logged = False
 
     # Surface RLM runs that ended after their turn died. A cancel or budget
     # teardown abandons the in-flight rlm_process dispatch, so the engine's
@@ -2543,6 +2545,19 @@ async def run_agent(
 
             _tokens_mod.observe_ratio(effective_model, _last_context_tokens or 0, _round_prompt_tokens)
         _round_cache_read = outcome.usage.cache_read_tokens if outcome.usage else 0
+        if not _turn_cold_logged and outcome.usage:
+            # The prompt tokens the provider could not serve from its cache
+            # on the turn's first answered call: the cost of the turn
+            # boundary (thinking dropped, prior tool rows stubbed).
+            _turn_cold_logged = True
+            logger.info(
+                "agent.turn_cold session=%s cold_tokens=%d prompt_tokens=%d cache_read=%d cause=%s",
+                session_id,
+                max(0, _round_prompt_tokens - _round_cache_read),
+                _round_prompt_tokens,
+                _round_cache_read,
+                "failover" if _failed_over_this_round else "turn_boundary",
+            )
 
         if outcome.context_overflow is not None:
             # The provider rejected the request as too long. Compact and

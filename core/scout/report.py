@@ -198,6 +198,9 @@ class ScoutReport:
     # skipped on purpose) or "degraded" (scout ran and produced nothing usable).
     # Only the latter is worth warning the agent about.
     fallback_reason: str = ""
+    # Entries this briefing showed, for the delivery log (one dict each:
+    # entry_key, score, channel, content). Never rendered.
+    delivered: list = field(default_factory=list)
 
     def to_system_prompt_section(self) -> str:
         """Format as text for injection into the main agent's system prompt.

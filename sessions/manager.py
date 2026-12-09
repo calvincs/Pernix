@@ -694,6 +694,22 @@ def kill_session_processes(session, *, kill_after: float = 3.0) -> int:
     return len(procs)
 
 
+def _log_scout_deliveries(session: AgentSession, scout_report) -> None:
+    """One delivery-log row per entry the turn briefing shows. Not for an
+    incognito session. Never raises."""
+    rows = list(getattr(scout_report, "delivered", None) or [])
+    if not rows:
+        return
+    try:
+        from core import incognito
+
+        if incognito.is_incognito(session.session_id):
+            return
+        db.log_scout_deliveries(session.session_id, session.current_turn_user_msg_id, rows)
+    except Exception as e:
+        logger.debug("scout delivery log skipped for %s: %s", session.session_id[:12], e)
+
+
 class SessionManager:
     """Manages in-memory session state and routes prompts to the agent loop."""
 
@@ -3339,6 +3355,7 @@ class SessionManager:
                 is_retry=is_retry,
             )
             session.last_scout_report = scout_report
+            await asyncio.to_thread(_log_scout_deliveries, session, scout_report)
 
         # Scheduled-job allow-list (C1): drop recommendations the schema will
         # mechanically refuse anyway, so the plan the agent reads and the tool

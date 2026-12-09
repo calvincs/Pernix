@@ -222,9 +222,13 @@ async def test_a_later_turn_makes_no_llm_call_and_shows_no_degraded_notice(monke
 
 
 def test_a_later_turn_keeps_the_graders_strategy(monkeypatch):
+    # Since 2026-12-08 the [APPROACH] copy is kept only where no turn ledger
+    # carries the verdict: workers.
     monkeypatch.setattr(runner, "_prior_turn_verdict_block", lambda sid: "[PRIOR TURN GRADED RETRY] strategy: x")
 
-    report = runner._build_fallback_report("q", SessionBrief(session_id="s"), reason="no_llm", session_id="s")
+    report = runner._build_fallback_report(
+        "q", SessionBrief(session_id="s", session_type="worker"), reason="no_llm", session_id="s"
+    )
 
     assert "strategy: x" in report.to_system_prompt_section()
 

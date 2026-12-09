@@ -509,6 +509,76 @@ def capability_line(max_chars: int = 220) -> str:
 # ── known-pitfalls block ────────────────────────────────────────────────
 
 
+def pitfall_candidates(message: str, limit: int = 5) -> list:
+    """Lesson search hits for a task text, best first (no floor, no render).
+
+    Split from pitfalls_block so the scout can run this search beside its
+    memory recall and drop a lesson that is the same entry as a memory hit
+    before the block is rendered."""
+    if not settings.lesson_pitfalls_enabled or not (message or "").strip():
+        return []
+    try:
+        from core.memory.store import get_memory_store
+
+        store = get_memory_store()
+        if not store:
+            return []
+        # Task text only. Appending the planned tool names pulled generic
+        # tool-usage lessons ("http_get returns full sqlite.org pages") over
+        # the relevant one on the box; tool-specific failures are the error
+        # hint's job, keyed on the error itself.
+        return list(store.search_lessons((message or "")[:600], limit=limit, _track_hits=False))
+    except Exception as e:
+        logger.debug("pitfalls lessons failed: %s", e)
+        return []
+
+
+def render_pitfalls(
+    candidates: list,
+    *,
+    session_id: str = "",
+    max_chars: int = 600,
+    exclude: set[str] | None = None,
+    shown: list | None = None,
+) -> str:
+    """The [KNOWN PITFALLS] block from pitfall_candidates hits, or "".
+
+    exclude: "file@epoch" keys already shown elsewhere in the briefing (a
+    memory hit); such a lesson is left out. shown, when given, receives one
+    dict per lesson rendered (entry_key, score, content)."""
+    if not settings.lesson_pitfalls_enabled:
+        return ""
+    header = "[KNOWN PITFALLS — from past tool failures; check before you act]"
+    cap = capability_line()
+    budget = max_chars - len(header) - (len(cap) + 3 if cap else 0)
+    lines: list[str] = []
+    covered: set[str] = set()
+    for r in candidates or []:
+        if r.score < 1.0 or len(lines) >= 3:  # the documented weak floor; task text is a long query
+            continue
+        key = f"{r.entry.file_name}@{r.entry.epoch}"
+        if exclude and key in exclude:
+            continue  # the memory block already carries this entry
+        toks = lesson_tokens(r.entry.content)
+        if toks and toks & covered:
+            continue  # a second lesson on the same command/host adds nothing
+        text = "- " + re.sub(r"\s+", " ", r.entry.content).strip()[:220]
+        if len(text) + 1 > budget:
+            break
+        budget -= len(text) + 1
+        covered |= toks
+        lines.append(text)
+        _log_event(session_id, r.entry.file_name, r.entry.epoch, "pitfalls", "shown")
+        if shown is not None:
+            shown.append({"entry_key": key, "score": float(r.score), "content": r.entry.content})
+    if cap:
+        lines.append("- " + cap)
+        _log_event(session_id, "capability_map", 0, "pitfalls", "shown")
+    if not lines:
+        return ""
+    return header + "\n" + "\n".join(lines)
+
+
 def pitfalls_block(message: str, tools: list[str] | None = None, *, session_id: str = "", max_chars: int = 600) -> str:
     """Harness-filled [KNOWN PITFALLS] block for a scout report, or "".
 
@@ -517,42 +587,7 @@ def pitfalls_block(message: str, tools: list[str] | None = None, *, session_id: 
     generic tool names outranked relevant lessons on the live store."""
     if not settings.lesson_pitfalls_enabled:
         return ""
-    header = "[KNOWN PITFALLS — from past tool failures; check before you act]"
-    cap = capability_line()
-    budget = max_chars - len(header) - (len(cap) + 3 if cap else 0)
-    lines: list[str] = []
-    try:
-        from core.memory.store import get_memory_store
-
-        store = get_memory_store()
-        if store and (message or "").strip():
-            # Task text only. Appending the planned tool names pulled generic
-            # tool-usage lessons ("http_get returns full sqlite.org pages") over
-            # the relevant one on the box; tool-specific failures are the error
-            # hint's job, keyed on the error itself.
-            query = (message or "")[:600]
-            covered: set[str] = set()
-            for r in store.search_lessons(query, limit=5, _track_hits=False):
-                if r.score < 1.0 or len(lines) >= 3:  # the documented weak floor; task text is a long query
-                    continue
-                toks = lesson_tokens(r.entry.content)
-                if toks and toks & covered:
-                    continue  # a second lesson on the same command/host adds nothing
-                text = "- " + re.sub(r"\s+", " ", r.entry.content).strip()[:220]
-                if len(text) + 1 > budget:
-                    break
-                budget -= len(text) + 1
-                covered |= toks
-                lines.append(text)
-                _log_event(session_id, r.entry.file_name, r.entry.epoch, "pitfalls", "shown")
-    except Exception as e:
-        logger.debug("pitfalls lessons failed: %s", e)
-    if cap:
-        lines.append("- " + cap)
-        _log_event(session_id, "capability_map", 0, "pitfalls", "shown")
-    if not lines:
-        return ""
-    return header + "\n" + "\n".join(lines)
+    return render_pitfalls(pitfall_candidates(message), session_id=session_id, max_chars=max_chars)
 
 
 def activity(keys: list[tuple[str, int]]) -> dict[tuple[str, int], dict]:

@@ -1200,17 +1200,36 @@ async def run_scout(
     """Run the scout, then attach the harness's [KNOWN PITFALLS] block.
 
     The block is filled here, after whichever path produced the report, so
-    the no-LLM fallback (22% of scouts) and worker scouts get it too.
+    the no-LLM fallback (22% of scouts) and worker scouts get it too. The
+    lesson search runs beside the scout itself, and a lesson that is the
+    same entry as a memory hit in the briefing is left out of the block.
+    Harness-written messages and bare acknowledgements get no lessons.
     """
     brief = session_brief or build_session_brief(session_id)
-    report = await _run_scout_core(session_id, message, brief, emit, is_retry)
-    if report is not None:
-        try:
-            from core.lessons import pitfalls_block
 
-            report.known_pitfalls = await asyncio.to_thread(
-                pitfalls_block, message, list(report.recommended_tools or []), session_id=session_id
-            )
+    async def _candidates() -> list:
+        if skip_quick_recall(message):
+            return []
+        try:
+            from core.lessons import pitfall_candidates
+
+            return await asyncio.to_thread(pitfall_candidates, message)
+        except Exception as e:
+            logger.debug("pitfalls search failed for %s: %s", session_id, e)
+            return []
+
+    report, candidates = await asyncio.gather(
+        _run_scout_core(session_id, message, brief, emit, is_retry),
+        _candidates(),
+    )
+    if report is not None and not skip_quick_recall(message):
+        try:
+            from core.lessons import render_pitfalls
+
+            shown: list[dict] = []
+            exclude = {d["entry_key"] for d in (report.delivered or []) if d.get("channel") == "memory"}
+            report.known_pitfalls = render_pitfalls(candidates, session_id=session_id, exclude=exclude, shown=shown)
+            report.delivered = list(report.delivered or []) + [dict(d, channel="pitfalls") for d in shown]
         except Exception as e:
             logger.debug("pitfalls block failed for %s: %s", session_id, e)
     return report
@@ -2362,7 +2381,134 @@ def _clamp_to_allowlist(report: ScoutReport, allowlist, session_type: str = "") 
 
 # Bounds for the no-LLM report: it rides on every later turn of a session.
 _NO_LLM_QUERY_CHARS = 600
-_NO_LLM_MEMORY_CHARS = 1800
+# The documented weak floor (core/memory/search.py: < 1.0 is noise). 39% of
+# live quick-plan injections scored under it and none was used.
+QUICK_MEMORY_FLOOR = 1.0
+# Whole entries only, at most this many; no mid-entry cut.
+QUICK_MEMORY_MAX_ENTRIES = 2
+# Search depth before the floor and same-session filters thin the list.
+_QUICK_MEMORY_SEARCH = 8
+
+# User-role rows the harness writes. They continue work already planned;
+# a memory search on their text finds noise.
+_HARNESS_MESSAGE_PREFIXES = (
+    "[Worker ",
+    "[Watched workers have completed",
+    "[goal continuation ",
+    "[recovered continuation]",
+    "[REFLECT",
+    "[view_image]",
+    "[User answered",
+    "[Context was reset",
+    "[background note]",
+)
+# A message that is nothing but acknowledgement words. "yes" once pulled a
+# security entry at score 11.4.
+_BARE_ACK_RE = re.compile(
+    r"^(?:(?:yes|yeah|yep|yup|no|nope|ok(?:ay)?|k|sure|thanks?|thank you|thx|ty|got it|sounds good|"
+    r"go ahead|continue|proceed|do it|please do|please|nice|great|cool|perfect|awesome|good|fine|"
+    r"alright|right|correct|exactly|agreed|done|lol|haha|hi|hello|hey)[\s,.!?]*)+$",
+    re.IGNORECASE,
+)
+_OWN_SAVE_RE = re.compile(r"\b(?:SAVED|UPDATED) file=(\S+) epoch=(\d+)")
+
+
+def skip_quick_recall(message: str) -> bool:
+    """No memory recall and no lessons for this message: the harness wrote
+    it, or it is a bare acknowledgement."""
+    text = (message or "").strip()
+    if not text:
+        return True
+    if text.startswith(_HARNESS_MESSAGE_PREFIXES):
+        return True
+    return bool(_BARE_ACK_RE.match(text))
+
+
+def _ledger_carries_verdict(brief: SessionBrief) -> bool:
+    """Whether the turn ledger renders for this session (it carries the
+    previous turn's non-pass verdict and strategy)."""
+    from core.context.compiler import _LEDGER_SESSION_TYPES
+
+    return bool(settings.turn_ledger_enabled) and (brief.session_type or "normal") in _LEDGER_SESSION_TYPES
+
+
+def _session_written_keys(session_id: str) -> set[str]:
+    """file@epoch of entries this session saved with remember/update_memory."""
+    if not session_id:
+        return set()
+    try:
+        if not db.get_snooze_state(f"manual_save:{session_id}"):
+            return set()
+        return {
+            f"{f}@{e}"
+            for text in db.session_tool_texts_like(session_id, "% file=% epoch=%")
+            for f, e in _OWN_SAVE_RE.findall(text)
+        }
+    except Exception as e:
+        logger.debug("own-save scan failed for %s: %s", session_id, e)
+        return set()
+
+
+def quick_recall(message: str, session_id: str = "") -> tuple[str, list[dict]]:
+    """The quick plan's memory block and its delivery rows.
+
+    Hits under the floor are dropped. Entries this session wrote (distill
+    provenance, or a remember() it made) are skipped: the history has them.
+    An entry an earlier briefing in this session already showed comes back
+    as a one-line reference. Whole entries, at most two. The search does not
+    count as a memory hit and is scoped to the session's space.
+    """
+    if skip_quick_recall(message):
+        return "", []
+    try:
+        from core.memory.store import get_memory_store
+
+        store = get_memory_store()
+        if not store:
+            return "", []
+        space = None
+        if session_id:
+            try:
+                from core.spaces import space_slug_for_session
+
+                space = space_slug_for_session(session_id)
+            except Exception:
+                space = None
+        results = store.search(
+            message[:_NO_LLM_QUERY_CHARS], limit=_QUICK_MEMORY_SEARCH, _track_hits=False, space_slug=space
+        )
+    except Exception as e:
+        logger.debug("quick recall failed for %s: %s", session_id, e)
+        return "", []
+
+    own = _session_written_keys(session_id)
+    already = db.scout_delivered_keys(session_id) if session_id else set()
+    provenance = f"[Provenance: session {session_id}," if session_id else None
+    fresh, refs, seen = [], [], set()
+    for r in results:
+        if r.score < QUICK_MEMORY_FLOOR:
+            continue
+        key = f"{r.entry.file_name}@{r.entry.epoch}"
+        if key in seen:
+            continue
+        seen.add(key)
+        if key in own or (provenance and provenance in (r.entry.content or "")):
+            continue
+        if key in already:
+            refs.append(key)
+        elif len(fresh) < QUICK_MEMORY_MAX_ENTRIES:
+            fresh.append((key, r))
+
+    from core.memory.dedup import _format_footer
+
+    parts = [f"[{r.entry.file_name} score={r.score:.1f}] {r.entry.content}" for _, r in fresh]
+    footer = _format_footer(refs)
+    if footer:
+        parts.append(footer)
+    rows = [
+        {"entry_key": key, "score": float(r.score), "channel": "memory", "content": r.entry.content} for key, r in fresh
+    ] + [{"entry_key": key, "score": None, "channel": "memory_ref", "content": ""} for key in refs]
+    return "\n\n".join(parts), rows
 
 
 def _build_fallback_report(
@@ -2384,19 +2530,21 @@ def _build_fallback_report(
     every turn, fallback or not — this report carries only what scout would
     have curated.
     """
-    # Basic memory recall.
+    # Basic memory recall. A quick plan (no_llm) uses its own path: floor,
+    # whole entries, nothing this session wrote, repeats as a reference.
     memory_context = ""
-    try:
-        from core.memory.store import get_memory_store
-
-        store = get_memory_store()
-        if store:
-            query = message[:_NO_LLM_QUERY_CHARS] if reason == "no_llm" else message
-            memory_context = store.recall(query, top=3) or ""
-    except Exception:
-        pass
+    delivered: list[dict] = []
     if reason == "no_llm":
-        memory_context = memory_context[:_NO_LLM_MEMORY_CHARS]
+        memory_context, delivered = quick_recall(message, session_id)
+    else:
+        try:
+            from core.memory.store import get_memory_store
+
+            store = get_memory_store()
+            if store:
+                memory_context = store.recall(message, top=3, min_score=QUICK_MEMORY_FLOOR) or ""
+        except Exception:
+            pass
 
     # Default tools: core + recently used
     from core.tools.registry import get_registry
@@ -2432,8 +2580,10 @@ def _build_fallback_report(
     )
     if reason == "no_llm":
         # Only the LLM scout read the prior grade. A turn without it must not
-        # lose the grader's strategy (session 3dc5a307d751).
-        approach = _prior_turn_verdict_block(session_id)
+        # lose the grader's strategy (session 3dc5a307d751). Where the turn
+        # ledger renders, it already carries that verdict and strategy, so
+        # the [APPROACH] copy is dropped; workers have no ledger and keep it.
+        approach = "" if _ledger_carries_verdict(brief) else _prior_turn_verdict_block(session_id)
 
     report = ScoutReport(
         memory_context=memory_context,
@@ -2449,8 +2599,12 @@ def _build_fallback_report(
     if reason == "no_llm":
         # By design, not an outage: the session's one LLM scout already ran.
         # "pending" read as "never validated" in post-mortems and metrics.
-        report.tool_rationale = "Planned without the scout LLM (run-once mode)"
+        # No tool list: in run-once mode the session's tools are fixed, so a
+        # list here was never what the agent got (core/agent.py frozen_surface).
+        report.recommended_tools = []
+        report.tool_rationale = ""
         report.viability = "inherited"
+        report.delivered = delivered
     return _clamp_to_allowlist(report, brief.tool_allowlist, brief.session_type)
 
 
