@@ -112,6 +112,7 @@ class FileState:
     decisions: int = 0
     verdict: str = ""
     count_at_verdict: int = 0
+    chars_at_verdict: int = 0
     rlm_pointed: bool = False
 
 
@@ -293,7 +294,7 @@ def observe(
             if fs.decisions == 1:
                 if fs.verdict != "none":
                     return None
-                if fs.count - fs.count_at_verdict < _RETRY_ACCESSES and fs.chars * 2 < fs.size:
+                if fs.count - fs.count_at_verdict < _RETRY_ACCESSES and (fs.chars - fs.chars_at_verdict) * 2 < fs.size:
                     return None
             rel = fs.rel
         if _db_delivered(session_id, rel):
@@ -329,6 +330,11 @@ def _human_size(n: int) -> str:
     if n >= 1024 * 1024:
         return f"{n / (1024 * 1024):.1f} MB"
     return f"{n / 1024:.0f} KB"
+
+
+def _tokens(size: int) -> str:
+    n = size // 4
+    return f"{n:,}" if n < 1000 else f"{round(n, -3):,}"
 
 
 def _age(mtime: float) -> str:
@@ -394,7 +400,7 @@ def build_input(req: Request, fs: FileState, request_text: str, rlm: str) -> str
         "USER REQUEST:",
         request_text or "(unknown)",
         "",
-        f"FILE: {fs.rel}, {_human_size(fs.size)} (about {fs.size // 4:,} tokens), {lines_text}, {ext}, "
+        f"FILE: {fs.rel}, {_human_size(fs.size)} (about {_tokens(fs.size)} tokens), {lines_text}, {ext}, "
         f"modified {_age(mtime)}",
     ]
     if req.others:
@@ -402,7 +408,9 @@ def build_input(req: Request, fs: FileState, request_text: str, rlm: str) -> str
     if first:
         out.append("First lines:")
         out += [f"  {ln}" for ln in first]
-    out.append(f"ACCESS SO FAR ({fs.count} calls, {fs.chars:,} of {fs.size:,} chars returned):")
+    out.append(
+        f"ACCESS SO FAR ({fs.count} call{'' if fs.count == 1 else 's'}, {fs.chars:,} of {fs.size:,} chars returned):"
+    )
     out += [
         f"  {i}. {tool}: {line}" if tool == "bash" else f"  {i}. {line}"
         for i, (tool, line) in enumerate(fs.accesses, 1)
@@ -505,6 +513,7 @@ async def decide(req: Request, turn_user_msg_id: int | None, active_tools: list[
             with _lock:
                 fs.verdict = row["action"]
                 fs.count_at_verdict = fs.count
+                fs.chars_at_verdict = fs.chars
         row["latency_ms"] = int((time.monotonic() - started) * 1000)
         logger.info(
             "scout.filehint session=%s file=%s size=%s action=%s status=%s latency_ms=%s why=%r",

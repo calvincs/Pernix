@@ -284,3 +284,20 @@ def test_signal_12_stays_quiet_after_a_delivered_tip(tmp_path, monkeypatch):
     for _ in range(5):
         det._grind_signal([{"name": "file_read", "arguments": json.dumps({"path": "big.txt"})}])
     assert len(det.pending_hints) == 1
+
+
+def test_a_second_decision_needs_growth_since_the_verdict(env):
+    size = (env.ws / "big.log").stat().st_size
+    whole = filehint.observe(env.sid, "file_read", {"path": "big.log"}, "x" * size, env.roots)
+    assert whole is not None
+    _decide(env, whole)
+    assert _grep(env) is None  # half the file was returned BEFORE the verdict
+    req = filehint.observe(env.sid, "file_read", {"path": "big.log"}, "x" * (size // 2 + 1), env.roots)
+    assert req is not None
+
+
+def test_the_input_wording_is_plain(env):
+    _decide(env, _grep(env))
+    user = env.client.calls[0]["messages"][1]["content"]
+    assert "(1 call," in user
+    assert filehint._tokens(122_632) == "31,000" and filehint._tokens(2000) == "500"
