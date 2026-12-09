@@ -238,6 +238,8 @@ const SECTIONS = [
                 advanced: true,
                 hint: 'Rounds the planner may use before the turn starts. 1 is fastest.',
             },
+            { key: 'scout_gate_mode', label: 'Scout Memory Gate', type: 'select', options: ['off', 'shadow', 'live'], advanced: true,
+              hint: 'A small model call that decides whether a typed message needs memory. Shadow only logs its decision; live is not built yet and acts as shadow.' },
             { key: 'forced_followup_enabled', label: 'Forced Follow-up Nudge', type: 'bool' },
             { key: 'forced_followup_max_per_turn', label: 'Max Forced Follow-ups / Turn', type: 'number', min: 0, max: 5, advanced: true },
             { key: 'steer_interrupt_stream_after_s', label: 'Correction Stops a Generation After (seconds, 0 = off)', type: 'number', min: 0, hint: 'A message you send while the model has been writing for at least this long stops that reply, so your correction is read next.' },

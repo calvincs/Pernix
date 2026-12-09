@@ -323,6 +323,7 @@ _SETTING_ENUMS = {
     "voice_mode": ("off", "local_whisper", "remote_whisper", "model_direct", "web_speech"),
     "voice_whisper_model": ("tiny", "base", "small", "medium", "large-v3"),
     "mcp_default_safety": ("safe", "caution", "dangerous"),
+    "scout_gate_mode": ("off", "shadow", "live"),
 }
 
 # Sent verbatim to the model server, which 400s on a value it does not know.

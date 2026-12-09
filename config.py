@@ -382,6 +382,11 @@ class Settings:
     # the tool list stays fixed, and scout text sits after the history so the
     # prompt prefix survives. False restores a scout on every turn.
     scout_first_turn_only: bool = True
+    # Memory gate on later typed turns: a small scout-model call decides
+    # none|recall|plan and writes the search query. "shadow" runs it after
+    # the main call has started and only logs (scout_gate_shadow); "live" is
+    # not built yet and behaves as shadow; "off" skips it.
+    scout_gate_mode: str = "shadow"
     # Per-item char cap on memory search results injected into scout's user
     # content. Smaller = less context pressure on long-running sessions.
     scout_preload_memory_char_limit: int = 600

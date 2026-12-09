@@ -2472,6 +2472,9 @@ async def run_agent(
         _reasoning_low_next = False
         _call_effort = reasoning_mod.call_effort("low") if _low_effort_call else contextlib.nullcontext()
         _round_effort = "low" if _low_effort_call else reasoning_mod.effort_for(model)
+        _main_started = getattr(session, "main_call_started", None)
+        if isinstance(_main_started, asyncio.Event) and not _main_started.is_set():
+            _main_started.set()
         with _call_effort:
             outcome = await _stream_unless_corrected(
                 session,

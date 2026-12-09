@@ -3431,6 +3431,11 @@ class SessionManager:
                 raise RuntimeError("scout-done transition failed")
             return
 
+        # The memory gate (shadow): starts only once the main call has, so
+        # it never delays the turn, and it never touches the prompt.
+        session.main_call_started = asyncio.Event()
+        self._maybe_start_gate_shadow(session, message, scout_report, reused_prior=reused_prior, is_retry=is_retry)
+
         await self._agent_runner(
             session_id=session.session_id,
             message=message,
@@ -3438,6 +3443,32 @@ class SessionManager:
             pre_saved=pre_saved,
             is_retry=is_retry,
         )
+
+    def _maybe_start_gate_shadow(
+        self, session: AgentSession, message: str, scout_report, *, reused_prior: bool, is_retry: bool
+    ) -> None:
+        try:
+            from core import incognito
+            from core.scout.gate import gate_eligible, run_gate_shadow
+
+            if not gate_eligible(
+                message,
+                fallback_reason=getattr(scout_report, "fallback_reason", None) if scout_report.from_fallback else None,
+                reused_prior=reused_prior,
+                goal_continuation=bool(getattr(session, "goal_continuation_active", False)),
+                is_retry=is_retry,
+                session_type=getattr(session, "session_type", "normal") or "normal",
+                incognito=incognito.is_incognito(session.session_id),
+            ):
+                return
+            self._spawn_detached(
+                run_gate_shadow(
+                    session.session_id, message, session.current_turn_user_msg_id, session.main_call_started
+                ),
+                f"scout gate {session.session_id[:12]}",
+            )
+        except Exception as e:
+            logger.debug("gate shadow not started for %s: %s", session.session_id[:12], e)
 
     async def _run_agent_retry(
         self,

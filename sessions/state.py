@@ -409,6 +409,11 @@ class AgentSession:
     _seen_memory_keys: set = field(default_factory=set)
     _seen_memory_lock: threading.Lock = field(default_factory=threading.Lock)
 
+    # Set by the agent loop when the turn's first main model call is about
+    # to go out. The scout memory gate (shadow mode) waits on it so it never
+    # delays the turn. A fresh Event per turn; None outside a turn.
+    main_call_started: asyncio.Event | None = None
+
     # v2 state machine fields — written exclusively by sessions.state_v2.transition().
     # Declared here so they appear in __repr__, satisfy type checkers, and avoid
     # getattr() fallbacks at every read site. _state_v2 typed Any to prevent a
