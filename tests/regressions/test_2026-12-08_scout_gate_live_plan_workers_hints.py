@@ -255,17 +255,49 @@ def test_the_plan_prompt_has_a_relevance_rule_and_no_category_filter(env):
     assert [h[1] for h in m["hits"]] == ["user.health", "pernix.infra"]
 
 
-@pytest.mark.parametrize("text", ["how are you", "hey, how are you doing today?", "good morning!", "thanks so much"])
-def test_small_talk_on_turn_one_keeps_the_llm_scout_for_later(text, monkeypatch):
+def _turn_one(env, monkeypatch, reply, message="hey, how are you doing today?"):
+    """An unscouted session's typed turn: the gate decides before the LLM scout."""
+    env.client.reply = reply
+    called = []
+
+    async def llm(*a, **k):
+        called.append(1)
+        return ScoutReport(approach_guidance="plan", scout_model="m")
+
+    monkeypatch.setattr(runner, "_run_scout_llm", llm)
+    monkeypatch.setattr(runner, "_validate_report", lambda r, *a, **k: r)
     monkeypatch.setattr("config.settings.scout_enabled", True)
-    monkeypatch.setattr("config.settings.scout_first_turn_only", True)
-    assert runner.is_small_talk(text)
-    assert runner.should_bypass_scout(text, 1, scouted_before=False)
+    sid = db.create_session()
+    uid = db.add_message(sid, "user", message)
+    brief = SessionBrief(session_id=sid, turn_count=1)
+    rep = asyncio.run(runner._run_scout_core(sid, message, brief, gate_ctx={"turn_user_msg_id": uid}))
+    return sid, rep, called
 
 
-@pytest.mark.parametrize("text", ["how are you configured for docker", "hey can you fetch https://x.org", "hi, 2+2?"])
-def test_a_real_task_is_not_small_talk(text):
-    assert not runner.is_small_talk(text)
+def test_turn_one_small_talk_keeps_the_llm_scout_for_later(env, monkeypatch):
+    sid, rep, called = _turn_one(env, monkeypatch, '{"mode": "none", "query": "", "why": "greeting"}')
+    assert called == [] and rep.from_fallback and rep.fallback_reason == "no_llm"
+    assert rep.gate["path"] == "none"
+    assert not db.session_has_llm_scout(sid)
+    row = db.scout_gate_shadow_rows(sid)[-1]
+    assert (row["run_mode"], row["path"]) == ("live", "none")
+
+
+@pytest.mark.parametrize(
+    "reply", ['{"mode": "recall", "query": "deploy", "why": "task"}', '{"mode": "plan", "query": "x", "why": "w"}']
+)
+def test_a_real_task_runs_the_full_scout(env, monkeypatch, reply):
+    _, rep, called = _turn_one(env, monkeypatch, reply, "deploy the zephyr service to the lab box")
+    assert called and not rep.from_fallback
+
+
+def test_a_gate_failure_on_turn_one_runs_the_full_scout(env, monkeypatch):
+    sid, rep, called = _turn_one(env, monkeypatch, "not json")
+    assert called and db.scout_gate_shadow_rows(sid)[-1]["fallback"] == "parse_error"
+
+
+def test_the_small_talk_word_list_is_gone():
+    assert not hasattr(runner, "is_small_talk")
 
 
 # Phase 3 -------------------------------------------------------------------
