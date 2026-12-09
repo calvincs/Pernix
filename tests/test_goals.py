@@ -44,13 +44,14 @@ def test_goal_token_usage_sums_across_sessions():
 
 
 def test_reconcile_orphan_goals():
+    """Goal rows left by older versions (session gone) are deleted at startup."""
     sid = db.create_session(title="doomed")
     gid = db.create_goal(sid, "goal that will be orphaned soon")
-    db.delete_session(sid)
+    with db.connect_sessions() as conn:
+        conn.execute("DELETE FROM sessions WHERE id = ?", (sid,))  # the old delete path
     assert db.reconcile_orphan_goals() == 1
     with db.connect_sessions() as conn:
-        row = conn.execute("SELECT status FROM session_goals WHERE id = ?", (gid,)).fetchone()
-    assert row["status"] == "error"
+        assert conn.execute("SELECT 1 FROM session_goals WHERE id = ?", (gid,)).fetchone() is None
 
 
 # ---------------------------------------------------------------------------

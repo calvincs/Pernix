@@ -1207,6 +1207,13 @@ def delete_session(session_id: str) -> None:
             conn.execute("DELETE FROM message_feedback WHERE session_id = ?", (session_id,))
         except sqlite3.OperationalError:
             pass  # pre-v36 database
+        # Goal rows have no FK to sessions either; without these deletes a
+        # deleted session's goal and its continuations stayed behind.
+        for table in ("goal_continuations", "session_goals"):
+            try:
+                conn.execute(f"DELETE FROM {table} WHERE session_id = ?", (session_id,))
+            except sqlite3.OperationalError:
+                pass  # database older than the goal tables
         conn.execute("DELETE FROM sessions WHERE id = ?", (session_id,))
 
 
@@ -3771,14 +3778,13 @@ def recover_abandoned_continuations() -> list[dict]:
 
 
 def reconcile_orphan_goals() -> int:
-    """Goals whose session row no longer exists -> error (startup sweep)."""
+    """Startup sweep: delete goal rows whose session no longer exists.
+
+    delete_session removes a session's goal rows since 2026-12-08; this
+    clears what older versions left behind. Returns the goals removed."""
     with connect_sessions() as conn:
-        cur = conn.execute(
-            "UPDATE session_goals SET status = 'error', updated_at = ?, completed_at = ? "
-            "WHERE status IN ('active', 'paused', 'budget_limited') "
-            "AND session_id NOT IN (SELECT id FROM sessions)",
-            (_now(), _now()),
-        )
+        conn.execute("DELETE FROM goal_continuations WHERE session_id NOT IN (SELECT id FROM sessions)")
+        cur = conn.execute("DELETE FROM session_goals WHERE session_id NOT IN (SELECT id FROM sessions)")
         return cur.rowcount or 0
 
 
