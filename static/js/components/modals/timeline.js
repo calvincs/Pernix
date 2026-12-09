@@ -883,7 +883,10 @@ function _planCard(turn) {
     const model = scout.scout_model || scout.model;
     if (model) meta.push(el('span', {}, [text(`scout: ${model}`)]));
     if (scout.latency_ms) meta.push(el('span', {}, [text(_fmtMs(scout.latency_ms))]));
-    for (const [key, label] of [['from_cache', 'cached'], ['from_fallback', 'fallback'], ['reused_prior', 'reused']]) {
+    // Run-once and cheap turns plan without the scout model on purpose.
+    const quick = scout.fallback_reason === 'no_llm' || scout.fallback_reason === 'bypass';
+    const badges = [['from_cache', 'cached'], ['from_fallback', quick ? 'quick plan' : 'fallback'], ['reused_prior', 'reused']];
+    for (const [key, label] of badges) {
         if (scout[key]) meta.push(el('span', { class: 'tl-badge tl-badge-plan' }, [text(label)]));
     }
     if (meta.length) parts.push(el('div', { class: 'tl-story-meta' }, meta));

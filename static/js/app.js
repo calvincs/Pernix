@@ -4711,7 +4711,8 @@ function handleEvent(event) {
 
     else if (type === 'scout.done') {
         const count = (event.tools || []).length;
-        const cache = event.from_cache ? ' (cached)' : event.from_fallback ? ' (fallback)' : '';
+        const source = scoutSourceLabel(event);
+        const cache = source ? ` (${source})` : '';
         const latency = event.latency_ms >= 1000
             ? `${(event.latency_ms / 1000).toFixed(1)}s`
             : `${event.latency_ms}ms`;
@@ -6659,6 +6660,16 @@ async function _resumeOpenRequest() {
 // Scout report (ephemeral — not stored in DB or conversation context)
 // ---------------------------------------------------------------------------
 
+/** Label for how the scout's plan was made. Run-once ("no_llm") and cheap
+ *  ("bypass") turns plan without the scout model on purpose: that is not a
+ *  fallback, and calling it one read as an error in every chat. */
+function scoutSourceLabel(event) {
+    if (event.from_cache) return 'cached';
+    if (!event.from_fallback) return '';
+    const r = event.fallback_reason;
+    return (r === 'no_llm' || r === 'bypass') ? 'quick plan' : 'fallback';
+}
+
 function renderScoutReport(event) {
     const inner = _messagesInner();
     const scroll = _messagesScroll();
@@ -6668,7 +6679,8 @@ function renderScoutReport(event) {
     // Build summary line for header
     const count = (event.tools || []).length;
     const ms = event.latency_ms || 0;
-    const cache = event.from_cache ? ' cached' : event.from_fallback ? ' fallback' : '';
+    const source = scoutSourceLabel(event);
+    const cache = source ? ` ${source}` : '';
     const headerText = `scout — ${count} tools, ${ms}ms${cache}`;
 
     const header = el('div', { class: 'scout-activity-header' }, [
