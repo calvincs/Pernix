@@ -41,7 +41,8 @@ _RETRY_ACCESSES = 4
 _READY_TTL_S = 15 * 60
 _MAX_SESSIONS = 200
 _DECIDE_TIMEOUT_S = 20.0
-_SLOT_WAIT_S = 0.5
+# Quality over speed: wait for a stream like the memory gate does.
+_SLOT_WAIT_S = 5.0
 _LINE_CHARS = 160
 _REQUEST_CHARS = 600
 _EXACT_COUNT_BYTES = 8 * 1024 * 1024
@@ -500,7 +501,7 @@ async def decide(req: Request, turn_user_msg_id: int | None, active_tools: list[
         if row["action"] == "tip":
             line = f"[harness hint] {fs.rel} ({_human_size(fs.size)}): {row['tip']}"
             with _lock:
-                _state(sid).ready.append((_key(fs.rel), fs.path, fs.rel, line, time.monotonic()))
+                _state(sid).ready.append((_key(fs.rel), fs.path, fs.rel, line, time.monotonic(), turn_user_msg_id))
     except asyncio.CancelledError:
         raise
     except asyncio.TimeoutError:
@@ -552,8 +553,11 @@ def take_ready(session_id: str, turn_user_msg_id: int | None = None) -> str:
             now = time.monotonic()
             picked = None
             while st.ready:
-                key, path, rel, line, at = st.ready.pop(0)
-                if now - at > _READY_TTL_S or key in st.delivered:
+                key, path, rel, line, at, tip_turn = st.ready.pop(0)
+                # A tip is about this turn's work: never carry it into a later
+                # turn, which may be on another topic.
+                stale_turn = tip_turn is not None and turn_user_msg_id is not None and tip_turn != turn_user_msg_id
+                if stale_turn or now - at > _READY_TTL_S or key in st.delivered:
                     continue
                 try:
                     if path.stat().st_size < TRIGGER_MIN_BYTES:

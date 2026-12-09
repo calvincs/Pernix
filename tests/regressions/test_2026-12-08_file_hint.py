@@ -143,6 +143,14 @@ def test_a_tip_for_a_file_that_shrank_is_dropped(env):
     assert filehint.take_ready(env.sid, env.uid) == ""
 
 
+
+def test_a_tip_never_lands_in_a_later_turn(env):
+    """A late tip is about the turn that touched the file, not the next topic."""
+    env.client.reply = TIP
+    _decide(env, _grep(env))
+    assert filehint.take_ready(env.sid, env.uid + 1) == ""
+
+
 # 4. one hint per result ---------------------------------------------------
 
 
