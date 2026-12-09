@@ -583,3 +583,14 @@ async def test_scout_done_event_carries_fallback_reason(monkeypatch):
         reasons.append(json.loads(rows[-1]["content"])["fallback_reason"])
 
     assert reasons == [None, "bypass", "degraded"]
+
+
+def test_fallback_report_carries_no_session_state():
+    """The quick plan does not repeat the history back to the agent (2026-12-08)."""
+    from core.scout.report import SessionBrief
+    from core.scout.runner import _build_fallback_report
+
+    brief = SessionBrief(session_id="s", title="t", session_type="normal", is_fresh=False, turn_count=5)
+    report = _build_fallback_report("hello", brief, reason="no_llm")
+    assert report.session_state == ""
+    assert "[SESSION STATE]" not in report.to_system_prompt_section()

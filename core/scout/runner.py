@@ -2439,7 +2439,9 @@ def _build_fallback_report(
         memory_context=memory_context,
         recommended_tools=sorted(tool_names),
         tool_rationale="Fallback: core tools + recently used (scout unavailable)",
-        session_state=brief.to_prompt_text()[:500] if not brief.is_fresh else "",
+        # No session_state: the brief is written for the scout, and its "last
+        # three messages" and context figure repeat (or misstate) what the
+        # agent already sees in its history and resource tail.
         approach_guidance=approach,
         from_fallback=True,
         fallback_reason=reason,
