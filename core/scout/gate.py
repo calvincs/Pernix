@@ -1,14 +1,24 @@
-"""Pernix — scout memory gate (Phase 1, shadow mode).
+"""Pernix — scout memory gate (Phase 1).
 
 On a later turn whose message the user typed, a small separate call on the
 scout model decides whether the turn needs memory at all, and writes the
 search query: {mode: none|recall|plan, query, why}.
 
-Shadow mode (the default): the call starts only after the turn's main model
-call has started, never touches the session's prompt, and only logs. Each
-row in scout_gate_shadow holds the decision, its latency, and the top three
+Live mode (the default): the gate runs before the turn briefing is built,
+with a 5.0 s deadline (a busy box waits for a stream inside it). none -> no memory block unless one hit is very strong (>= 3.0); recall -> the quick plan
+recalls with the gate's query; plan -> the mini-scout (core/scout/plan.py).
+A timeout, no free stream or an unusable reply leaves the Phase 0 rules
+(recall on the raw message) in place. Every call is logged with its run
+mode, the path taken and the fallback reason.
+
+Shadow mode: the call starts only after the turn's main model call has
+started, never touches the session's prompt, and only logs. Each row in
+scout_gate_shadow holds the decision, its latency, and the top three
 memory hits for the gate's query and for the raw message, so the two can be
-compared offline before the gate is allowed to change a briefing.
+compared offline.
+
+The gate is a separate short prompt: the session's cached prefix is never
+touched.
 
 The gate never calls the Backup model and never a paid model; when no local
 stream is free soon after the main call starts it logs "skipped: busy".
@@ -51,9 +61,16 @@ _SUMMARY_CHARS = 300
 _MESSAGE_CHARS = 600
 
 
+# Live mode: the whole gate call (slot wait included) must finish within
+# this, or the turn goes on with the Phase 0 rules. Measured on the box:
+# median 1.3 s, p90 2.7 s; the owner chose quality over speed: 5.0 s, and
+# a busy box waits for a stream inside it rather than skipping.
+GATE_LIVE_DEADLINE_S = 5.0
+
+
 def gate_mode() -> str:
-    mode = str(getattr(settings, "scout_gate_mode", "shadow") or "shadow").strip().lower()
-    return mode if mode in GATE_MODES else "shadow"
+    mode = str(getattr(settings, "scout_gate_mode", "live") or "live").strip().lower()
+    return mode if mode in GATE_MODES else "live"
 
 
 def gate_eligible(
@@ -195,8 +212,8 @@ def _gate_model() -> str:
     return settings.background_model or settings.llm_model
 
 
-async def _wait_for_slot(client, model: str) -> bool:
-    deadline = time.monotonic() + _SLOT_WAIT_S
+async def _wait_for_slot(client, model: str, wait_s: float = _SLOT_WAIT_S) -> bool:
+    deadline = time.monotonic() + wait_s
     while True:
         try:
             if client.has_capacity(model):
@@ -231,11 +248,19 @@ async def run_gate_shadow(
         logger.debug("gate shadow failed for %s: %s", session_id, e)
         row = {"status": f"error: {type(e).__name__}"}
     try:
-        await asyncio.to_thread(db.log_scout_gate_shadow, session_id, turn_user_msg_id, **row)
+        await asyncio.to_thread(
+            db.log_scout_gate_shadow,
+            session_id,
+            turn_user_msg_id,
+            **row,
+            run_mode="shadow",
+            path=row.get("mode", "") if row.get("status") == "ok" else "phase0",
+            fallback="" if row.get("status") == "ok" else str(row.get("status") or ""),
+        )
     except Exception:
         pass
     logger.info(
-        "scout.gate session=%s mode=%s status=%s latency_ms=%s query=%r",
+        "scout.gate shadow session=%s mode=%s status=%s latency_ms=%s query=%r",
         session_id[:12],
         row.get("mode", ""),
         row.get("status"),
@@ -245,7 +270,61 @@ async def run_gate_shadow(
     return row
 
 
-async def _gate_once(session_id: str, message: str, turn_user_msg_id: int | None) -> dict:
+async def run_gate_live(session_id: str, message: str, turn_user_msg_id: int | None) -> dict:
+    """Run the gate before the briefing, within GATE_LIVE_DEADLINE_S.
+
+    Returns {status, mode, query, why, latency_ms, path, fallback}. path is
+    none|recall|plan when the decision is used, "phase0" otherwise, with the
+    reason in fallback. Logs one row (run_mode live). Never raises."""
+    started = time.monotonic()
+    try:
+        row = await asyncio.wait_for(
+            _gate_once(session_id, message, turn_user_msg_id, with_hits=False, slot_wait_s=GATE_LIVE_DEADLINE_S),
+            timeout=GATE_LIVE_DEADLINE_S,
+        )
+    except asyncio.TimeoutError:
+        row = {"status": "timeout"}
+    except asyncio.CancelledError:
+        raise
+    except Exception as e:
+        logger.debug("gate live failed for %s: %s", session_id, e)
+        row = {"status": f"error: {type(e).__name__}"}
+    row.setdefault("latency_ms", int((time.monotonic() - started) * 1000))
+    ok = row.get("status") == "ok"
+    row["path"] = row.get("mode", "") if ok else "phase0"
+    row["fallback"] = "" if ok else str(row.get("status") or "")
+    try:
+        log_row = {k: v for k, v in row.items() if k not in ("path", "fallback")}
+        await asyncio.to_thread(
+            db.log_scout_gate_shadow,
+            session_id,
+            turn_user_msg_id,
+            **log_row,
+            run_mode="live",
+            path=row["path"],
+            fallback=row["fallback"],
+        )
+    except Exception:
+        pass
+    logger.info(
+        "scout.gate live session=%s path=%s status=%s latency_ms=%s query=%r",
+        session_id[:12],
+        row["path"],
+        row.get("status"),
+        row.get("latency_ms"),
+        row.get("query", ""),
+    )
+    return row
+
+
+async def _gate_once(
+    session_id: str,
+    message: str,
+    turn_user_msg_id: int | None,
+    *,
+    with_hits: bool = True,
+    slot_wait_s: float = _SLOT_WAIT_S,
+) -> dict:
     from core.llm import reasoning as reasoning_mod
     from core.llm.client import get_llm_client
     from core.llm.router import no_backup
@@ -260,7 +339,7 @@ async def _gate_once(session_id: str, message: str, turn_user_msg_id: int | None
         return {"status": "skipped: model unknown"}
 
     client = get_llm_client()
-    if not await _wait_for_slot(client, model):
+    if not await _wait_for_slot(client, model, slot_wait_s):
         return {"status": "skipped: busy"}
 
     user_content = await asyncio.to_thread(build_gate_input, session_id, message, turn_user_msg_id)
@@ -281,6 +360,12 @@ async def _gate_once(session_id: str, message: str, turn_user_msg_id: int | None
         )
     latency_ms = int((time.monotonic() - started) * 1000)
     parsed = parse_gate_reply(getattr(response, "content", "") or "")
+    if not with_hits:
+        # Live: the briefing's own recall runs next; no comparison searches
+        # in front of the turn.
+        if parsed is None:
+            return {"status": "parse_error", "latency_ms": latency_ms}
+        return {"status": "ok", "latency_ms": latency_ms, **parsed}
     raw_hits = await asyncio.to_thread(_top_hits, message, session_id)
     if parsed is None:
         return {"status": "parse_error", "latency_ms": latency_ms, "raw_hits": raw_hits}

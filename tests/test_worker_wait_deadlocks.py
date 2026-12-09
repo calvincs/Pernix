@@ -582,7 +582,7 @@ async def test_run_agent_safe_resets_retry_flags_at_turn_start(mgr, monkeypatch)
     from core.llm.types import TokenUsage
     from core.scout.runner import ScoutReport
 
-    async def fake_scout(session_id, message, brief, emit=None, is_retry=False):
+    async def fake_scout(session_id, message, brief, emit=None, is_retry=False, gate_ctx=None):
         return ScoutReport(
             recommended_tools=[],
             tool_rationale="",

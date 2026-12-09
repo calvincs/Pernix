@@ -383,10 +383,16 @@ class Settings:
     # prompt prefix survives. False restores a scout on every turn.
     scout_first_turn_only: bool = True
     # Memory gate on later typed turns: a small scout-model call decides
-    # none|recall|plan and writes the search query. "shadow" runs it after
-    # the main call has started and only logs (scout_gate_shadow); "live" is
-    # not built yet and behaves as shadow; "off" skips it.
-    scout_gate_mode: str = "shadow"
+    # none|recall|plan and writes the search query. "live" runs it before the
+    # briefing (5 s deadline) and acts on it; "shadow" runs it after the main
+    # call has started and only logs (scout_gate_shadow); "off" skips it.
+    scout_gate_mode: str = "live"
+    # Phase 3: workers of narrow kinds (explore, transform, debug) get the
+    # model-free report instead of the LLM scout. Off: every worker scouts.
+    scout_workers_quick_plan: bool = False
+    # Mid-turn hints on tool results: a lesson on the host or command a call
+    # names, rlm_process for a large read, a skill for an install/build.
+    scout_tool_hints_enabled: bool = True
     # Per-item char cap on memory search results injected into scout's user
     # content. Smaller = less context pressure on long-running sessions.
     scout_preload_memory_char_limit: int = 600

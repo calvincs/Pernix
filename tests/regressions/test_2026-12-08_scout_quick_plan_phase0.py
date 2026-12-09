@@ -207,7 +207,7 @@ def test_the_ui_copes_with_an_empty_tool_list():
     from pathlib import Path
 
     js = (Path(__file__).resolve().parents[2] / "static/js/app.js").read_text()
-    assert "const what = count ? `${count} tools${cache}` : (source || 'no tools');" in js
+    assert "(count ? `${count} tools${cache}` : (source || 'no tools'))" in js
     assert "`scout — ${ms}ms${cache}`" in js
 
 

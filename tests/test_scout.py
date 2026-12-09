@@ -569,7 +569,7 @@ async def test_scout_done_event_carries_fallback_reason(monkeypatch):
         ScoutReport(approach_guidance="plan", from_fallback=True),
     ):
 
-        async def _fake_run_scout(session_id, message, brief=None, emit=None, is_retry=False, _r=report):
+        async def _fake_run_scout(session_id, message, brief=None, emit=None, is_retry=False, _r=report, gate_ctx=None):
             return _r
 
         monkeypatch.setattr("core.scout.runner.run_scout", _fake_run_scout)

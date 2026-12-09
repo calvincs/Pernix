@@ -1106,14 +1106,40 @@ _CONVERSATIONAL_RE = re.compile(
 )
 
 
+# Words of small talk. A message made only of these ("hey, how are you doing
+# today?") is a greeting, not a task.
+_SMALLTALK_WORDS = frozenset(
+    "hi hello hey heya hiya yo sup morning afternoon evening night good gm howdy greetings "
+    "how hows how's are r you u ya doing going goes it its it's is was been what whats what's up "
+    "today tonight there again all well fine great good ok okay thanks thank thx cheers nice "
+    "cool i im i'm am doing pretty not bad too hope your you're day weekend been lately buddy "
+    "friend mate pal and so much very just checking in back long time no see".split()
+)
+_SMALLTALK_MAX_WORDS = 12
+
+
+def is_small_talk(message: str) -> bool:
+    """A greeting or acknowledgement with no task in it."""
+    text = (message or "").strip().lower()
+    if not text or "://" in text or "/" in text[:1]:
+        return False
+    words = re.findall(r"[a-z']+", text)
+    if not words or len(words) > _SMALLTALK_MAX_WORDS:
+        return False
+    if re.search(r"\d", text):
+        return False
+    return all(w in _SMALLTALK_WORDS for w in words)
+
+
 def should_bypass_scout(message: str, turn_count: int, scouted_before: bool = False) -> bool:
     """Determine if scout should be skipped for trivial interactions."""
     if not settings.scout_enabled:
         return True
     words = len(message.split())
     # One LLM scout per session, spent on the first message worth planning: a
-    # "hi" must not use it up before the real task arrives.
-    if settings.scout_first_turn_only and (scouted_before or words <= 3):
+    # "hi" or "how are you doing today?" must not use it up before the real
+    # task arrives.
+    if settings.scout_first_turn_only and (scouted_before or words <= 3 or is_small_talk(message)):
         return True
     # Short follow-ups in active sessions
     if words <= 3 and turn_count > 1:
@@ -1196,8 +1222,13 @@ async def run_scout(
     session_brief: SessionBrief | None = None,
     emit: Callable[[dict], None] | None = None,
     is_retry: bool = False,
+    gate_ctx: dict | None = None,
 ) -> ScoutReport:
     """Run the scout, then attach the harness's [KNOWN PITFALLS] block.
+
+    gate_ctx (live memory gate): {turn_user_msg_id, goal_continuation,
+    incognito}. Given by the session manager for a typed turn; without it
+    the gate never runs here.
 
     The block is filled here, after whichever path produced the report, so
     the no-LLM fallback (22% of scouts) and worker scouts get it too. The
@@ -1219,7 +1250,7 @@ async def run_scout(
             return []
 
     report, candidates = await asyncio.gather(
-        _run_scout_core(session_id, message, brief, emit, is_retry),
+        _run_scout_core(session_id, message, brief, emit, is_retry, gate_ctx=gate_ctx),
         _candidates(),
     )
     if report is not None and not skip_quick_recall(message):
@@ -1241,6 +1272,8 @@ async def _run_scout_core(
     session_brief: SessionBrief | None = None,
     emit: Callable[[dict], None] | None = None,
     is_retry: bool = False,
+    *,
+    gate_ctx: dict | None = None,
 ) -> ScoutReport:
     """Run the scout agent. Returns ScoutReport (from LLM or fallback).
 
@@ -1257,14 +1290,27 @@ async def _run_scout_core(
     """
     brief = session_brief or build_session_brief(session_id)
 
+    # Phase 3: a worker of a narrow kind gets the model-free report. Its task
+    # text was written by the parent a moment earlier; the LLM scout took a
+    # median 18.6 s per worker to restate it.
+    if (
+        getattr(brief, "session_type", "") == "worker"
+        and getattr(settings, "scout_workers_quick_plan", False)
+        and await asyncio.to_thread(is_narrow_worker, session_id)
+    ):
+        logger.info("Scout skipped for narrow worker %s (model-free report)", session_id[:12])
+        return await asyncio.to_thread(
+            _build_fallback_report, message, brief, reason="narrow_worker", session_id=session_id
+        )
+
     # Check bypass
     run_once = settings.scout_first_turn_only
     scouted_before = run_once and await asyncio.to_thread(db.session_has_llm_scout, session_id)
     if should_bypass_scout(message, brief.turn_count, scouted_before):
         logger.debug("Scout bypassed, using fallback for session %s", session_id)
-        return await asyncio.to_thread(
-            _build_fallback_report, message, brief, reason="no_llm" if run_once else "bypass", session_id=session_id
-        )
+        if run_once:
+            return await _quick_plan(session_id, message, brief, is_retry=is_retry, gate_ctx=gate_ctx)
+        return await asyncio.to_thread(_build_fallback_report, message, brief, reason="bypass", session_id=session_id)
 
     # A retry/escalate grade on the turn just finished is planning input for
     # this one. Kept out of `message` itself so memory/tool discovery still
@@ -2449,7 +2495,18 @@ def _session_written_keys(session_id: str) -> set[str]:
         return set()
 
 
-def quick_recall(message: str, session_id: str = "") -> tuple[str, list[dict]]:
+# The gate said "none": still show one entry this strong (owner, 2026-12-08).
+GATE_NONE_STRONG_SCORE = 3.0
+
+
+def quick_recall(
+    message: str,
+    session_id: str = "",
+    query: str = "",
+    *,
+    floor: float = QUICK_MEMORY_FLOOR,
+    max_entries: int = QUICK_MEMORY_MAX_ENTRIES,
+) -> tuple[str, list[dict]]:
     """The quick plan's memory block and its delivery rows.
 
     Hits under the floor are dropped. Entries this session wrote (distill
@@ -2457,6 +2514,8 @@ def quick_recall(message: str, session_id: str = "") -> tuple[str, list[dict]]:
     An entry an earlier briefing in this session already showed comes back
     as a one-line reference. Whole entries, at most two. The search does not
     count as a memory hit and is scoped to the session's space.
+
+    query: the memory gate's search query; the raw message when empty.
     """
     if skip_quick_recall(message):
         return "", []
@@ -2475,7 +2534,7 @@ def quick_recall(message: str, session_id: str = "") -> tuple[str, list[dict]]:
             except Exception:
                 space = None
         results = store.search(
-            message[:_NO_LLM_QUERY_CHARS], limit=_QUICK_MEMORY_SEARCH, _track_hits=False, space_slug=space
+            (query or message)[:_NO_LLM_QUERY_CHARS], limit=_QUICK_MEMORY_SEARCH, _track_hits=False, space_slug=space
         )
     except Exception as e:
         logger.debug("quick recall failed for %s: %s", session_id, e)
@@ -2486,7 +2545,7 @@ def quick_recall(message: str, session_id: str = "") -> tuple[str, list[dict]]:
     provenance = f"[Provenance: session {session_id}," if session_id else None
     fresh, refs, seen = [], [], set()
     for r in results:
-        if r.score < QUICK_MEMORY_FLOOR:
+        if r.score < floor:
             continue
         key = f"{r.entry.file_name}@{r.entry.epoch}"
         if key in seen:
@@ -2496,7 +2555,7 @@ def quick_recall(message: str, session_id: str = "") -> tuple[str, list[dict]]:
             continue
         if key in already:
             refs.append(key)
-        elif len(fresh) < QUICK_MEMORY_MAX_ENTRIES:
+        elif len(fresh) < max_entries:
             fresh.append((key, r))
 
     from core.memory.dedup import _format_footer
@@ -2511,15 +2570,105 @@ def quick_recall(message: str, session_id: str = "") -> tuple[str, list[dict]]:
     return "\n\n".join(parts), rows
 
 
+# Phase 3 (2026-12-08). Worker kinds whose task is narrow and whose tools
+# are fixed by the kind (core/extensions/orchestration/kinds.py): the parent
+# wrote the task text a moment ago, so the LLM scout only restated it. They
+# get the model-free report (floor, pitfalls, kind limits). Open-ended kinds
+# (research, code) and untyped workers keep the full scout. RLM sessions do
+# not scout and are untouched. Behind scout_workers_quick_plan (default off).
+#   explore   - read-only survey with file:line citations
+#   transform - deterministic file transforms, no network
+#   debug     - reproduce one named failure and state its root cause
+NARROW_WORKER_KINDS = frozenset({"explore", "transform", "debug"})
+
+
+def is_narrow_worker(session_id: str) -> bool:
+    try:
+        row = db.get_session(session_id) or {}
+    except Exception:
+        return False
+    return row.get("session_type") == "worker" and (row.get("worker_kind") or "") in NARROW_WORKER_KINDS
+
+
+async def _quick_plan(
+    session_id: str, message: str, brief: SessionBrief, *, is_retry: bool = False, gate_ctx: dict | None = None
+) -> ScoutReport:
+    """The run-once later-turn report, with the live memory gate in front.
+
+    The gate runs first (2.0 s deadline) when the mode is live and the turn
+    is eligible. plan -> the mini-scout gets up to 4 s; when late, the turn
+    starts with the gate-query recall and the plan follows as a harness note
+    at the next round boundary (core/scout/plan.py)."""
+    decision = None
+    if gate_ctx is not None:
+        try:
+            from core.scout import gate as gate_mod
+
+            if gate_mod.gate_mode() == "live" and gate_mod.gate_eligible(
+                message,
+                fallback_reason="no_llm",
+                goal_continuation=bool(gate_ctx.get("goal_continuation")),
+                is_retry=is_retry,
+                session_type=getattr(brief, "session_type", "") or "normal",
+                incognito=bool(gate_ctx.get("incognito")),
+            ):
+                decision = await gate_mod.run_gate_live(session_id, message, gate_ctx.get("turn_user_msg_id"))
+                decision["run_mode"] = "live"
+        except Exception as e:
+            logger.debug("live gate failed for %s: %s", session_id, e)
+            decision = None
+    report = await asyncio.to_thread(
+        _build_fallback_report, message, brief, reason="no_llm", session_id=session_id, gate=decision
+    )
+    if decision and decision.get("path") == "plan":
+        await _attach_plan(session_id, message, decision, report, (gate_ctx or {}).get("turn_user_msg_id"))
+    return report
+
+
+async def _attach_plan(
+    session_id: str, message: str, decision: dict, report: ScoutReport, turn_user_msg_id: int | None
+) -> None:
+    from core.scout import plan as plan_mod
+
+    task = asyncio.create_task(plan_mod.build_plan(session_id, message, decision.get("query", "")))
+    done, _ = await asyncio.wait({task}, timeout=plan_mod.PLAN_BLOCK_S)
+    if task not in done:
+        plan_mod.park_late_plan(session_id, task, turn_user_msg_id)
+        report.gate["plan"] = "late"
+        return
+    result = task.result() if not task.cancelled() else {}
+    report.gate["plan"] = result.get("status", "error")
+    if result.get("status") != "ok":
+        return
+    report.scout_plan = result["text"]
+    report.delivered = list(report.delivered or []) + list(result.get("delivered") or [])
+    if result.get("skill") and not report.suggested_skill:
+        report.suggested_skill = result["skill"]
+        report.suggested_skill_source = "keyword"
+    tools = [t for t in result.get("extra_tools") or [] if t not in report.extra_tools]
+    if tools:
+        report.extra_tools = list(report.extra_tools) + tools
+    # The plan covers what the raw entries said; keep only one of them.
+    if report.memory_context:
+        report.memory_context = ""
+        report.delivered = [d for d in report.delivered if d.get("channel") not in ("memory", "memory_ref")]
+    report.gate["entries"] = len(result.get("delivered") or [])
+
+
 def _build_fallback_report(
-    message: str, brief: SessionBrief, *, reason: str = "degraded", session_id: str = ""
+    message: str, brief: SessionBrief, *, reason: str = "degraded", session_id: str = "", gate: dict | None = None
 ) -> ScoutReport:
     """Deterministic fallback when scout LLM fails or is bypassed.
 
     reason: "bypass" when scout was skipped on purpose (cheap turn), "no_llm"
     for a turn that is planned without the scout LLM by design, "degraded" when
-    it ran and produced nothing usable. Only "degraded" warns the agent that
-    its tool list is an uncurated default.
+    it ran and produced nothing usable, "narrow_worker" for a worker of a
+    narrow kind (planned without the scout LLM, like "no_llm"). Only
+    "degraded" warns the agent that its tool list is an uncurated default.
+
+    gate: the live memory gate's decision (run_mode live, path none|recall|
+    plan|phase0). none -> no memory block; recall/plan -> recall with the
+    gate's query; phase0 or absent -> recall with the raw message.
 
     Skills are intentionally excluded — skill discovery requires NLP matching
     which is too expensive for a synchronous fallback. The agent can still
@@ -2534,8 +2683,17 @@ def _build_fallback_report(
     # whole entries, nothing this session wrote, repeats as a reference.
     memory_context = ""
     delivered: list[dict] = []
-    if reason == "no_llm":
-        memory_context, delivered = quick_recall(message, session_id)
+    quick = reason in ("no_llm", "narrow_worker")
+    path = (gate or {}).get("path") or ""
+    if quick and path == "none":
+        # The gate judged this turn needs no memory: only one very strong
+        # hit may still show, and no reference footer.
+        memory_context, delivered = quick_recall(message, session_id, floor=GATE_NONE_STRONG_SCORE, max_entries=1)
+        memory_context = memory_context if any(d["channel"] == "memory" for d in delivered) else ""
+        delivered = [d for d in delivered if d["channel"] == "memory"]
+    elif quick:
+        query = (gate or {}).get("query", "") if path in ("recall", "plan") else ""
+        memory_context, delivered = quick_recall(message, session_id, query=query)
     else:
         try:
             from core.memory.store import get_memory_store
@@ -2578,7 +2736,7 @@ def _build_fallback_report(
         "tool surface. Verify file paths with glob/grep before file_write. Aim "
         "to write any deliverable early."
     )
-    if reason == "no_llm":
+    if quick:
         # Only the LLM scout read the prior grade. A turn without it must not
         # lose the grader's strategy (session 3dc5a307d751). Where the turn
         # ledger renders, it already carries that verdict and strategy, so
@@ -2596,7 +2754,7 @@ def _build_fallback_report(
         from_fallback=True,
         fallback_reason=reason,
     )
-    if reason == "no_llm":
+    if quick:
         # By design, not an outage: the session's one LLM scout already ran.
         # "pending" read as "never validated" in post-mortems and metrics.
         # No tool list: in run-once mode the session's tools are fixed, so a
@@ -2605,6 +2763,8 @@ def _build_fallback_report(
         report.tool_rationale = ""
         report.viability = "inherited"
         report.delivered = delivered
+        if gate:
+            report.gate = dict(gate, entries=sum(1 for d in delivered if d.get("channel") == "memory"))
     return _clamp_to_allowlist(report, brief.tool_allowlist, brief.session_type)
 
 

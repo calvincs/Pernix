@@ -102,14 +102,15 @@ def test_only_typed_later_turns_are_gated(monkeypatch):
     assert not gate.gate_eligible("what port", **ok)
 
 
-def test_the_mode_setting_defaults_to_shadow(monkeypatch):
+def test_the_mode_setting_defaults_to_live(monkeypatch):
+    # Default moved shadow -> live with the live gate (2026-12-08).
     from config import Settings
 
-    assert Settings().scout_gate_mode == "shadow"
-    monkeypatch.setattr("config.settings.scout_gate_mode", "live")
-    assert gate.gate_mode() == "live"
-    monkeypatch.setattr("config.settings.scout_gate_mode", "bogus")
+    assert Settings().scout_gate_mode == "live"
+    monkeypatch.setattr("config.settings.scout_gate_mode", "shadow")
     assert gate.gate_mode() == "shadow"
+    monkeypatch.setattr("config.settings.scout_gate_mode", "bogus")
+    assert gate.gate_mode() == "live"
 
 
 def test_the_gate_waits_for_the_main_call_then_logs_both_hit_lists(env):

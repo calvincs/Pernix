@@ -201,6 +201,13 @@ class ScoutReport:
     # Entries this briefing showed, for the delivery log (one dict each:
     # entry_key, score, channel, content). Never rendered.
     delivered: list = field(default_factory=list)
+    # The memory gate's decision for this turn (live mode): run_mode, path
+    # (none|recall|plan|phase0), query, why, fallback, latency_ms, entries.
+    # Rides on scout.done; never rendered.
+    gate: dict = field(default_factory=dict)
+    # Plan mode (gate said a new task started): the mini-scout's sourced
+    # facts and one approach line, at most 150 words.
+    scout_plan: str = ""
 
     def to_system_prompt_section(self) -> str:
         """Format as text for injection into the main agent's system prompt.
@@ -225,6 +232,8 @@ class ScoutReport:
             )
         if self.known_pitfalls:
             parts.append(self.known_pitfalls)
+        if self.scout_plan:
+            parts.append(f"[SCOUT PLAN — new task, from memory]\n{self.scout_plan}")
         if self.memory_context:
             parts.append(f"[RELEVANT MEMORY]\n{self.memory_context}")
         if self.cross_session_context:
@@ -295,7 +304,7 @@ class ScoutReport:
                 + "\nProceed with extra care and call lookup if recommendations look off."
             )
 
-        if self.from_fallback and self.fallback_reason not in ("bypass", "no_llm"):
+        if self.from_fallback and self.fallback_reason not in ("bypass", "no_llm", "narrow_worker"):
             # Render whenever scout degraded, not only when identity/rules are
             # also missing. The deterministic fallback fills those in from
             # SOUL.md/RULES.md, so gating on them hid the notice exactly when

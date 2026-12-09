@@ -694,6 +694,14 @@ def kill_session_processes(session, *, kill_after: float = 3.0) -> int:
     return len(procs)
 
 
+def _gate_event(gate: dict | None) -> dict:
+    """The gate fields scout.done carries (plain values only)."""
+    if not gate:
+        return {}
+    keys = ("run_mode", "path", "query", "why", "fallback", "latency_ms", "entries", "plan")
+    return {k: gate[k] for k in keys if k in gate}
+
+
 def _log_scout_deliveries(session: AgentSession, scout_report) -> None:
     """One delivery-log row per entry the turn briefing shows. Not for an
     incognito session. Never raises."""
@@ -3347,12 +3355,22 @@ class SessionManager:
             if retry_directive:
                 scout_message = f"{message}\n\n{retry_directive}"
 
+            from core import incognito as _incognito
+            from core.scout import plan as _plan_mod
+
+            # A plan parked for an earlier turn is never delivered into this one.
+            _plan_mod.drop_late_plan(session.session_id)
             scout_report = await run_scout(
                 session.session_id,
                 scout_message,
                 brief,
                 emit=session.emit_event,
                 is_retry=is_retry,
+                gate_ctx={
+                    "turn_user_msg_id": session.current_turn_user_msg_id,
+                    "goal_continuation": bool(getattr(session, "goal_continuation_active", False)),
+                    "incognito": _incognito.is_incognito(session.session_id),
+                },
             )
             session.last_scout_report = scout_report
             await asyncio.to_thread(_log_scout_deliveries, session, scout_report)
@@ -3419,6 +3437,10 @@ class SessionManager:
             "scout_rounds": getattr(scout_report, "scout_rounds", 0),
             "scout_prompt_tokens": scout_report.scout_tokens.prompt_tokens,
             "scout_completion_tokens": scout_report.scout_tokens.completion_tokens,
+            # The live memory gate: run_mode, path (none|recall|plan|phase0),
+            # query, why, fallback, entries, plan status. {} when it did not run.
+            "gate": _gate_event(getattr(scout_report, "gate", None) if not reused_prior else None),
+            "scout_plan": (getattr(scout_report, "scout_plan", "") or "") if not reused_prior else "",
         }
         session.emit_event(scout_event)
         db.add_message(session.session_id, "scout", json.dumps(scout_event))
@@ -3449,8 +3471,10 @@ class SessionManager:
     ) -> None:
         try:
             from core import incognito
-            from core.scout.gate import gate_eligible, run_gate_shadow
+            from core.scout.gate import gate_eligible, gate_mode, run_gate_shadow
 
+            if gate_mode() != "shadow":
+                return  # live mode ran the gate before the briefing
             if not gate_eligible(
                 message,
                 fallback_reason=getattr(scout_report, "fallback_reason", None) if scout_report.from_fallback else None,

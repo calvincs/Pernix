@@ -42,7 +42,7 @@ def _bypass_scout(monkeypatch):
     timeout, fallback, cache hit. All return a report built without ever
     reading the retry text."""
 
-    async def _fake_run_scout(session_id, message, brief=None, emit=None, is_retry=False):
+    async def _fake_run_scout(session_id, message, brief=None, emit=None, is_retry=False, gate_ctx=None):
         return ScoutReport(
             approach_guidance="canned fallback plan",
             from_fallback=True,
@@ -78,7 +78,7 @@ async def test_a_normal_turn_carries_no_directive(monkeypatch, mgr_and_session):
 
     stale = ScoutReport(approach_guidance="plan", retry_directive="lessons from an older turn")
 
-    async def _fake_run_scout(session_id, message, brief=None, emit=None, is_retry=False):
+    async def _fake_run_scout(session_id, message, brief=None, emit=None, is_retry=False, gate_ctx=None):
         return stale
 
     monkeypatch.setattr("core.scout.runner.run_scout", _fake_run_scout)

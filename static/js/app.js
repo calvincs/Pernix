@@ -4717,7 +4717,8 @@ function handleEvent(event) {
             ? `${(event.latency_ms / 1000).toFixed(1)}s`
             : `${event.latency_ms}ms`;
         // A quick plan carries no tool list (the session's tools are fixed).
-        const what = count ? `${count} tools${cache}` : (source || 'no tools');
+        const gateText = scoutGateLabel(event);
+        const what = gateText || (count ? `${count} tools${cache}` : (source || 'no tools'));
         updateStatus(`Scout: ${what} · ${latency}`);
         renderScoutReport(event);
         _scoutContainer = null;
@@ -6665,6 +6666,18 @@ async function _resumeOpenRequest() {
 /** Label for how the scout's plan was made. Run-once ("no_llm") and cheap
  *  ("bypass") turns plan without the scout model on purpose: that is not a
  *  fallback, and calling it one read as an error in every chat. */
+/** The live memory gate's decision in plain words, or '' when it did not
+ *  decide this turn (off, shadow, or it fell back to the quick-plan rules). */
+function scoutGateLabel(event) {
+    const g = event.gate || {};
+    if (g.run_mode !== 'live') return '';
+    const q = g.query ? ` for “${g.query}”` : '';
+    if (g.path === 'none') return g.entries ? 'no memory needed (1 strong match kept)' : 'no memory needed';
+    if (g.path === 'recall') return `recalled ${g.entries || 0} ${g.entries === 1 ? 'entry' : 'entries'}${q}`;
+    if (g.path === 'plan') return g.plan === 'late' ? `new plan${q} (arriving shortly)` : `new plan${q}`;
+    return '';
+}
+
 function scoutSourceLabel(event) {
     if (event.from_cache) return 'cached';
     if (!event.from_fallback) return '';
@@ -6683,9 +6696,12 @@ function renderScoutReport(event) {
     const ms = event.latency_ms || 0;
     const source = scoutSourceLabel(event);
     const cache = source ? ` ${source}` : '';
-    const headerText = count
-        ? `scout — ${count} tools, ${ms}ms${cache}`
-        : `scout — ${ms}ms${cache}`;
+    const gateText = scoutGateLabel(event);
+    const headerText = gateText
+        ? `scout — ${gateText}, ${ms}ms`
+        : count
+            ? `scout — ${count} tools, ${ms}ms${cache}`
+            : `scout — ${ms}ms${cache}`;
 
     const header = el('div', { class: 'scout-activity-header' }, [
         el('span', { class: 'scout-toggle' }, [icon('chevron-down', { size: 10 })]),
@@ -6694,6 +6710,21 @@ function renderScoutReport(event) {
 
     // Build report body
     const sections = [];
+
+    if (gateText) {
+        const why = (event.gate && event.gate.why) ? `\nwhy: ${event.gate.why}` : '';
+        sections.push(el('div', { class: 'scout-section' }, [
+            el('div', { class: 'scout-section-label' }, [text('memory gate')]),
+            el('div', { class: 'scout-section-body' }, [text(gateText + why)]),
+        ]));
+    }
+
+    if (event.scout_plan) {
+        sections.push(el('div', { class: 'scout-section' }, [
+            el('div', { class: 'scout-section-label' }, [text('plan')]),
+            el('div', { class: 'scout-section-body' }, [text(event.scout_plan)]),
+        ]));
+    }
 
     if (event.approach) {
         sections.push(el('div', { class: 'scout-section' }, [
