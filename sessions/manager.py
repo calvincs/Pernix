@@ -1709,6 +1709,9 @@ class SessionManager:
         from core.llm.client import get_llm_client as _get_client
 
         _get_client().purge_session(session_id)
+        from core.scout import filehint as _filehint
+
+        _filehint.drop_session(session_id)
         # Kernel shutdown rides a daemon thread (plan 2b): the snapshot is
         # seconds of blocking IO and remove() runs on the event loop. The
         # snapshot preserves the namespace for revival if the session comes

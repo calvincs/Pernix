@@ -10,7 +10,7 @@
     session's one LLM scout.
 3:  narrow worker kinds get the model-free report (setting, default off).
 4:  a tool call naming a host or command with an unseen lesson gets one
-    hint line; large reads point to rlm_process; installs to a skill.
+    hint line; installs point to a skill (large reads: see test_2026-12-08_file_hint).
 """
 
 from __future__ import annotations
@@ -353,15 +353,13 @@ def test_a_command_with_an_unseen_lesson_gets_one_hint_once(hint_env):
     assert rows == {"pernix.lessons@1700000000"}
 
 
-def test_a_large_read_points_to_rlm(monkeypatch):
+def test_a_large_read_alone_no_longer_adds_a_line(monkeypatch):
+    # Replaced 2026-12-08 by the model-decided large-file tip (core/scout/filehint.py).
     monkeypatch.setattr("config.settings.rlm_enabled", True)
-    reg = SimpleNamespace(exists=lambda n: True, is_disabled=lambda n: False)
-    monkeypatch.setattr("core.tools.registry.get_registry", lambda: reg)
     monkeypatch.setattr("core.memory.store.get_memory_store", lambda: None)
     sid = db.create_session()
-    line = hints.tool_hint(sid, "file_read", {"path": "big.log"}, "x" * (hints.LARGE_READ_CHARS + 1))
-    assert "rlm_process" in line
-    assert hints.tool_hint(sid, "file_read", {"path": "b2"}, "x" * (hints.LARGE_READ_CHARS + 1)) == ""
+    assert hints.tool_hint(sid, "file_read", {"path": "big.log"}, "x" * 70_000) == ""
+    assert not hasattr(hints, "LARGE_READ_CHARS")
 
 
 def test_an_install_points_to_a_matching_skill(monkeypatch):

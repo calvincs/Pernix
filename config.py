@@ -391,7 +391,8 @@ class Settings:
     # model-free report instead of the LLM scout. Off: every worker scouts.
     scout_workers_quick_plan: bool = False
     # Mid-turn hints on tool results: a lesson on the host or command a call
-    # names, rlm_process for a large read, a skill for an install/build.
+    # names, a skill for an install/build, a local-model tip on working with
+    # a large workspace file (core/scout/filehint.py).
     scout_tool_hints_enabled: bool = True
     # Per-item char cap on memory search results injected into scout's user
     # content. Smaller = less context pressure on long-running sessions.

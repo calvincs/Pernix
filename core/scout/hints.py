@@ -2,9 +2,9 @@
 
 Scout's third clock: no model call, no wait. When a tool call names a host
 or a command that a stored lesson covers, and this session has not been
-shown that lesson, one line is added to the tool result. A large file read
-points to rlm_process; an install or build command points to a matching
-skill. Before this, lessons reached a tool result only after a failure
+shown that lesson, one line is added to the tool result. An install or
+build command points to a matching skill. (Tips on working with a large
+file are decided by the local model: core/scout/filehint.py.) Before this, lessons reached a tool result only after a failure
 (core/lessons.py error_hint).
 
 Limits: one hint per result, each entry once per session, every hint
@@ -22,8 +22,6 @@ from db import models as db
 
 logger = logging.getLogger("pernix.scout.hints")
 
-# A file_read result longer than this points to rlm_process.
-LARGE_READ_CHARS = 60_000
 _URL_ARG_KEYS = ("url", "urls", "start_url")
 # Commands too common for a lesson on them to be a useful hint every session.
 _COMMON_COMMANDS = frozenset(
@@ -114,22 +112,6 @@ def _lesson_hint(session_id: str, tool: str, args: dict, shown: set[str]) -> tup
     return "", "", ""
 
 
-def _rlm_hint(tool: str, content: str, shown: set[str]) -> tuple[str, str]:
-    if tool != "file_read" or len(content or "") < LARGE_READ_CHARS or "rlm:large_read" in shown:
-        return "", ""
-    if not getattr(settings, "rlm_enabled", False):
-        return "", ""
-    from core.tools.registry import get_registry
-
-    reg = get_registry()
-    if not reg.exists("rlm_process") or reg.is_disabled("rlm_process"):
-        return "", ""
-    return "rlm:large_read", (
-        f"[harness hint] This file is large ({len(content):,} chars). For questions over the whole file, "
-        "rlm_process reads it in pieces without filling your context."
-    )
-
-
 def _skill_hint(tool: str, args: dict, shown: set[str]) -> tuple[str, str]:
     if tool == "install_package":
         text = " ".join(str(v) for v in (args or {}).values())
@@ -171,9 +153,7 @@ def tool_hint(
                 logger.info("scout.hint lesson session=%s key=%s", session_id[:12], key)
                 return line
         if not failed:
-            key, line = _rlm_hint(tool, content, shown)
-            if not line:
-                key, line = _skill_hint(tool, args, shown)
+            key, line = _skill_hint(tool, args, shown)
             if line:
                 _log(session_id, turn_user_msg_id, key, line)
                 logger.info("scout.hint session=%s key=%s", session_id[:12], key)

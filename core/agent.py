@@ -278,6 +278,9 @@ class StuckDetector:
     # the session's workspace roots, or None. Unset means no path resolves, so
     # the grind hint stays quiet rather than firing on directories or names.
     resolve_path: Callable[[str], Path | None] | None = None
+    # Signal 12 stays quiet for a file that already got a large-file tip this
+    # session (core/scout/filehint.py).
+    file_hint_shown: Callable[[Path], bool] | None = None
 
     def _grind_signal(self, tool_calls: list[dict]) -> None:
         """Signal 12: the same LARGE file read in windows over and over.
@@ -332,6 +335,8 @@ class StuckDetector:
                 key = str(target)
                 self.file_read_counts[key] = self.file_read_counts.get(key, 0) + 1
                 if self.file_read_counts[key] >= 5 and getattr(settings, "rlm_enabled", False):
+                    if self.file_hint_shown is not None and self.file_hint_shown(target):
+                        return
                     self.behavioral_flags.add("rlm_hint")
                     self.pending_hints.append(
                         f"[harness hint] '{cand}' is {size // 1024} KB and you have read parts of it 5+ "
@@ -2110,7 +2115,12 @@ async def run_agent(
 
     # Tool loop state
     _roots = _workspace_roots(session)
-    stuck = StuckDetector(resolve_path=lambda p: _resolve_in_roots(p, _roots))
+    from core.scout import filehint as _filehint_mod
+
+    stuck = StuckDetector(
+        resolve_path=lambda p: _resolve_in_roots(p, _roots),
+        file_hint_shown=lambda p: _filehint_mod.hint_delivered(session_id, p, _roots),
+    )
     tool_failures: dict[str, list[str]] = {}
     nudges_fired: set[str] = set()  # one harness nudge per pattern per turn
     gate = _ToolCallGate(
@@ -3693,6 +3703,7 @@ async def _record_round_results(
     """
     from core.harness.nudges import evaluate as _nudge_eval
 
+    _fh_roots = _workspace_roots(session)
     for item, result in zip(parsed_calls, results):
         tc = item["tc"]
         # The tool name and the miss/unavailable flags ride along so a recent
@@ -3775,6 +3786,29 @@ async def _record_round_results(
             )
             if _hint:
                 stored_content = stored_content + "\n\n" + _hint
+
+        # Large-file tip (core/scout/filehint.py): a stat-only trigger records
+        # touches of a large workspace file and may start a background
+        # decision on the local model; a tip it produced rides on the next
+        # result with no other hint. Never waits on the model.
+        try:
+            from core.scout import filehint as _filehint
+
+            _sid = getattr(session, "session_id", "")
+            _fh_req = await asyncio.to_thread(
+                _filehint.observe, _sid, result.tool_name, _args, result.content, _fh_roots, failed=_failed
+            )
+            if not _hint and not _failed:
+                _fh_line = await asyncio.to_thread(
+                    _filehint.take_ready, _sid, getattr(session, "current_turn_user_msg_id", None)
+                )
+                if _fh_line:
+                    _hint = _fh_line
+                    stored_content = stored_content + "\n\n" + _fh_line
+            if _fh_req is not None:
+                _filehint.start(_fh_req, getattr(session, "current_turn_user_msg_id", None), active_tools)
+        except Exception:
+            logger.debug("file hint failed", exc_info=True)
 
         # Source stamp (core/source_stamp.py): a read (file_read or a shell
         # cat/head/tail/sed -n) of a dated document or

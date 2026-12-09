@@ -243,7 +243,7 @@ const SECTIONS = [
             { key: 'scout_workers_quick_plan', label: 'Narrow Workers Skip the Scout Model', type: 'bool', advanced: true,
               hint: 'Explore, transform and debug workers get the quick plan instead of a model-written one.' },
             { key: 'scout_tool_hints_enabled', label: 'Hints on Tool Results', type: 'bool', advanced: true,
-              hint: 'Adds one line to a tool result when a lesson, a skill or the big-document reader fits what the agent just did.' },
+              hint: 'Adds one line to a tool result when a lesson or a skill fits what the agent just did, or a tip on how to work with a large file fits the request.' },
             { key: 'forced_followup_enabled', label: 'Forced Follow-up Nudge', type: 'bool' },
             { key: 'forced_followup_max_per_turn', label: 'Max Forced Follow-ups / Turn', type: 'number', min: 0, max: 5, advanced: true },
             { key: 'steer_interrupt_stream_after_s', label: 'Correction Stops a Generation After (seconds, 0 = off)', type: 'number', min: 0, hint: 'A message you send while the model has been writing for at least this long stops that reply, so your correction is read next.' },
