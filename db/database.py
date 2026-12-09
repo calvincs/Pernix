@@ -1532,6 +1532,18 @@ MIGRATIONS: list[tuple[int, str, list[str]]] = [
             "CREATE INDEX IF NOT EXISTS idx_scout_gate_shadow_session ON scout_gate_shadow(session_id)",
         ],
     ),
+    (
+        56,
+        "memory gate live: run mode, chosen path and fallback reason",
+        [
+            # live | shadow: whether the decision changed the briefing.
+            "ALTER TABLE scout_gate_shadow ADD COLUMN run_mode TEXT NOT NULL DEFAULT 'shadow'",
+            # none | recall | plan | phase0 (the Phase 0 rules were used).
+            "ALTER TABLE scout_gate_shadow ADD COLUMN path TEXT",
+            # Why the Phase 0 rules were used: timeout, skipped: busy, parse_error...
+            "ALTER TABLE scout_gate_shadow ADD COLUMN fallback TEXT",
+        ],
+    ),
 ]
 
 

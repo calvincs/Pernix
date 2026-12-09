@@ -285,12 +285,12 @@ def test_delivery_and_gate_rows_go_with_the_session():
     assert removed.get("scout_deliveries") == 1 and removed.get("scout_gate_shadow") == 1
 
 
-def test_migration_55_is_last_and_ascending():
+def test_migrations_are_ascending_through_55():
     from db import database
 
     versions = [m[0] for m in database.MIGRATIONS]
     assert versions == sorted(versions) and len(set(versions)) == len(versions)
-    assert versions[-1] == 55
+    assert 55 in versions
 
 
 # 0.11 ---------------------------------------------------------------------

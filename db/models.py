@@ -5503,16 +5503,20 @@ def log_scout_gate_shadow(
     latency_ms: int | None = None,
     gate_hits: list | None = None,
     raw_hits: list | None = None,
+    run_mode: str = "shadow",
+    path: str = "",
+    fallback: str = "",
 ) -> None:
-    """One row per gate decision (or skip). Never raises."""
+    """One row per gate decision (or skip), live or shadow. Never raises."""
     if not session_id:
         return
     try:
         with connect_sessions() as conn:
             conn.execute(
                 """INSERT INTO scout_gate_shadow
-                   (session_id, turn_user_msg_id, status, mode, query, why, latency_ms, gate_hits, raw_hits)
-                   VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                   (session_id, turn_user_msg_id, status, mode, query, why, latency_ms, gate_hits, raw_hits,
+                    run_mode, path, fallback)
+                   VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
                 (
                     session_id,
                     turn_user_msg_id,
@@ -5523,6 +5527,9 @@ def log_scout_gate_shadow(
                     latency_ms,
                     json.dumps(gate_hits or []),
                     json.dumps(raw_hits or []),
+                    run_mode,
+                    path,
+                    fallback,
                 ),
             )
     except sqlite3.Error as e:
