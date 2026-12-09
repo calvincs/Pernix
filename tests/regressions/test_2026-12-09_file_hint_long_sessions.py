@@ -306,3 +306,27 @@ def test_files_are_bounded(env, monkeypatch):
         os.utime(env.ws / name, (time.time() - 3600, time.time() - 3600))
         _touch(env, env.uid, cmd=f"wc -l {name}")
     assert [p.name for p in filehint._sessions[env.sid].files] == ["b.log", "c.log"]
+
+
+def test_a_turn_that_waited_on_workers_still_settles_its_tip(env, monkeypatch):
+    # The turn's verdict was made under the user's message id; after the
+    # worker wait the turn closes under a later id. The outcome must still land.
+    monkeypatch.setattr("config.settings.rlm_enabled", True)
+    reg = SimpleNamespace(exists=lambda n: True, is_disabled=lambda n: False)
+    monkeypatch.setattr("core.tools.registry.get_registry", lambda: reg)
+    env.client.reply = RLM_TIP
+    _decide(_touch(env, env.uid), env.uid, tools=("bash", "rlm_process"))
+    assert filehint.take_ready(env.sid, env.uid)
+    _touch(env, env.uid, tool="rlm_process", args={"task": "explain", "source": "big.log"})
+    assert filehint.close_turn(env.sid, env.uid + 40) == 1
+    row = _rows(env.sid)[-1]
+    assert (row["followed"], row["post_accesses"]) == (1, 1)
+
+
+def test_a_new_turn_settles_the_last_turns_verdict_when_close_never_ran(env):
+    _decide(_touch(env, env.uid), env.uid)
+    _touch(env, env.uid)
+    t2 = env.uid + 5
+    _touch(env, t2)
+    first = _rows(env.sid)[0]
+    assert first["post_accesses"] is not None

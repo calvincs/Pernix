@@ -535,6 +535,7 @@ def observe(
         started = _turn_started(turn) if new_turn else None
         req_text, typed = _request(session_id, turn) if new_turn else ("", False)
         rows: list[dict] = []
+        settled: list[tuple[int | None, dict]] = []
         out: Request | None = None
         with _lock:
             st = _state(session_id)
@@ -562,7 +563,8 @@ def observe(
                     fs.turn_id, fs.turn_count = turn, 0
                     fs.decisions, fs.verdict = 0, ""
                     fs.count_at_verdict, fs.chars_at_verdict = fs.count, fs.chars
-                    fs.turn_log, fs.pending = [], []
+                    settled.extend(_settle(fs))
+                    fs.turn_log = []
                 if turn is not None and st.turn_started is not None and mtime >= st.turn_started:
                     fs.written_turn, fs.written = turn, True
                 fs.turn_count += 1
@@ -579,6 +581,8 @@ def observe(
                 out.session_id, out.others = session_id, len(found) - 1
         for row in rows:
             _write_row(session_id, row)
+        for row_id, fields in settled:
+            db.update_scout_file_verdict(row_id, **fields)
         return out
     except Exception as e:
         logger.debug("filehint observe failed for %s: %s", session_id, e)
@@ -1060,10 +1064,37 @@ def take_ready(session_id: str, turn_user_msg_id: int | None = None) -> str:
         return ""
 
 
-def close_turn(session_id: str, turn_user_msg_id: int) -> int:
+def _settle(fs: FileState) -> list[tuple[int | None, dict]]:
+    """Outcome fields for every pending verdict on this file, and clear them
+    (caller holds _lock). A tip never delivered has no outcome to record."""
+    updates: list[tuple[int | None, dict]] = []
+    for p in fs.pending:
+        if p["action"] == "tip" and not p["delivered"]:
+            continue
+        post = fs.turn_log[p["mark"] :]
+        fields = {"post_accesses": len(post), "post_chars": sum(c for _, c in post)}
+        if p["action"] == "tip":
+            ways = [w for w, _ in post]
+            if p["way"] in WAYS:
+                hit = p["way"] if p["way"] in ways else None
+            else:
+                hit = next((w for w in ways if w != p["decided_way"]), None)
+            fields["followed"] = 1 if hit else 0
+            fields["followed_way"] = hit
+            for prior in fs.prior:
+                if prior.get("turn") == p["turn"] and prior.get("action") == "tip":
+                    prior["followed"] = fields["followed"]
+        updates.append((p["row_id"], fields))
+    fs.pending = []
+    return updates
+
+
+def close_turn(session_id: str, turn_user_msg_id: int | None = None) -> int:
     """At turn close: how the file was accessed after each verdict (after
-    delivery for a tip), and whether a delivered tip was followed. Never
-    raises; returns rows updated."""
+    delivery for a tip), and whether a delivered tip was followed. Settles
+    every pending verdict in the session, not only those of the closing id:
+    a turn that waited on workers closes under a later message id than the
+    one its verdicts were made in. Never raises; returns rows updated."""
     try:
         updates: list[tuple[int | None, dict]] = []
         with _lock:
@@ -1071,28 +1102,7 @@ def close_turn(session_id: str, turn_user_msg_id: int) -> int:
             if st is None:
                 return 0
             for fs in st.files.values():
-                keep = []
-                for p in fs.pending:
-                    if p["turn"] != turn_user_msg_id or fs.turn_id != turn_user_msg_id:
-                        keep.append(p)
-                        continue
-                    if p["action"] == "tip" and not p["delivered"]:
-                        continue
-                    post = fs.turn_log[p["mark"] :]
-                    fields = {"post_accesses": len(post), "post_chars": sum(c for _, c in post)}
-                    if p["action"] == "tip":
-                        ways = [w for w, _ in post]
-                        if p["way"] in WAYS:
-                            hit = p["way"] if p["way"] in ways else None
-                        else:
-                            hit = next((w for w in ways if w != p["decided_way"]), None)
-                        fields["followed"] = 1 if hit else 0
-                        fields["followed_way"] = hit
-                        for prior in fs.prior:
-                            if prior.get("turn") == turn_user_msg_id and prior.get("action") == "tip":
-                                prior["followed"] = fields["followed"]
-                    updates.append((p["row_id"], fields))
-                fs.pending = keep
+                updates.extend(_settle(fs))
         for row_id, fields in updates:
             db.update_scout_file_verdict(row_id, **fields)
         return len(updates)
