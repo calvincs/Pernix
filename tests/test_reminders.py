@@ -140,7 +140,7 @@ def test_firing_sends_an_interrupt_notice_with_the_text_and_forgets_the_reminder
     assert (row["category"], row["tier"], row["title"], row["body"]) == (
         "reminders.due",
         "interrupt",
-        "Reminder",
+        "Timer",
         "Tea is ready",
     )
     assert row["link"] == {"kind": "session", "id": sid}
@@ -162,7 +162,7 @@ def test_a_cancelled_reminder_does_not_fire(sse):
 def test_a_reminder_that_fires_long_after_its_time_is_labelled_late(sse):
     rem = reminders.create("Stand-up", in_seconds=60)
     reminders.fire(rem["id"], now=reminders._due(rem) + timedelta(minutes=40))
-    assert sse.events[0]["title"] == "Late reminder" and sse.events[0]["body"] == "Stand-up"
+    assert sse.events[0]["title"] == "Late timer" and sse.events[0]["body"] == "Stand-up"
 
 
 def test_a_reminder_from_an_incognito_session_is_kept_without_the_session(monkeypatch, sse):
@@ -207,7 +207,7 @@ async def test_a_new_reminder_is_armed_on_the_running_scheduler_and_fires_on_tim
             if sse.events:
                 break
             await asyncio.sleep(0.02)
-        assert [(e["title"], e["body"]) for e in sse.events] == [("Reminder", "One second")]
+        assert [(e["title"], e["body"]) for e in sse.events] == [("Timer", "One second")]
     finally:
         reminders._scheduler.shutdown(wait=False)
 
@@ -270,3 +270,22 @@ async def test_rest_set_list_cancel():
         assert (await client.delete(f"/api/reminders/{body['id']}")).json() == {"status": "cancelled", "id": body["id"]}
         assert (await client.delete(f"/api/reminders/{body['id']}")).status_code == 404
         assert (await client.get("/api/reminders")).json()["count"] == 0
+
+
+def test_kind_defaults_and_choice():
+    from core.extensions.scheduling import reminders as r
+
+    assert r._kind("", 300) == "timer"
+    assert r._kind(None, None) == "reminder"
+    assert r._kind("reminder", 300) == "reminder"
+    assert r._kind("TIMER", None) == "timer"
+    assert r._kind("bogus", None) == "reminder"
+
+
+def test_title_says_timer_or_reminder():
+    from core.extensions.scheduling import reminders as r
+
+    assert r._title("timer", False) == "Timer"
+    assert r._title("timer", True) == "Late timer"
+    assert r._title("reminder", False) == "Reminder"
+    assert r._title("", True) == "Late reminder"

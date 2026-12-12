@@ -24,7 +24,7 @@ async def list_reminders():
 
 @router.post("/api/reminders")
 async def create_reminder(body: dict):
-    """Set a reminder: {text, in_seconds | at, session_id?}. `at` is server
+    """Set a reminder: {text, in_seconds | at, session_id?, kind?}. `at` is server
     local time ('HH:MM', '9am', 'YYYY-MM-DD HH:MM') unless it carries an offset."""
     from core.extensions.scheduling import reminders
 
@@ -35,6 +35,7 @@ async def create_reminder(body: dict):
             body.get("in_seconds"),
             str(body.get("at") or ""),
             str(body.get("session_id") or ""),
+            str(body.get("kind") or ""),
         )
     except ValueError as e:
         raise HTTPException(400, detail=str(e)) from None

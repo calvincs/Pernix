@@ -185,6 +185,7 @@ def describe(rem: dict, now: datetime | None = None) -> dict:
     return {
         "id": rem["id"],
         "text": rem.get("text", ""),
+        "kind": rem.get("kind", "reminder"),
         "due_at": rem["due_at"],
         "due_local": _local(due, now),
         "in_seconds": max(0, int((due - now).total_seconds())),
@@ -255,6 +256,12 @@ def init_reminders() -> int:
     return armed
 
 
+def _title(kind: str, late: bool) -> str:
+    """The notice title. Devices read it: a title with 'timer' rings harder than a reminder."""
+    word = "timer" if kind == "timer" else "reminder"
+    return f"Late {word}" if late else word.capitalize()
+
+
 async def _fire(rid: str) -> str:
     """APScheduler entry point (runs on the event loop)."""
     return fire(rid)
@@ -275,7 +282,7 @@ def fire(rid: str, now: datetime | None = None) -> str:
     session_id = rem.get("session_id", "")
     nid = notices.notify(
         CATEGORY,
-        "Late reminder" if late else "Reminder",
+        _title(rem.get("kind", "reminder"), late),
         text,
         session_id=session_id,
         subject=rid,
@@ -290,7 +297,19 @@ def fire(rid: str, now: datetime | None = None) -> str:
 # ---------------------------------------------------------------------------
 
 
-def create(text: str, in_seconds=None, at: str = "", session_id: str = "") -> dict:
+KINDS = ("timer", "reminder")
+
+
+def _kind(kind, in_seconds) -> str:
+    """'timer' (rings hard until stopped) or 'reminder' (a gentler alert). The model may choose;
+    when it does not, a delay is a timer and a clock time is a reminder."""
+    kind = str(kind or "").strip().lower()
+    if kind in KINDS:
+        return kind
+    return "timer" if in_seconds not in (None, "", 0, "0") else "reminder"
+
+
+def create(text: str, in_seconds=None, at: str = "", session_id: str = "", kind: str = "") -> dict:
     """Save and arm a reminder. Raises ValueError on bad input."""
     text = " ".join((text or "").split())
     if not text:
@@ -309,6 +328,7 @@ def create(text: str, in_seconds=None, at: str = "", session_id: str = "") -> di
     rem = {
         "id": "r" + secrets.token_hex(3),
         "text": text,
+        "kind": _kind(kind, in_seconds),
         "due_at": due.isoformat(),
         "created_at": now.isoformat(),
         "session_id": session_id or "",
@@ -355,16 +375,16 @@ def cancel(ref: str) -> list[dict]:
 # ---------------------------------------------------------------------------
 
 
-def set_reminder(text: str = "", in_seconds=None, at: str = "", _context: dict | None = None) -> str:
+def set_reminder(text: str = "", in_seconds=None, at: str = "", kind: str = "", _context: dict | None = None) -> str:
     """Set a one-shot reminder or timer."""
     try:
-        rem = create(text, in_seconds, at, session_id=(_context or {}).get("session_id", ""))
+        rem = create(text, in_seconds, at, session_id=(_context or {}).get("session_id", ""), kind=kind)
     except ValueError as e:
         return f"Error: {e}"
     now = _now()
     due = _due(rem)
     return (
-        f'Reminder set (id {rem["id"]}): "{rem["text"]}" at {_local(due, now)}, '
+        f'{rem["kind"].capitalize()} set (id {rem["id"]}): "{rem["text"]}" at {_local(due, now)}, '
         f"in {_span((due - now).total_seconds())}. It alerts the user by itself at that time. "
         "Do not wait, sleep or check on it: tell the user what is set and for when, now."
     )
@@ -377,7 +397,7 @@ def list_reminders(_context: dict | None = None) -> str:
         return "No reminders are waiting."
     now = _now()
     return "\n".join(
-        f'- {r["id"]}: "{r.get("text", "")}" at {_local(_due(r), now)} '
+        f'- {r["id"]}: {r.get("kind", "reminder")} "{r.get("text", "")}" at {_local(_due(r), now)} '
         f"(in {_span((_due(r) - now).total_seconds())})"
         for r in items
     )
@@ -406,7 +426,9 @@ def register(reg) -> None:
             "Set a timer, alarm or reminder: at the given time the user is alerted with `text` (on screen "
             "and spoken on voice devices). Returns at once, so use it for every 'set a timer', 'remind me', "
             "'wake me', 'tell me in N minutes' request. NEVER wait with sleep. No confirmation is needed. "
-            "Give in_seconds for a delay, or at for a clock time."
+            "Give in_seconds for a delay, or at for a clock time. Set kind: 'timer' rings loudly and "
+            "keeps ringing until stopped (cooking, countdowns, 'wake me'); 'reminder' is a gentler alert "
+            "(appointments, things to do). Use your judgment; if it is truly unclear, ask the user."
         ),
         parameters={
             "type": "object",
@@ -415,6 +437,12 @@ def register(reg) -> None:
                     "type": "string",
                     "description": "What to tell the user when it is due, e.g. 'Your 10 minute timer is done' "
                     "or 'Dentist appointment at 9'",
+                },
+                "kind": {
+                    "type": "string",
+                    "enum": ["timer", "reminder"],
+                    "description": "timer = loud, repeats until stopped; reminder = gentle. Default: timer "
+                    "for in_seconds, reminder for at",
                 },
                 "in_seconds": {"type": "number", "description": "Delay from now in seconds (5 minutes = 300)"},
                 "at": {
