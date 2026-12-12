@@ -404,6 +404,10 @@ TOOL_POLICY: dict[str, str] = {
     "remove_scheduled_job": "warn",
     "set_job_state": "warn",
     "test_job": "warn",
+    # reminders outlive the session too, and carry their text
+    "list_reminders": "allow",
+    "set_reminder": "warn",
+    "cancel_reminder": "warn",
     # server-wide configuration
     "mcp_list_servers": "allow",
     "mcp_add_server": "warn",
@@ -440,6 +444,8 @@ KEPT_AFTER_DELETE: dict[str, str] = {
     "remove_scheduled_job": "the removal of a scheduled job",
     "set_job_state": "a change to a scheduled job",
     "test_job": "a test run of a scheduled job",
+    "set_reminder": "a reminder, with its text",
+    "cancel_reminder": "the removal of a reminder",
     "mcp_add_server": "a tool server in the server settings",
     "mcp_remove_server": "a change to the server settings",
     "mcp_reload_server": "a change to the server settings",

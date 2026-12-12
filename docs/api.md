@@ -1037,6 +1037,16 @@ GET    /api/jobs/events       SSE stream of job events
 
 **Validate.** `POST /api/jobs/{name}/validate` re-checks a stored job's spec — cron expression parses, prompt is non-trivial, every entry in `allowed_tools` exists (hard errors); an unknown model is a warning. The result is persisted on the job and returned as `{"name", "validation"}`, which is what drives the valid / invalid / unvalidated badges in the jobs panel. Creating or editing a job validates it automatically; this endpoint is for re-checking one whose world may have changed underneath it (a renamed tool, a removed model).
 
+**Reminders.** One-shot timers and reminders are not jobs: no session opens and no model runs. When one is due the user gets an interrupt notification, category `reminders.due`, whose body is the reminder text. The agent sets them with the `set_reminder` tool.
+
+```
+GET    /api/reminders         Reminders that have not fired yet ({items, count})
+POST   /api/reminders         Set one: {text, in_seconds | at, session_id?}
+DELETE /api/reminders/{id}    Cancel a waiting reminder
+```
+
+`at` is server local time (`HH:MM`, `9am`, `YYYY-MM-DD HH:MM`) unless it carries an offset. Reminders are saved in `data/reminders.json`; one whose time passed while the server was down fires about 20 s after the next start, titled "Late reminder".
+
 **Test.** `POST /api/jobs/{name}/test` dry-runs the prompt once in a throwaway temp workspace under the job's own model and allow-list, writes **no** `cron_runs` row, and keeps the transcript as a `Job test: <name>` session. See [guides/scheduling-cron.md](guides/scheduling-cron.md).
 
 ---

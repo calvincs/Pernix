@@ -2413,6 +2413,7 @@ const NOTIFY_AREA_LABELS = {
     external: ['External messages', 'Messages from outside services and integrations'],
     sessions: ['Sessions', 'A turn that ran out of goal budget or errored, or a session busy for over a day'],
     jobs: ['Scheduled jobs', 'Job failures, test runs, and jobs left uncertain by a restart'],
+    reminders: ['Reminders and timers', 'A reminder or timer you asked for has come due'],
     skills: ['Skills', 'Rollbacks, auto-applied proposals and skills at their size cap'],
     review: ['Waiting for review', 'The one "N skill proposals wait for your decision" item'],
     dream: ['Dreaming', 'Corrections applied, credential-like text found, and stalled queues'],

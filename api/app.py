@@ -300,6 +300,13 @@ async def lifespan(app: FastAPI):
         init_scheduler()
     except Exception as e:
         logger.warning("Scheduler init failed: %s", e)
+    # One-shot reminders: their own scheduler; overdue ones fire late.
+    try:
+        from core.extensions.scheduling.reminders import init_reminders
+
+        init_reminders()
+    except Exception as e:
+        logger.warning("Reminder init failed: %s", e)
 
     # 4b. Deploy detection: the boot stamp the turn ledger reads. APP_VERSION
     # plus the git sha when one is obtainable (the baked image usually has no
@@ -776,6 +783,7 @@ from api.routers import (
     privacy,
     push,
     questions,
+    reminders,
     rlm,
     sessions,
     skills,
@@ -798,6 +806,7 @@ app.include_router(context.router)
 app.include_router(questions.router)
 app.include_router(workspace.router)
 app.include_router(jobs.router)
+app.include_router(reminders.router)
 app.include_router(skills.router)
 app.include_router(push.router)
 app.include_router(rlm.router)

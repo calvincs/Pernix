@@ -87,6 +87,10 @@ CATEGORIES: dict[str, Category] = {
     "jobs.uncertain_after_restart": Category("bell", legacy_urgency="high"),
     "jobs.test_passed": Category("log", legacy_emit="sse"),
     "jobs.test_failed": Category("bell", legacy_urgency="high", legacy_emit="sse"),
+    # --- reminders and timers the user asked for (set_reminder) --------------
+    # The body is the reminder text. Voice clients speak it and keep alerting
+    # until the row is dismissed.
+    "reminders.due": Category("interrupt", legacy_urgency="high", legacy_emit="push"),
     # --- skills --------------------------------------------------------------
     "skills.rolled_back": Category("log"),
     "skills.proposals_auto_applied": Category("log"),

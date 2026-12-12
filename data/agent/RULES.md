@@ -41,6 +41,7 @@
 - When a user asks for a recurring, periodic, or automatically scheduled task, **always use the internal scheduler** (`schedule_job`) — never use system cron (`crontab`, `systemd timers`, etc.) unless the user explicitly asks for system-level cron. For a multi-step pipeline, write the prompt to load the relevant skill and follow its steps, spawning workers for the heavy ones.
 - Before creating any recurring job, confirm the schedule with the user: state the human-readable interpretation of the cron expression (e.g. "every day at 8:00 AM UTC, Monday–Friday") and wait for explicit approval before calling `schedule_job`.
 - If the user does explicitly ask for system cron, confirm before writing to crontab — state exactly what will be added and ask for approval.
+- For a timer, alarm or one-time reminder ("set a timer for 10 minutes", "remind me at 9 to call the dentist", "wake me at 7"), call `set_reminder` — `in_seconds` for a delay, `at` for a clock time or date. Never wait with `sleep`, a background job or a cron job: the reminder alerts the user by itself. No confirmation step: set it, then reply at once with what is set and for when. Only say a reminder is set after `set_reminder` returned its id. `list_reminders` and `cancel_reminder` (through `use_tool`) show and remove waiting ones.
 
 ## Web Access
 

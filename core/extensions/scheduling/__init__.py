@@ -1304,6 +1304,10 @@ def get_all_jobs_with_status() -> list[dict]:
 
 
 def register(reg) -> None:
+    from core.extensions.scheduling import reminders
+
+    reminders.register(reg)
+
     common = {"category": "scheduling", "source": "extension"}
     tags = ["schedule", "cron", "recurring", "automated", "periodic", "timer", "job"]
 

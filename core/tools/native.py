@@ -16,6 +16,10 @@ conversation. An agent that did not have them in view wrote its own daemon,
 socket and escape-code parser instead (a web terminal game, 2026-11-18), and
 rewrote it four times.
 
+set_reminder is native because a timer is asked for in one short spoken
+sentence, and an agent that did not have it in view ran `sleep 65` in bash
+instead: the voice turn hung for 74 s and no reminder existed (2026-12-12).
+
 goal_create is native because the moment it matters is mid-turn on a long
 job, when the agent would otherwise have to discover it through lookup: a
 319-video ingest never found it and stopped at every budget cut.
@@ -57,6 +61,7 @@ NATIVE_TOOLS = frozenset(
         "search_sessions",
         "search_web",
         "session_read",
+        "set_reminder",
         "spawn_worker",
         "terminal",
         "use_tool",

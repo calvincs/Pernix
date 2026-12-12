@@ -121,7 +121,7 @@ async def test_settings_get_exposes_areas_from_registry():
         assert key in data
     areas = data["notify_areas"]
     assert set(areas) == {area_of(c) for c in CATEGORIES}
-    assert len(areas) == 9  # adaptive retired in 3.2, canary in 2026-12
+    assert len(areas) == 10  # adaptive retired in 3.2, canary in 2026-12, reminders added 2026-12
     for area, info in areas.items():
         cats = [c for c in CATEGORIES if area_of(c) == area]
         assert info["categories"] == cats
