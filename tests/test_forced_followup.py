@@ -199,3 +199,166 @@ async def test_a_refused_goal_complete_keeps_the_follow_up(monkeypatch):
     fake, _session, nudges = await _run(monkeypatch, "goal_complete", '{"summary": "done"}', reply)
     assert len(nudges) == 1
     assert len(fake.calls) == 3
+
+
+# ---------------------------------------------------------------------------
+# No forced follow-up after a turn whose only action was set_reminder
+# (PernixTab 2026-12-13: the nudge after a voice timer was spoken aloud)
+# ---------------------------------------------------------------------------
+
+
+def test_only_set_reminders_is_narrow():
+    from core.agent import _only_set_reminders
+
+    assert _only_set_reminders([("set_reminder", True)])
+    assert _only_set_reminders([("list_reminders", True), ("set_reminder", True)])
+    # Nothing ran, the reminder failed, or other work happened: no exemption.
+    assert not _only_set_reminders([])
+    assert not _only_set_reminders([("set_reminder", False)])
+    assert not _only_set_reminders([("list_reminders", True)])
+    assert not _only_set_reminders([("set_reminder", True), ("bash", True)])
+    assert not _only_set_reminders([("set_reminder", True), ("cancel_reminder", True)])
+
+
+def test_only_the_alert_promise_is_exempt():
+    from core.agent import _promises_only_the_alert as alert_only
+
+    assert alert_only("Your 8 minute timer is set. I'll let you know when it's done.")
+    assert alert_only("Done. It will ring at 7:30, and I'll remind you then.")
+    assert alert_only("Reminder set for 9.")
+    # Any other promise keeps the follow-up.
+    assert not alert_only("Timer set. Next, I'll look up the recipe for you.")
+    assert not alert_only("Reminder set. I'll check the deploy when it fires.")
+    assert not alert_only("Timer set. I'll let you know when it's done, and I'll find a recipe meanwhile.")
+
+
+def _reminder_scripts(calls, reply="Your 8 minute timer is set. I'll let you know when it's done."):
+    from core.llm.types import StreamEvent, StreamEventType, TokenUsage, ToolCall
+
+    usage = StreamEvent(type=StreamEventType.USAGE, usage=TokenUsage(prompt_tokens=10, completion_tokens=5))
+    return [
+        [
+            StreamEvent(
+                type=StreamEventType.TOOL_CALL,
+                tool_calls=[ToolCall(id=f"c{i}", name=n, arguments=a) for i, (n, a) in enumerate(calls)],
+            ),
+            usage,
+            StreamEvent(type=StreamEventType.DONE, finish_reason="tool_calls"),
+        ],
+        [
+            StreamEvent(type=StreamEventType.TOKEN, content=reply),
+            usage,
+            StreamEvent(type=StreamEventType.DONE, finish_reason="stop"),
+        ],
+        [
+            StreamEvent(type=StreamEventType.TOKEN, content="The task is complete."),
+            usage,
+            StreamEvent(type=StreamEventType.DONE, finish_reason="stop"),
+        ],
+    ]
+
+
+async def _run_reminder_turn(
+    monkeypatch, calls, reminder_reply="Timer set (id r123456).", file_reply="ok", reply=None, goal=None
+):
+    from config import settings
+    from core.agent import run_agent
+    from core.tools.registry import ToolRegistry
+    from sessions.state import AgentSession
+    from tests.conftest import FakeLLMClient
+
+    monkeypatch.setattr(settings, "forced_followup_enabled", True, raising=False)
+    monkeypatch.setattr(settings, "forced_followup_max_per_turn", 1, raising=False)
+    reg = ToolRegistry()
+    reg.register(
+        name="set_reminder",
+        func=lambda text="", in_seconds=None, at="", kind="", _context=None: reminder_reply,
+        description="Set a timer.",
+        parameters={"type": "object", "properties": {"text": {"type": "string"}, "in_seconds": {"type": "number"}}},
+    )
+    reg.register(
+        name="list_reminders",
+        func=lambda _context=None: "No reminders are waiting.",
+        description="List timers.",
+        parameters={"type": "object", "properties": {}},
+    )
+    reg.register(
+        name="file_write",
+        func=lambda path="", content="", _context=None: file_reply,
+        description="Write a file.",
+        parameters={"type": "object", "properties": {"path": {"type": "string"}, "content": {"type": "string"}}},
+    )
+    scripts = _reminder_scripts(calls) if reply is None else _reminder_scripts(calls, reply)
+    fake = FakeLLMClient(stream_events=scripts)
+    if goal is not None:
+        monkeypatch.setattr("db.models.get_active_goal", lambda _sid: goal)
+    monkeypatch.setattr("core.agent.get_llm_client", lambda: fake)
+    monkeypatch.setattr("core.llm.client._client", fake)
+    monkeypatch.setattr("core.agent.get_registry", lambda: reg)
+
+    sid = db.create_session(title="timer")
+    root = db.add_message(sid, "user", "Set a timer for 8 minutes.")
+    session = AgentSession(session_id=sid)
+    session.current_turn_user_msg_id = root
+    await run_agent(sid, "Set a timer for 8 minutes.", session, pre_saved=True)
+    nudges = [m for m in db.get_messages(sid) if "[forced follow-up" in (m.get("content") or "")]
+    return fake, nudges
+
+
+_SET = ("set_reminder", '{"text": "Your 8 minute timer is done", "in_seconds": 480}')
+
+
+async def test_no_forced_followup_after_a_set_reminder_only_turn(monkeypatch):
+    fake, nudges = await _run_reminder_turn(monkeypatch, [_SET])
+    assert nudges == []
+    assert len(fake.calls) == 2
+
+
+async def test_no_forced_followup_when_set_reminder_comes_with_list_reminders(monkeypatch):
+    fake, nudges = await _run_reminder_turn(monkeypatch, [("list_reminders", "{}"), _SET])
+    assert nudges == []
+    assert len(fake.calls) == 2
+
+
+async def test_a_failed_set_reminder_keeps_the_follow_up(monkeypatch):
+    fake, nudges = await _run_reminder_turn(monkeypatch, [_SET], reminder_reply="Error: in_seconds must be a number")
+    assert len(nudges) == 1
+    assert len(fake.calls) == 3
+
+
+async def test_other_work_beside_set_reminder_keeps_the_follow_up(monkeypatch):
+    calls = [_SET, ("file_write", '{"path": "notes.txt", "content": "x"}')]
+    fake, nudges = await _run_reminder_turn(monkeypatch, calls)
+    assert len(nudges) == 1
+    assert len(fake.calls) == 3
+
+
+async def test_a_promise_of_other_work_after_set_reminder_keeps_the_follow_up(monkeypatch):
+    reply = "Timer set for 8 minutes. Next, I'll look up the recipe for you."
+    fake, nudges = await _run_reminder_turn(monkeypatch, [_SET], reply=reply)
+    assert len(nudges) == 1
+    assert len(fake.calls) == 3
+
+
+async def test_a_promise_to_act_when_the_reminder_fires_keeps_the_follow_up(monkeypatch):
+    # A reminder only notifies; no model runs when it fires.
+    reply = "Reminder set. I'll check the deploy when it fires."
+    fake, nudges = await _run_reminder_turn(monkeypatch, [_SET], reply=reply)
+    assert len(nudges) == 1
+    assert len(fake.calls) == 3
+
+
+async def test_an_active_goal_keeps_the_follow_up_after_set_reminder(monkeypatch):
+    goal = {"status": "active", "objective": "cook dinner end to end"}
+    fake, nudges = await _run_reminder_turn(monkeypatch, [_SET], goal=goal)
+    assert len(nudges) == 1
+    assert len(fake.calls) == 3
+
+
+async def test_a_refused_call_beside_set_reminder_keeps_the_follow_up(monkeypatch):
+    # The gate refuses an unknown tool before it runs; the model still meant
+    # other work, so the turn is not reminder-only.
+    calls = [_SET, ("no_such_tool_xyz", '{"q": "recipe"}')]
+    fake, nudges = await _run_reminder_turn(monkeypatch, calls)
+    assert len(nudges) == 1
+    assert len(fake.calls) == 3

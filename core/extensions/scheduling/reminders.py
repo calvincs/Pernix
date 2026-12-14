@@ -20,8 +20,9 @@ import logging
 import re
 import secrets
 import threading
-from datetime import datetime, timedelta, timezone
+from datetime import datetime, timedelta, timezone, tzinfo
 from pathlib import Path
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from core.tools.atomic import atomic_write
 
@@ -93,6 +94,61 @@ def _take(rid: str) -> dict | None:
 
 _CLOCK_RE = re.compile(r"^(\d{1,2})(?::(\d{2}))?(?::\d{2})?\s*([ap])\.?m?\.?$|^(\d{1,2}):(\d{2})(?::\d{2})?$", re.I)
 
+# Time-zone words a person says after a clock time. A US zone name means the
+# zone, standard or daylight: "7:30 pm CST" in July is read as Chicago time.
+_ZONE_WORDS = {
+    "eastern": "America/New_York",
+    "et": "America/New_York",
+    "est": "America/New_York",
+    "edt": "America/New_York",
+    "central": "America/Chicago",
+    "ct": "America/Chicago",
+    "cst": "America/Chicago",
+    "cdt": "America/Chicago",
+    "mountain": "America/Denver",
+    "mt": "America/Denver",
+    "mst": "America/Denver",
+    "mdt": "America/Denver",
+    "pacific": "America/Los_Angeles",
+    "pt": "America/Los_Angeles",
+    "pst": "America/Los_Angeles",
+    "pdt": "America/Los_Angeles",
+    "alaska": "America/Anchorage",
+    "akst": "America/Anchorage",
+    "akdt": "America/Anchorage",
+    "hawaii": "Pacific/Honolulu",
+    "hst": "Pacific/Honolulu",
+    "utc": "UTC",
+    "gmt": "UTC",
+}
+# A trailing zone: a word ("central", "CST") or an IANA name
+# ("America/Chicago"), optionally followed by "time" / "standard time".
+_ZONE_TAIL_RE = re.compile(
+    r"^(?P<head>.*?)[\s,]+(?:in\s+)?\(?(?P<zone>[A-Za-z][A-Za-z_]*(?:/[A-Za-z0-9_+\-]+)*)\)?"
+    r"(?:\s+(?:standard\s+|daylight\s+)?time)?\.?$",
+    re.I,
+)
+
+
+def _split_zone(at: str) -> tuple[str, tzinfo | None]:
+    """Split a trailing time-zone word off `at`. Returns (rest, zone); zone is
+    None when there is none (the server's local zone applies). A trailing word
+    that is not a zone ("9 am") is left alone. Raises ValueError for an IANA
+    name that does not exist."""
+    m = _ZONE_TAIL_RE.match(at)
+    if not m:
+        return at, None
+    word = m.group("zone")
+    if word.lower() == "local":
+        return m.group("head").strip(), None
+    name = _ZONE_WORDS.get(word.lower())
+    if name is None and "/" not in word:
+        return at, None
+    try:
+        return m.group("head").strip(), ZoneInfo(name or word)
+    except (ZoneInfoNotFoundError, ValueError):
+        raise ValueError(f"unknown time zone {word!r}: use e.g. 'central', 'CST' or 'America/Chicago'") from None
+
 
 def _now() -> datetime:
     return datetime.now(timezone.utc)
@@ -104,7 +160,10 @@ def parse_when(in_seconds=None, at: str = "", now: datetime | None = None) -> da
 
     `in_seconds`: a delay from now. `at`: a local clock time ("9:00", "9am",
     "5:30 pm": the next time the clock shows it) or a local date and time
-    ("2026-12-14 09:00", ISO 8601; an offset is honoured when given).
+    ("2026-12-14 09:00", ISO 8601; an offset is honoured when given). Either
+    may end with a time-zone word ("7:30 pm central", "9am CST",
+    "2026-12-14 09:00 America/Chicago"); without one, the server's local zone
+    (the household's TZ) is used.
     """
     now = now or _now()
     has_delay = in_seconds not in (None, "", 0, "0")
@@ -120,7 +179,9 @@ def parse_when(in_seconds=None, at: str = "", now: datetime | None = None) -> da
             raise ValueError("in_seconds must be at least 1")
         due = now + timedelta(seconds=delay)
     elif at:
-        local_now = now.astimezone()
+        # zone None = server local time: astimezone(None) is the system zone.
+        at, zone = _split_zone(at)
+        local_now = now.astimezone(zone)
         m = _CLOCK_RE.match(at)
         if m:
             if m.group(3):
@@ -135,24 +196,33 @@ def parse_when(in_seconds=None, at: str = "", now: datetime | None = None) -> da
             # Naive local wall time, then .astimezone(): the offset is the one
             # in force on that day, so a time across a DST change is right.
             wall = local_now.replace(tzinfo=None, hour=hour, minute=minute, second=0, microsecond=0)
-            if wall.astimezone() <= local_now:
+            if _localize(wall, zone) <= local_now:
                 wall += timedelta(days=1)
-            due = wall.astimezone(timezone.utc)
+            due = _localize(wall, zone).astimezone(timezone.utc)
         else:
             try:
                 parsed = datetime.fromisoformat(at.replace("Z", "+00:00"))
             except ValueError:
                 raise ValueError(
-                    f"cannot read the time {at!r}: use 'HH:MM', '9am', or 'YYYY-MM-DD HH:MM' (local time)"
+                    f"cannot read the time {at!r}: use 'HH:MM', '9am', or 'YYYY-MM-DD HH:MM' (local time), "
+                    "optionally followed by a time zone such as 'central', 'CST' or 'America/Chicago'"
                 ) from None
-            due = parsed.astimezone(timezone.utc)  # naive = server local time
+            if parsed.tzinfo is None:
+                parsed = _localize(parsed, zone)  # naive = the zone given, else server local time
+            due = parsed.astimezone(timezone.utc)
             if due <= now:
-                raise ValueError(f"{at} is in the past (now is {local_now.strftime('%Y-%m-%d %H:%M')} local time)")
+                where = "local time" if zone is None else f"{local_now.tzname()}, {zone}"
+                raise ValueError(f"{at} is in the past (now is {local_now.strftime('%Y-%m-%d %H:%M')} {where})")
     else:
         raise ValueError("give in_seconds (a delay) or at (a local time)")
     if due - now > MAX_AHEAD:
         raise ValueError("that is more than two years ahead")
     return due
+
+
+def _localize(wall: datetime, zone: tzinfo | None) -> datetime:
+    """A naive wall time in `zone`, or in the server's local zone when None."""
+    return wall.astimezone() if zone is None else wall.replace(tzinfo=zone)
 
 
 def _span(seconds: float) -> str:
@@ -383,8 +453,13 @@ def set_reminder(text: str = "", in_seconds=None, at: str = "", kind: str = "", 
         return f"Error: {e}"
     now = _now()
     due = _due(rem)
+    when = _local(due, now)
+    zone = _split_zone((at or "").strip())[1]
+    if zone is not None:
+        named = due.astimezone(zone)
+        when += f" household time ({named.strftime('%I:%M %p').lstrip('0')} {named.tzname()})"
     return (
-        f'{rem["kind"].capitalize()} set (id {rem["id"]}): "{rem["text"]}" at {_local(due, now)}, '
+        f'{rem["kind"].capitalize()} set (id {rem["id"]}): "{rem["text"]}" at {when}, '
         f"in {_span((due - now).total_seconds())}. It alerts the user by itself at that time. "
         "Do not wait, sleep or check on it: tell the user what is set and for when, now."
     )
@@ -448,7 +523,8 @@ def register(reg) -> None:
                 "at": {
                     "type": "string",
                     "description": "Local time instead of a delay: 'HH:MM' or '9am' (the next time the clock "
-                    "shows it), or 'YYYY-MM-DD HH:MM' for a given day",
+                    "shows it), or 'YYYY-MM-DD HH:MM' for a given day. Household time by default; add a "
+                    "zone only when the user names one: '7:30 pm central', '9am PST', '10:00 America/New_York'",
                 },
             },
             "required": ["text"],

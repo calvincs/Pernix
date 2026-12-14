@@ -32,7 +32,7 @@ from core.llm.providers.salvage import salvage_tool_calls
 from core.llm.router import OPENAI_FORMAT_PROVIDERS
 from core.llm.semaphore import PRIORITY_ORCHESTRATOR, PRIORITY_WORKER
 from core.llm.stream_ladder import stream_with_failover
-from core.llm.types import REJECTED_CALL_KEY, is_rejected_call
+from core.llm.types import REJECTED_CALL_KEY, extract_tool_call_fields, is_rejected_call
 from core.tools.executor import execute_tool_round, is_command_failure
 from core.tools.native import frozen_surface
 from core.tools.registry import get_registry
@@ -890,6 +890,62 @@ def _goal_completed(results) -> bool:
     return False
 
 
+# Tools a reminder-only turn may call besides set_reminder: reads that change
+# nothing. cancel_reminder is left out on purpose (a turn that cancels and
+# re-sets is still reminder work, but keep the exemption narrow).
+_REMINDER_ONLY_TOOLS = frozenset({"set_reminder", "list_reminders"})
+
+
+def _only_set_reminders(tool_names) -> bool:
+    """True when every tool this turn ran was set_reminder or a reminder read,
+    and at least one set_reminder succeeded.
+
+    Such a turn hands the waiting to the reminder system, which alerts the
+    person itself; "I'll let you know when it's done" is then true, not
+    abandoned work. PernixTab 2026-12-13: the forced follow-up after a voice
+    timer made the model say "The task is complete: the timer is set…" aloud.
+    `tool_names` is a list of (name, succeeded) pairs.
+    """
+    pairs = list(tool_names or ())
+    if not pairs or any(name not in _REMINDER_ONLY_TOOLS for name, _ok in pairs):
+        return False
+    return any(name == "set_reminder" and ok for name, ok in pairs)
+
+
+# A promise the reminder itself keeps: the alert, not the model, does the work.
+_ALERT_PROMISE_RE = re.compile(
+    r"\b(?:let you know|remind you|alert you|notify you|ping you|tell you when|give you a (?:shout|heads[- ]?up)"
+    r"|(?:it|the (?:timer|alarm|reminder|alert))(?:'ll| will) (?:ring|go off|beep|chime|sound|alert|remind|notify|let you know)"
+    r"|(?:ring|go off|beep|chime) (?:when|at|in)\b)",
+    re.IGNORECASE,
+)
+_CLAUSE_SPLIT_RE = re.compile(r"[,;:\u2014]|\s(?:and|then|but|also|plus)\s", re.IGNORECASE)
+
+
+def _promises_only_the_alert(text: str) -> bool:
+    """True when every promise of future work in the reply's tail is the alert
+    itself ("I'll let you know when it's done", "it will ring at 7").
+
+    Read per clause, on the same last two sentences _announces_future_work
+    reads, so "Timer set. Next, I'll look up the recipe" and "I'll check the
+    deploy when it fires" (a reminder only notifies; no model runs then) keep
+    the forced follow-up, and so does "I'll let you know, and I'll find a recipe".
+    """
+    sentences = re.split(r"(?<=[.!\n])\s+", (text or "").strip())
+    clauses = [c for s in sentences[-2:] for c in _CLAUSE_SPLIT_RE.split(s)]
+    promises = [c for c in clauses if _FUTURE_INTENT_RE.search(c)]
+    return all(_ALERT_PROMISE_RE.search(c) for c in promises)
+
+
+def _has_active_goal(session_id: str) -> bool:
+    """Runs in a thread (DB read)."""
+    try:
+        goal = db.get_active_goal(session_id)
+    except Exception:
+        return False
+    return bool(goal and goal.get("status") == "active")
+
+
 # A reply saying the work was done. Only read on a turn where no tool ran.
 _CLAIMED_ACTION_RE = re.compile(
     r"\bi(?:'ve| have)? (?:just |now |also )?(?:re-?ran|ran|fixed|updated|saved|wrote|edited|verified|confirmed"
@@ -1324,6 +1380,11 @@ class _ToolCallGate:
         request instead of being filtered out as an orphan.
         """
         return list(self._proposed)
+
+    @property
+    def refused_names(self) -> list[str]:
+        """Tool names of this round's refused calls (read before flush_rejections)."""
+        return [extract_tool_call_fields(e["tc"])[1] for e in self._rejected]
 
     async def flush_rejections(self) -> None:
         """Write one tool-role row per refused call. Call AFTER the assistant row.
@@ -2190,6 +2251,9 @@ async def run_agent(
     # said the work is done; a closing offer after that is not abandoned
     # work, and a forced follow-up would answer it on the user's behalf.
     _goal_completed_this_turn = False
+    # (tool name, succeeded) for every call this turn; read by the
+    # set_reminder-only exemption from the forced follow-up.
+    _turn_tool_results: list[tuple[str, bool]] = []
 
     # One extra pass for a correction that landed after the last compile. The
     # rapid-fire combiner rewrites the running turn's user row in place and
@@ -2808,9 +2872,18 @@ async def run_agent(
             # strictly cheaper. The trigger is deliberately narrow — see
             # _announces_future_work — and bounded per turn.
             _followup_cap = max(0, int(getattr(settings, "forced_followup_max_per_turn", 1) or 0))
+            # A turn whose only action was set_reminder, and whose only promise
+            # is the alert, has handed the waiting to the reminder system,
+            # which alerts the person. Not while a goal is open.
+            _reminder_handoff = (
+                _only_set_reminders(_turn_tool_results)
+                and _promises_only_the_alert(collected_content)
+                and not await asyncio.to_thread(_has_active_goal, session_id)
+            )
             if (
                 getattr(settings, "forced_followup_enabled", False)
                 and not _goal_completed_this_turn
+                and not _reminder_handoff
                 and _forced_followups < _followup_cap
                 and tool_round < settings.max_tool_rounds - 2
                 and not session.cancel_requested
@@ -2975,6 +3048,9 @@ async def run_agent(
         parsed_calls, notes_by_id = await gate.admit(
             collected_tool_calls, active_tools, finish_reason=_stream_finish_reason, model=_stream_current_model
         )
+        # A refused call still shows the model meant other work this turn: it
+        # counts against the set_reminder-only exemption as a failed call.
+        _turn_tool_results.extend((name or "?", False) for name in gate.refused_names)
 
         # Save the assistant message with EVERY proposed call — admitted and
         # refused. Listing only the admitted ones orphaned each rejection's
@@ -3045,6 +3121,9 @@ async def run_agent(
         )
         if not _goal_completed_this_turn and _goal_completed(results):
             _goal_completed_this_turn = True
+        _turn_tool_results.extend(
+            (getattr(r, "tool_name", ""), not getattr(r, "was_error", False)) for r in results or ()
+        )
 
         session.touch()
 

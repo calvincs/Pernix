@@ -6,6 +6,7 @@ from __future__ import annotations
 import asyncio
 import json
 from datetime import datetime, timedelta, timezone
+from zoneinfo import ZoneInfo
 
 import pytest
 from fastapi import FastAPI
@@ -289,3 +290,99 @@ def test_title_says_timer_or_reminder():
     assert r._title("timer", True) == "Late timer"
     assert r._title("reminder", False) == "Reminder"
     assert r._title("", True) == "Late reminder"
+
+
+# --- time-zone words (plan v3 1.11) ----------------------------------------------
+
+CHICAGO = ZoneInfo("America/Chicago")
+
+
+@pytest.mark.parametrize(
+    "at, zone, hour, minute",
+    [
+        ("7:30 pm central", "America/Chicago", 19, 30),
+        ("7:30 PM CST", "America/Chicago", 19, 30),
+        ("7:30pm CDT", "America/Chicago", 19, 30),
+        ("19:30 America/Chicago", "America/Chicago", 19, 30),
+        ("7:30 pm central time", "America/Chicago", 19, 30),
+        ("7:30 pm Central Standard Time", "America/Chicago", 19, 30),
+        ("9am eastern", "America/New_York", 9, 0),
+        ("9 am EST", "America/New_York", 9, 0),
+        ("6:15 pm pacific", "America/Los_Angeles", 18, 15),
+        ("8:00 MST", "America/Denver", 8, 0),
+        ("14:00 UTC", "UTC", 14, 0),
+        ("14:00 GMT", "UTC", 14, 0),
+        ("10:00 Europe/London", "Europe/London", 10, 0),
+    ],
+)
+def test_a_clock_time_may_name_its_time_zone(at, zone, hour, minute):
+    tz = ZoneInfo(zone)
+    due = reminders.parse_when(None, at, NOW)
+    shown = due.astimezone(tz)
+    assert (shown.hour, shown.minute) == (hour, minute), at
+    assert timedelta(0) < due - NOW <= timedelta(days=1), at
+
+
+def test_a_zone_word_picks_the_next_time_that_clock_shows_it():
+    # NOW is 12:00 in Chicago and 13:00 in New York.
+    assert reminders.parse_when(None, "11:30 central", NOW) == datetime(2026, 12, 13, 11, 30, tzinfo=CHICAGO)
+    assert reminders.parse_when(None, "12:30 pm CST", NOW) == datetime(2026, 12, 12, 12, 30, tzinfo=CHICAGO)
+    assert reminders.parse_when(None, "12:30 pm eastern", NOW) == datetime(
+        2026, 12, 13, 12, 30, tzinfo=ZoneInfo("America/New_York")
+    )
+
+
+def test_a_date_and_time_may_name_its_time_zone():
+    due = reminders.parse_when(None, "2026-12-14 09:00 America/Chicago", NOW)
+    assert due == datetime(2026, 12, 14, 9, 0, tzinfo=CHICAGO)
+    assert reminders.parse_when(None, "2026-12-14 09:00 pacific", NOW) == datetime(
+        2026, 12, 14, 17, 0, tzinfo=timezone.utc
+    )
+    # An explicit offset still wins.
+    assert reminders.parse_when(None, "2026-12-14T09:00:00+00:00 UTC", NOW) == datetime(
+        2026, 12, 14, 9, tzinfo=timezone.utc
+    )
+
+
+def test_cst_in_summer_means_chicago_time():
+    july = datetime(2026, 7, 1, 12, 0, tzinfo=timezone.utc)  # 07:00 CDT
+    due = reminders.parse_when(None, "7:30 pm CST", july)
+    assert due == datetime(2026, 7, 1, 19, 30, tzinfo=CHICAGO)
+    assert due.astimezone(timezone.utc).hour == 0  # CDT is UTC-5
+
+
+def test_without_a_zone_word_the_server_zone_is_used_as_before():
+    for text in ("9am", "9:30 PM", "07:15", "12 pm", "5:30 p.m.", "2026-12-14 09:00"):
+        assert reminders.parse_when(None, text, NOW) == reminders.parse_when(None, text + " local", NOW), text
+    due = reminders.parse_when(None, "2026-12-14 09:00", NOW)
+    assert due == datetime(2026, 12, 14, 9, 0).astimezone(timezone.utc)
+
+
+@pytest.mark.parametrize(
+    "at, words",
+    [
+        ("7:30 pm America/Nowhere", "unknown time zone"),
+        ("7:30 pm tokyo", "cannot read"),
+        ("2020-01-01 09:00 central", "past"),
+    ],
+)
+def test_a_bad_zone_says_why(at, words):
+    with pytest.raises(ValueError, match=words):
+        reminders.parse_when(None, at, NOW)
+
+
+def test_set_reminder_with_a_zone_names_the_time_in_that_zone(store, monkeypatch):
+    monkeypatch.setattr(reminders, "_now", lambda: NOW)
+    out = reminders.set_reminder("Call grandma", at="7:30 pm eastern", _context={"session_id": ""})
+    assert "7:30 PM EST" in out, out
+    saved = json.loads(store.read_text())
+    assert datetime.fromisoformat(saved[0]["due_at"]) == datetime(
+        2026, 12, 12, 19, 30, tzinfo=ZoneInfo("America/New_York")
+    )
+
+
+def test_the_past_message_names_the_zone_that_was_given():
+    with pytest.raises(ValueError, match=r"2026-12-12 13:00 EST, America/New_York\)"):
+        reminders.parse_when(None, "2026-12-01 09:00 eastern", NOW)
+    with pytest.raises(ValueError, match="local time"):
+        reminders.parse_when(None, "2020-01-01 09:00", NOW)
