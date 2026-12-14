@@ -819,10 +819,15 @@ def _is_near_duplicate_call(a: dict, b: dict, tool_name: str) -> bool:
         # descriptions of two different screenshots, or two unrelated questions
         # to one model, were one call and only the first was answered. Dedup
         # here suppresses work the user asked for, so it has to be sure.
+        # `files` and `save_to` count too: the same question about another
+        # file, or the same call with its reply kept in another file, is
+        # different work.
         return (
             a_args.get("model", "") == b_args.get("model", "")
             and a_args.get("image_path", "") == b_args.get("image_path", "")
             and a_args.get("system", "") == b_args.get("system", "")
+            and (a_args.get("files") or []) == (b_args.get("files") or [])
+            and (a_args.get("save_to") or "") == (b_args.get("save_to") or "")
             and _normalized_prompt(a_args) == _normalized_prompt(b_args)
         )
 
@@ -1445,7 +1450,9 @@ class _ToolCallGate:
         # command can now yield a different outcome (e.g. re-running a script
         # the agent just fixed). Without this, "edit → re-run same command"
         # loops short-circuit to the stale pre-edit failure.
-        if tool_name in _STATE_MUTATING_TOOLS:
+        # call_model writes a file when it is given save_to.
+        saved_reply = tool_name == "call_model" and bool(_parse_args_dict({"arguments": raw_args}).get("save_to"))
+        if tool_name in _STATE_MUTATING_TOOLS or saved_reply:
             purged = _invalidate_bash_dedup(self._cross_round)
             if purged:
                 logger.info("Cross-round dedup: cleared %d cached bash result(s) after %s", purged, tool_name)

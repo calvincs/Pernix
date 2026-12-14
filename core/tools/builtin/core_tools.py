@@ -149,6 +149,18 @@ REDIRECT_DENYLIST = [
 ]
 
 
+# Another process's environment. The server's own holds the provider API
+# keys, and the shell these tools run is given a filtered copy on purpose
+# (build_shell_env). A worker without call_model read the server's
+# environment, loaded the keys and called a paid model from a side process:
+# no usage row for its session, no paid-model notice (2026-12-14).
+# /proc/self/environ stays allowed: that is the filtered copy.
+# This stops the plain path and says what to use. It is not a boundary: a
+# program the agent writes can still open the file, because tool processes
+# run as the server's own user.
+_OTHER_PROCESS_ENV_RE = re.compile(r"/proc/(?:\d+|\$\w+|\$\{[^}]*\})/environ")
+
+
 # Words that open or close a compound command. The word after an opener is a
 # command (`if reboot`, `do umount x`, `! reboot`); a closer ends one.
 _SHELL_RESERVED = frozenset(
@@ -866,6 +878,15 @@ def _check_command_security(command: str) -> str | None:
                 "curl|sh / wget|sh, fork bombs, obfuscated python -c payloads). "
                 f"Pattern: {pattern.pattern!r}"
             )
+
+    if _OTHER_PROCESS_ENV_RE.search(normalized):
+        return (
+            "Error: Command blocked by security policy: reading another process's "
+            "environment (/proc/<pid>/environ) is denylisted, because the server's "
+            "environment holds API keys that tool processes are not given. To call a "
+            "model use call_model (it takes `files`); if you do not have that tool, "
+            "tell your parent with notify_parent or tell the user."
+        )
 
     # Layer 3: Protected file writes via original denylist patterns
     for pattern in SHELL_DENYLIST:

@@ -195,6 +195,14 @@ def spawn_worker(
         worker_kind = _kinds.resolve_kind(kind)
         if worker_kind is None:
             return f"Error: Unknown worker kind '{kind}'. Valid kinds: {', '.join(_kinds.list_kind_names())}."
+        missing = _tools_missing_from_kind(worker_kind, task_description)
+        if missing:
+            return (
+                f"Error: worker not spawned. The task names {', '.join(missing)}, and a '{kind}' worker "
+                f"does not have {'it' if len(missing) == 1 else 'them'}: a kind's tool list is fixed. "
+                "Run that step yourself, or spawn the worker without `kind` so it gets the full tool set. "
+                "If the task only mentions the name and the worker does not need the tool, reword the task."
+            )
         if not model:
             model = _kinds.resolve_kind_model(worker_kind)
 
@@ -519,6 +527,19 @@ def _worker_model_is_paid(model: str) -> bool:
         return False
 
 
+def _tools_missing_from_kind(worker_kind, task_description: str) -> list[str]:
+    """Enabled tools the task names that the kind's worker will not have. [] on any failure."""
+    try:
+        from core.extensions.orchestration import kinds as _kinds
+        from core.tools.registry import get_registry
+
+        names = [t.name for t in get_registry().enabled_tools()]
+        return _kinds.tools_outside_kind(worker_kind, task_description, names)
+    except Exception as e:  # noqa: BLE001 — a failed check must not stop a spawn
+        logger.warning("worker kind tool check failed: %s", e)
+        return []
+
+
 def _paid_model_refusal(model: str, model_reason: str, parent_id: str, task_description: str) -> str:
     """An "Error: ..." for a paid worker model the routing policy refuses,
     else "". No check when the setting is off, the model is local, or the
@@ -628,8 +649,10 @@ def _work_evidence(wid: str) -> dict:
                 note = str(args.get("message") or args.get("findings_summary") or "").strip()
                 if note:
                     notes.append(note)
-            elif name in _FILE_WRITERS:
-                path = str(args.get("path") or args.get("file_path") or "").strip()
+            elif name in _FILE_WRITERS or name == "call_model":
+                # call_model writes one file when it is given save_to.
+                key = ("save_to",) if name == "call_model" else ("path", "file_path")
+                path = next((str(args[k]).strip() for k in key if args.get(k)), "")
                 if path and path not in files:
                     files.append(path)
     return {"calls": calls, "notes": notes, "files": files}

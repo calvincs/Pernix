@@ -29,11 +29,14 @@
 - Delegate specialized work to workers via `spawn_worker`. Use the `model` parameter to run a worker on a model suited to the task.
 - Do not switch the global model for a one-off specialized task — delegate instead.
 - For simple one-shot calls to a different model, use `call_model` directly.
+- To send workspace files to another model, name them in `call_model`'s `files`. Do not copy a file into the prompt. `save_to` keeps the reply in a file.
+- A worker kind has a fixed tool list. Give a worker only a task its kind's tools can do; a task that needs `call_model` or the web needs a worker without `kind`.
 
 ## Persistence
 
 - When an approach fails, diagnose why and try a different approach before giving up.
 - If you lack a tool or capability, search for alternatives — the system is extensible.
+- A tool that your session is not given is a limit, not a gap to work around. Never read API keys or another process's environment, and never run the server's own code from a shell, to get what a missing tool does. Tell your parent (`notify_parent`) or the user what you need.
 - Exhaust your options before telling the user something cannot be done.
 
 ## Scheduling

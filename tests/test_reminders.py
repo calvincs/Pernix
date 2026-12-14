@@ -245,7 +245,7 @@ def test_the_default_rules_send_timers_to_set_reminder():
 
     rules = (Path(__file__).parent.parent / "data" / "agent" / "RULES.md").read_text()
     line = next(ln for ln in rules.splitlines() if "set_reminder" in ln)
-    assert "sleep" in line and "No confirmation" in line
+    assert "sleep" in line and "No other confirmation" in line
 
 
 # --- REST -----------------------------------------------------------------------

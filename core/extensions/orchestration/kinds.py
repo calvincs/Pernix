@@ -166,6 +166,28 @@ _BUILTIN_KINDS: dict[str, WorkerKind] = {
 _NAME_RE = re.compile(r"^[a-z][a-z0-9_-]{1,31}$")
 
 
+def tools_outside_kind(kind: WorkerKind, task_description: str, known_tools) -> list[str]:
+    """Tools the task names that this kind's worker will not have.
+
+    A parent wrote "call call_model" into the task of a transform worker,
+    which has no call_model. The worker could not do the task as written and
+    spent its turn on a way round the limit (2026-12-14). Naming the mismatch
+    at the spawn costs one round.
+
+    Only names with an underscore are looked for (call_model, search_web):
+    names such as "bash", "recall" or "browser" are ordinary words, and a
+    task that uses the word would be refused for no reason.
+    """
+    text = task_description or ""
+    missing = []
+    for name in sorted(set(known_tools)):
+        if "_" not in name or name in kind.tool_allowlist:
+            continue
+        if re.search(rf"(?<![A-Za-z0-9_]){re.escape(name)}(?![A-Za-z0-9_])", text):
+            missing.append(name)
+    return missing
+
+
 def builtin_kind_names() -> list[str]:
     return sorted(_BUILTIN_KINDS)
 

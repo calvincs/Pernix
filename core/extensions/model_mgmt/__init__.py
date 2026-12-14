@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import concurrent.futures
 import logging
 
 from config import settings
@@ -23,8 +24,148 @@ _BAD_MODEL_ERR = ("404", "400", "not found", "no endpoints", "no allowed provide
 _FATAL = "fatal"
 _TRANSIENT = "transient"
 
+# How long one call may take. 120 s was too short for a long answer: a paid
+# model needed 100 s for 3,900 output tokens (2026-12-14), and the output cap
+# is 8,192. With a fallback_model both tries must fit the tool's own time
+# limit (_TOOL_TIMEOUT_S), so each gets less.
+_CALL_TIMEOUT_S = 240
+_CALL_TIMEOUT_WITH_FALLBACK_S = 150
+_FALLBACK_TIMEOUT_S = 150
+_TOOL_TIMEOUT_S = 420
 
-def _dispatch_chat(client, loop, model: str, messages: list, session_id: str = "") -> tuple[str, str | None]:
+# Limits for `files`. The character cap bounds the cost of one call to a paid
+# model (400,000 characters is about 100,000 tokens).
+_FILES_MAX = 20
+_FILES_MAX_CHARS = 400_000
+
+
+def _as_path_list(files) -> list[str] | str:
+    """The `files` argument as a list of paths, or an error string.
+
+    Models send a list, one bare path, or a JSON list written as a string.
+    """
+    if files is None or files == "" or files == []:
+        return []
+    if isinstance(files, str):
+        text = files.strip()
+        if text.startswith("["):
+            import json
+
+            try:
+                files = json.loads(text)
+            except ValueError:
+                return "Error: `files` must be a list of workspace paths."
+        else:
+            files = [text]
+    if not isinstance(files, (list, tuple)) or not all(isinstance(f, str) and f.strip() for f in files):
+        return "Error: `files` must be a list of workspace paths."
+    paths = [f.strip() for f in files]
+    if len(paths) > _FILES_MAX:
+        return f"Error: `files` takes at most {_FILES_MAX} files; {len(paths)} were given."
+    return paths
+
+
+def _read_files_block(paths: list[str]) -> tuple[str, str | None]:
+    """The text of each file in <file name="..."> tags, or ("", error).
+
+    The harness reads the files so the model never has to copy them into the
+    prompt. A session that had to send 83 KB of files to another model would
+    not retype them and found another way round (2026-12-14). The read rules
+    are file_read's own: the same roots, the same protected names.
+    """
+    from core.tools.builtin.core_tools import _is_binary, _read_text_nofollow
+    from core.tools.paths import root_mismatch_hint, safe_read_path
+
+    parts: list[str] = []
+    total = 0
+    for path in paths:
+        try:
+            resolved = safe_read_path(path)
+        except ValueError as e:
+            return "", f"Error: {e}{root_mismatch_hint(path)}"
+        if not resolved.is_file():
+            return "", f"Error: File not found: {path}{root_mismatch_hint(path)}"
+        if _is_binary(resolved):
+            return "", (f"Error: {path} is a binary file. `files` sends text only; a picture goes in image_path.")
+        try:
+            text = _read_text_nofollow(resolved)
+        except OSError as e:
+            return "", f"Error: could not read {path}: {e}"
+        total += len(text)
+        if total > _FILES_MAX_CHARS:
+            return "", (
+                f"Error: the files hold more than {_FILES_MAX_CHARS:,} characters together "
+                f"(the limit was passed at {path}). Send fewer files or a smaller part of one; "
+                "rlm_process reads an input that is too large for one call."
+            )
+        sep = "" if text.endswith("\n") else "\n"
+        parts.append(f'<file name="{path}">\n{text}{sep}</file>')
+    return "\n\n".join(parts), None
+
+
+def _context_overflow(client, model: str, chars: int, max_tokens: int) -> str | None:
+    """An error when the input clearly cannot fit the model's window, else None.
+
+    A rough count (four characters a token). It only stops a call that is sure
+    to fail; the provider still decides a close one.
+    """
+    try:
+        info = client.router.registry.get_model_info(model)
+        window = getattr(info, "context_length", None)
+    except Exception:
+        return None
+    if not isinstance(window, int) or window <= 0:
+        return None
+    need = chars // 4 + max_tokens
+    if need <= window:
+        return None
+    return (
+        f"Error: the input is about {chars // 4:,} tokens and the answer may use {max_tokens:,}, "
+        f"but {model} holds {window:,}. Pick a model with a larger context (list_available_models) "
+        "or send less."
+    )
+
+
+def _save_target(save_to: str):
+    """(resolved path, None) for a new file the reply may be written to, or (None, error).
+
+    Checked before the model is called, so a bad path costs no tokens. An
+    existing file is refused: this tool has no way to show what it would
+    replace.
+    """
+    from core.tools.paths import root_mismatch_hint, safe_write_path
+
+    try:
+        resolved = safe_write_path(save_to)
+    except ValueError as e:
+        return None, f"Error: {e}{root_mismatch_hint(save_to)}"
+    if resolved.exists():
+        return None, (
+            f"Error: save_to target {save_to} already exists. Give a new file name, " "or remove the old file first."
+        )
+    return resolved, None
+
+
+def _reply_body(text: str) -> str:
+    """A successful result without its first line, the "[model via provider]" header."""
+    return text.split("\n", 1)[1] if "\n" in text else ""
+
+
+def _save_reply(resolved, save_to: str, body: str) -> str:
+    """Write the reply to the file. Returns the line that reports it."""
+    from core.tools.atomic import atomic_write
+
+    try:
+        resolved.parent.mkdir(parents=True, exist_ok=True)
+        atomic_write(resolved, body)
+    except Exception as e:
+        return f"\n\n[The reply was NOT saved to {save_to}: {e}. It is above; write it with file_write.]"
+    return f"\n\n[The reply above ({len(body):,} characters) is saved as it is in {save_to}.]"
+
+
+def _dispatch_chat(
+    client, loop, model: str, messages: list, session_id: str = "", timeout: float = _CALL_TIMEOUT_S
+) -> tuple[str, str | None]:
     """One chat attempt. Returns (text, None) on success or (reason, class)
     on failure, where class is `_FATAL` or `_TRANSIENT`.
 
@@ -33,6 +174,7 @@ def _dispatch_chat(client, loop, model: str, messages: list, session_id: str = "
     back as "[model via provider]\\n" — success-shaped nothing the agent
     could not distinguish from an answer.
     """
+    future = None
     try:
         # The call's usage row is booked by LLMClient.chat under this
         # session, tagged call_model.
@@ -40,15 +182,22 @@ def _dispatch_chat(client, loop, model: str, messages: list, session_id: str = "
             client.chat(
                 messages,
                 model=model,
-                max_tokens=int(getattr(settings, "call_model_max_tokens", 8192) or 8192),
+                max_tokens=_max_tokens(),
                 session_id=session_id,
                 usage_source="call_model",
             ),
             loop,
         )
-        resp = future.result(timeout=120)
+        resp = future.result(timeout=timeout)
     except Exception as e:
-        msg = str(e) or e.__class__.__name__
+        if isinstance(e, concurrent.futures.TimeoutError) and future is not None and not future.done():
+            # Our own time limit, not an error from the provider. Stop the
+            # request: left running, it kept a provider slot and, on a paid
+            # model, went on producing tokens nobody would read.
+            future.cancel()
+            msg = f"timeout after {int(timeout)} s"
+        else:
+            msg = str(e) or e.__class__.__name__
         cls = _FATAL if any(tok in msg.lower() for tok in _BAD_MODEL_ERR) else _TRANSIENT
         return f"calling {model} failed — {msg}", cls
     if not (resp.content or "").strip():
@@ -63,6 +212,10 @@ def _dispatch_chat(client, loop, model: str, messages: list, session_id: str = "
             text += "; the output budget went to reasoning; retry once or pass fallback_model"
         return text, _TRANSIENT
     return f"[{resp.model} via {resp.provider}{_cost_suffix(resp)}]\n{resp.content}", None
+
+
+def _max_tokens() -> int:
+    return int(getattr(settings, "call_model_max_tokens", 8192) or 8192)
 
 
 def _cost_suffix(resp) -> str:
@@ -135,6 +288,8 @@ def call_model(
     system: str = "",
     image_path: str = "",
     fallback_model: str = "",
+    files: list | str | None = None,
+    save_to: str = "",
     _context: dict | None = None,
 ) -> str:
     """Make a one-shot call to a specific model. Supports vision via image_path.
@@ -142,6 +297,10 @@ def call_model(
     `fallback_model` is dispatched once when the primary fails transiently
     (empty body, timeout, connection); a fatal failure (bad model id) returns
     immediately — no fallback could fix it.
+
+    `files` are workspace text files the harness reads and puts before the
+    prompt. `save_to` is a new workspace file that receives the reply as the
+    model wrote it.
     """
     from core.llm.client import get_llm_client
 
@@ -169,6 +328,26 @@ def call_model(
             return f"Error: model '{model}' not found. {_available_model_ids(client, loop)}"
     except Exception:
         pass  # best-effort — fall through and let the provider decide
+
+    # Everything that can refuse the call is checked before the model is
+    # asked: a wrong path must not cost tokens on a paid model.
+    paths = _as_path_list(files)
+    if isinstance(paths, str):
+        return paths
+    if paths:
+        block, err = _read_files_block(paths)
+        if err:
+            return err
+        prompt = f"{block}\n\n{prompt}"
+    overflow = _context_overflow(client, model, len(prompt) + len(system or ""), _max_tokens())
+    if overflow:
+        return overflow
+    save_path = None
+    save_to = (save_to or "").strip()
+    if save_to:
+        save_path, err = _save_target(save_to)
+        if err:
+            return err
 
     messages = []
     if system:
@@ -218,19 +397,24 @@ def call_model(
         messages.append({"role": "user", "content": prompt})
 
     session_id = ctx.get("session_id", "")
-    text, err_class = _dispatch_chat(client, loop, model, messages, session_id)
+    has_fallback = bool(fallback_model and fallback_model != model)
+    first_timeout = _CALL_TIMEOUT_WITH_FALLBACK_S if has_fallback else _CALL_TIMEOUT_S
+    text, err_class = _dispatch_chat(client, loop, model, messages, session_id, timeout=first_timeout)
     if err_class is None:
-        return text
+        return text + (_save_reply(save_path, save_to, _reply_body(text)) if save_path else "")
     # "Error:" prefix so the executor records was_error (feeds stuck
     # detection). A model-not-found/invalid error is unrecoverable by
     # retrying with a different guess — surface the real options so the
     # agent self-corrects instead of looping on hallucinated ids.
     if err_class == _FATAL:
         return f"Error: {text} [{_FATAL}]\n{_available_model_ids(client, loop)}"
-    if fallback_model and fallback_model != model:
-        fb_text, fb_class = _dispatch_chat(client, loop, fallback_model, messages, session_id)
+    if has_fallback:
+        fb_text, fb_class = _dispatch_chat(
+            client, loop, fallback_model, messages, session_id, timeout=_FALLBACK_TIMEOUT_S
+        )
         if fb_class is None:
-            return f"(primary {text} [{_TRANSIENT}]; answered by fallback {fallback_model})\n{fb_text}"
+            saved = _save_reply(save_path, save_to, _reply_body(fb_text)) if save_path else ""
+            return f"(primary {text} [{_TRANSIENT}]; answered by fallback {fallback_model})\n{fb_text}{saved}"
         return f"Error: {text} [{_TRANSIENT}]; fallback {fb_text} [{fb_class}]"
     return f"Error: {text} [{_TRANSIENT}]{_timeout_hint(text, model)}"
 
@@ -378,6 +562,8 @@ def register(reg) -> None:
         func=call_model,
         description=(
             "Make a one-shot call to a specific model. Supports vision via image_path for multimodal models. "
+            "To send workspace files, name them in `files`: they are read for you, so never copy a file "
+            "into the prompt. `save_to` writes the reply to a file as the model wrote it. "
             "Use the local model first. A paid model only for a capability the local model lacks, or when "
             "the user asks for it; then the cheapest listed model that can do it (list_available_models "
             "shows LOCAL/PAID and prices)."
@@ -394,13 +580,23 @@ def register(reg) -> None:
                     "description": "Model ID to try once if the primary fails transiently "
                     "(empty response, timeout). Not dispatched on a bad model id.",
                 },
+                "files": {
+                    "type": "array",
+                    "items": {"type": "string"},
+                    "description": "Workspace text files to send. Each goes before the prompt in "
+                    f'<file name="..."> tags. At most {_FILES_MAX} files, {_FILES_MAX_CHARS:,} characters together.',
+                },
+                "save_to": {
+                    "type": "string",
+                    "description": "New workspace file for the reply (optional). The reply is still returned.",
+                },
             },
             "required": ["model", "prompt"],
         },
         tags=tags + ["call", "query", "ask", "vision", "image"],
-        timeout=300,
+        timeout=_TOOL_TIMEOUT_S,
         # One remote request with no shared state. Run one by one, three calls
-        # that each timed out at 120 s held the round for six minutes.
+        # that each timed out held the round for the sum of their limits.
         parallel_safe=True,
         safety_level="safe",
         **common,
