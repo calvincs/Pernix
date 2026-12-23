@@ -33,6 +33,26 @@ def _skill_section(query: str) -> str:
     return "\n".join(f"- {h.name}: {(h.description or '')[:120]} (load_skill)" for h in hits)
 
 
+def _schema_line(parameters: dict) -> str:
+    """The schema, cut to _SCHEMA_CHARS. A cut one also names every parameter:
+    a model that saw only the first few guessed the rest (2026-12-23)."""
+    text = json.dumps(parameters, separators=(",", ":"))
+    if len(text) <= _SCHEMA_CHARS:
+        return text
+    names = ", ".join((parameters.get("properties") or {}).keys())
+    required = ", ".join(map(str, parameters.get("required") or [])) or "none"
+    return f"{text[:_SCHEMA_CHARS]}… (cut)\n  all parameters: {names}\n  required: {required}"
+
+
+def _file_hint(tool) -> str:
+    if tool is None or getattr(tool, "source", "") != "mcp":
+        return ""
+    from core.extensions.mcp.file_args import usage_hint
+
+    hint = usage_hint(tool.parameters)
+    return f"\n  {hint}" if hint else ""
+
+
 def _tool_section(query: str) -> str:
     from core.tools.native import NATIVE_TOOLS
     from core.tools.registry import get_registry
@@ -44,8 +64,11 @@ def _tool_section(query: str) -> str:
             lines.append(f"- {hit.name}: call it directly")
             continue
         tool = registry.get(hit.name)
-        schema = json.dumps(tool.parameters if tool else {}, separators=(",", ":"))[:_SCHEMA_CHARS]
-        lines.append(f'- {hit.name}: {(hit.description or "")[:200]}\n  use_tool name="{hit.name}" schema: {schema}')
+        schema = _schema_line((tool.parameters if tool else None) or {})
+        lines.append(
+            f'- {hit.name}: {(hit.description or "")[:200]}\n  use_tool name="{hit.name}" schema: {schema}'
+            f"{_file_hint(tool)}"
+        )
     return "\n".join(lines)
 
 

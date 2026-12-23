@@ -51,11 +51,11 @@ _MIME_EXT = {
 }
 
 
-def make_tool_fn(manager, server: str, remote_name: str):
+def make_tool_fn(manager, server: str, remote_name: str, parameters: dict | None = None):
     """Build the sync registry function for one remote tool."""
 
     def _mcp_tool(_context: dict | None = None, **arguments) -> str | tuple[str, dict]:
-        return call_mcp_tool_sync(manager, server, remote_name, arguments, _context)
+        return call_mcp_tool_sync(manager, server, remote_name, arguments, _context, parameters)
 
     _mcp_tool.__name__ = f"mcp_{server}_{remote_name}"
     _mcp_tool.__doc__ = f"MCP tool '{remote_name}' on server '{server}'."
@@ -63,7 +63,12 @@ def make_tool_fn(manager, server: str, remote_name: str):
 
 
 def call_mcp_tool_sync(
-    manager, server: str, remote_name: str, arguments: dict, _context: dict | None
+    manager,
+    server: str,
+    remote_name: str,
+    arguments: dict,
+    _context: dict | None,
+    parameters: dict | None = None,
 ) -> str | tuple[str, dict]:
     if not settings.mcp_enabled:
         return "Error: MCP is disabled (Settings → MCP Servers). No call was made."
@@ -78,6 +83,7 @@ def call_mcp_tool_sync(
     if loop is None or not loop.is_running():
         return "Error: MCP requires the event loop context. Internal error."
 
+    from core.extensions.mcp.file_args import FileArgError, expand_file_args, size_hint, usage_hint
     from core.extensions.mcp.manager import MCPCallCancelled, MCPUnavailable
     from core.tools.executor import DispatchCancelled, dispatch_cancelled
 
@@ -95,6 +101,11 @@ def call_mcp_tool_sync(
     if _stopped():
         logger.info("MCP call '%s' on server '%s' dropped: the dispatch was already cancelled", remote_name, server)
         raise DispatchCancelled(f"MCP call '{remote_name}' was cancelled before anything was sent to '{server}'")
+
+    try:
+        arguments = expand_file_args(arguments, parameters)
+    except FileArgError as e:
+        return f"Error: {e} Nothing was sent."
 
     try:
         fut = asyncio.run_coroutine_threadsafe(conn.call_tool(remote_name, arguments, cancel_check=_stopped), loop)
@@ -136,17 +147,31 @@ def call_mcp_tool_sync(
             "it may already have been transmitted"
         ) from None
     except MCPUnavailable as e:
-        return f"Error: {e}"
+        return _with_hint(f"Error: {e}", size_hint(arguments))
     except Exception as e:
-        return f"Error: MCP tool '{remote_name}' on server '{server}' failed: {e}"
+        return _with_hint(f"Error: MCP tool '{remote_name}' on server '{server}' failed: {e}", size_hint(arguments))
     finally:
         if scope is not None:
             scope.unregister(fut)
-    return format_call_result(result, server=server, remote_name=remote_name)
+    text, meta = _as_pair(format_call_result(result, server=server, remote_name=remote_name))
+    if text.startswith("Error:"):
+        # A tool that takes file bytes and failed: the usual cause is a path or
+        # a private URL the server cannot reach, so say what does work.
+        text = _with_hint(text, usage_hint(parameters))
+    return text, meta
 
 
-def build_description(server: str, tool) -> str:
-    """[MCP:server]-prefixed, length-capped description. Server text is
+def _with_hint(text: str, hint: str) -> str:
+    return f"{text}\n[{hint}]" if hint else text
+
+
+def _as_pair(result: str | tuple[str, dict]) -> tuple[str, dict]:
+    return result if isinstance(result, tuple) else (result, {})
+
+
+def build_description(server: str, tool, parameters: dict | None = None) -> str:
+    """[MCP:server]-prefixed, length-capped description, then our own line on
+    sending files when the tool takes file bytes. Server text is
     untrusted input headed for the system prompt — cap it and strip control
     characters, but don't editorialize."""
     desc = (getattr(tool, "description", "") or getattr(tool, "title", "") or "").strip()
@@ -157,7 +182,10 @@ def build_description(server: str, tool) -> str:
     cap = max(200, int(MCP_MAX_DESCRIPTION_CHARS))
     if len(prefix) + len(desc) > cap:
         desc = desc[: cap - len(prefix) - 1].rstrip() + "…"
-    return prefix + desc
+    from core.extensions.mcp.file_args import usage_hint
+
+    hint = usage_hint(parameters)
+    return prefix + desc + (f"\n{hint}" if hint else "")
 
 
 def format_call_result(result, *, server: str, remote_name: str) -> str | tuple[str, dict]:

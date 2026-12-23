@@ -988,11 +988,12 @@ class MCPManager:
             taken.add(pname)
             new_map[pname] = tool.name
             annotations = getattr(tool, "annotations", None)
+            parameters = _normalize_input_schema(tool.input_schema)
             registry.register(
                 name=pname,
-                func=make_tool_fn(self, cfg.name, tool.name),
-                description=build_description(cfg.name, tool),
-                parameters=_normalize_input_schema(tool.input_schema),
+                func=make_tool_fn(self, cfg.name, tool.name, parameters),
+                description=build_description(cfg.name, tool, parameters),
+                parameters=parameters,
                 category=f"mcp:{cfg.name}",
                 tags=[cfg.name, "mcp"],
                 # Registered ceiling sits above the bridge's own timeout so

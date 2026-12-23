@@ -77,6 +77,14 @@ Three equivalent ways:
   scout can also point at one in the first turn's briefing. With
   `scout_first_turn_only = false`, scout-recommended MCP tools enter the
   turn's schema directly, as before.
+- **Sending files**: a server on another machine or in another container cannot
+  read a workspace path. Where a tool takes base64, the agent writes
+  `"workspace-file:<path>"` and Pernix puts the file's bytes in just before
+  the request is sent. Only workspace files, 50 MB together per call; the
+  transcript keeps the short reference. A long base64 value typed by the
+  model is refused. Servers built on the MCP Python SDK refuse a request over
+  4 MB (a file of about 3 MB) by default; raise `max_request_body_size` on a
+  server that must take larger files.
 - **Results**: text comes back inline; images/audio are saved under
   `workspace/mcp/<server>/` (view images with `view_image`); huge outputs go
   through the normal truncation + kernel-binding machinery.

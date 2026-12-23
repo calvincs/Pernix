@@ -31,6 +31,8 @@ worker counts, the RLM run clock and so on) live in Settings; see
 | `KERNEL_SNAPSHOT_MAX_BYTES`, `KERNEL_RSS_WARN_BYTES`, `KERNEL_SNAPSHOT_RETENTION_DAYS` | 256 MiB, 4 GiB, 30 | `core/kernel/__init__.py` | oversized state |
 | `KERNEL_MIN_LIVE` (cap = the larger of this and `max_concurrent_workers` + 2) | 3 | `core/kernel/__init__.py` | too many live kernels; a soft cap, a kernel whose session has a turn in progress is never evicted |
 | `MCP_MAX_DESCRIPTION_CHARS` | 1,024 | `core/extensions/mcp/bridge.py` | an MCP server filling the tool list with long descriptions |
+| `MAX_FILE_BYTES` | 50 MB | `core/extensions/mcp/file_args.py` | one MCP call holding very large files in memory |
+| `MAX_TYPED_BASE64` | 2,000 | `core/extensions/mcp/file_args.py` | a model copying a file by hand and damaging it |
 | `LARGE_RESULT_BIND_THRESHOLD` | 20,000 chars | `core/tools/executor.py` | a large tool result pasted into context instead of bound to a variable |
 
 With the RLM run clock at its 3,600 s default and the queue credit capped at
